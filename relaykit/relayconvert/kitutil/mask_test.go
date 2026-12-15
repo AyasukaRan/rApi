@@ -34,7 +34,7 @@ func TestMaskSensitiveInfoMasksOnlyTheUpstreamAddress(t *testing.T) {
 		{
 			name:         "no upstream address still masks API key values",
 			upstreamURLs: nil,
-			input:        `invalid api_key:AIzaSyAAAaUooTUni8AdaOkSRMda30n_Q4vrV70`,
+			input:        `invalid api_key:example_key-123`,
 			want:         `invalid api_key:***`,
 		},
 		{
