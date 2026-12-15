@@ -1,18 +1,45 @@
 <div align="center">
 
+# [rApi](https://github.com/AyasukaRan/rApi)
+
+**简体中文** · [繁體中文](./README.zh_TW.md) · [English](./README.md) · [Français](./README.fr.md) · [日本語](./README.ja.md)
+
+</div>
+
+**rApi** 由 AyasukaRan 基于 [QuantumNous/new-api](https://github.com/QuantumNous/new-api) 维护，支持跨节点请求追踪、按渠道 Key 统计用量，以及模型日志和追踪正文独立同步。
+
+[部署脚本](./deploy/home/) · [监控配置](./deploy/observability/) · [Grafana 看板](./experiments/grafana-dashboard/)
+
+| 分支 | 用途 |
+| --- | --- |
+| [`ran`](https://github.com/AyasukaRan/rApi/tree/ran) | 默认分支，用于 rApi 日常开发和发布。 |
+| [`main`](https://github.com/AyasukaRan/rApi/tree/main) | 跟踪上游主分支，保留原始提交。 |
+| [`feature/ran_split_exp`](https://github.com/AyasukaRan/rApi/tree/feature/ran_split_exp) | 实验分支，用于验证网关组件的独立部署。 |
+
+<details>
+<summary>克隆 rApi 并查看上游更新</summary>
+
+克隆后，`git fetch` 只更新上游引用。核对差异后，再决定哪些改动合入 `ran`。
+
+```sh
+git clone --branch ran https://github.com/AyasukaRan/rApi.git
+cd rApi
+git remote add -t main upstream https://github.com/QuantumNous/new-api.git
+git fetch --no-tags upstream main
+git log --oneline HEAD..upstream/main
+```
+
+</details>
+
+---
+
+<div align="center">
+
 ![new-api](/web/public/logo.png)
 
 # New API
 
 🍥 **新一代大模型网关与AI资产管理系统**
-
-<p align="center">
-  简体中文 |
-  <a href="./README.zh_TW.md">繁體中文</a> |
-  <a href="./README.md">English</a> |
-  <a href="./README.fr.md">Français</a> |
-  <a href="./README.ja.md">日本語</a>
-</p>
 
 <p align="center">
   <a href="https://raw.githubusercontent.com/Calcium-Ion/new-api/main/LICENSE">

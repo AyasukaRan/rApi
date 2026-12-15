@@ -1,18 +1,45 @@
 <div align="center">
 
+# [rApi](https://github.com/AyasukaRan/rApi)
+
+[简体中文](./README.zh_CN.md) · [繁體中文](./README.zh_TW.md) · **English** · [Français](./README.fr.md) · [日本語](./README.ja.md)
+
+</div>
+
+AyasukaRan maintains **rApi** as a multi-node edition of [QuantumNous/new-api](https://github.com/QuantumNous/new-api). It adds request tracing across nodes, per-key usage reports and independent synchronization of logs and traces.
+
+[Deployment scripts](./deploy/home/) · [Monitoring configuration](./deploy/observability/) · [Grafana dashboard](./experiments/grafana-dashboard/)
+
+| Branch | Purpose |
+| --- | --- |
+| [`ran`](https://github.com/AyasukaRan/rApi/tree/ran) | Default branch for rApi development and releases. |
+| [`main`](https://github.com/AyasukaRan/rApi/tree/main) | Mirror of the upstream default branch. |
+| [`feature/ran_split_exp`](https://github.com/AyasukaRan/rApi/tree/feature/ran_split_exp) | Experimental branch for deploying gateway components independently. |
+
+<details>
+<summary>Clone rApi and review upstream changes</summary>
+
+Fetching updates the upstream reference. Review the changes before merging them into `ran`.
+
+```sh
+git clone --branch ran https://github.com/AyasukaRan/rApi.git
+cd rApi
+git remote add -t main upstream https://github.com/QuantumNous/new-api.git
+git fetch --no-tags upstream main
+git log --oneline HEAD..upstream/main
+```
+
+</details>
+
+---
+
+<div align="center">
+
 ![new-api](/web/public/logo.png)
 
 # New API
 
 🍥 **Next-Generation LLM Gateway and AI Asset Management System**
-
-<p align="center">
-  <a href="./README.zh_CN.md">简体中文</a> |
-  <a href="./README.zh_TW.md">繁體中文</a> |
-  <strong>English</strong> |
-  <a href="./README.fr.md">Français</a> |
-  <a href="./README.ja.md">日本語</a>
-</p>
 
 <p align="center">
   <a href="https://raw.githubusercontent.com/Calcium-Ion/new-api/main/LICENSE">

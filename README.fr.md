@@ -1,18 +1,45 @@
 <div align="center">
 
+# [rApi](https://github.com/AyasukaRan/rApi)
+
+[简体中文](./README.zh_CN.md) · [繁體中文](./README.zh_TW.md) · [English](./README.md) · **Français** · [日本語](./README.ja.md)
+
+</div>
+
+AyasukaRan maintient **rApi**, une édition de [QuantumNous/new-api](https://github.com/QuantumNous/new-api) conçue pour plusieurs nœuds. Elle permet de suivre les requêtes entre les nœuds, de mesurer la consommation par clé et de synchroniser séparément les journaux et les traces.
+
+[Scripts de déploiement](./deploy/home/) · [Configuration de la supervision](./deploy/observability/) · [Tableau de bord Grafana](./experiments/grafana-dashboard/)
+
+| Branche | Rôle |
+| --- | --- |
+| [`ran`](https://github.com/AyasukaRan/rApi/tree/ran) | Branche par défaut pour le développement et les versions de rApi. |
+| [`main`](https://github.com/AyasukaRan/rApi/tree/main) | Miroir de la branche principale du projet amont. |
+| [`feature/ran_split_exp`](https://github.com/AyasukaRan/rApi/tree/feature/ran_split_exp) | Branche expérimentale pour déployer séparément les composants de la passerelle. |
+
+<details>
+<summary>Cloner rApi et consulter les changements en amont</summary>
+
+Ces commandes récupèrent et affichent les changements en amont. Examinez-les avant de les fusionner dans `ran`.
+
+```sh
+git clone --branch ran https://github.com/AyasukaRan/rApi.git
+cd rApi
+git remote add -t main upstream https://github.com/QuantumNous/new-api.git
+git fetch --no-tags upstream main
+git log --oneline HEAD..upstream/main
+```
+
+</details>
+
+---
+
+<div align="center">
+
 ![new-api](/web/public/logo.png)
 
 # New API
 
 🍥 **Passerelle de modèles étendus de nouvelle génération et système de gestion d'actifs d'IA**
-
-<p align="center">
-  <a href="./README.zh_CN.md">简体中文</a> |
-  <a href="./README.zh_TW.md">繁體中文</a> |
-  <a href="./README.md">English</a> |
-  <strong>Français</strong> |
-  <a href="./README.ja.md">日本語</a>
-</p>
 
 <p align="center">
   <a href="https://raw.githubusercontent.com/Calcium-Ion/new-api/main/LICENSE">

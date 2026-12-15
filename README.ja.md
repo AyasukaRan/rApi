@@ -1,18 +1,45 @@
 <div align="center">
 
+# [rApi](https://github.com/AyasukaRan/rApi)
+
+[简体中文](./README.zh_CN.md) · [繁體中文](./README.zh_TW.md) · [English](./README.md) · [Français](./README.fr.md) · **日本語**
+
+</div>
+
+**rApi** は、AyasukaRan が [QuantumNous/new-api](https://github.com/QuantumNous/new-api) をベースに開発しているマルチノード版です。ノード間でのリクエスト追跡、チャネルのキーごとの使用量集計、モデルログとトレースの個別同期に対応しています。
+
+[デプロイスクリプト](./deploy/home/) · [監視設定](./deploy/observability/) · [Grafana ダッシュボード](./experiments/grafana-dashboard/)
+
+| ブランチ | 用途 |
+| --- | --- |
+| [`ran`](https://github.com/AyasukaRan/rApi/tree/ran) | rApi の開発とリリースに使う既定のブランチです。 |
+| [`main`](https://github.com/AyasukaRan/rApi/tree/main) | 上流のメインブランチをそのまま追跡します。 |
+| [`feature/ran_split_exp`](https://github.com/AyasukaRan/rApi/tree/feature/ran_split_exp) | ゲートウェイの各コンポーネントを個別にデプロイするための実験用ブランチです。 |
+
+<details>
+<summary>rApi のクローンと上流の変更の確認</summary>
+
+次のコマンドで上流の変更を取得して一覧を表示します。内容を確認してから `ran` にマージしてください。
+
+```sh
+git clone --branch ran https://github.com/AyasukaRan/rApi.git
+cd rApi
+git remote add -t main upstream https://github.com/QuantumNous/new-api.git
+git fetch --no-tags upstream main
+git log --oneline HEAD..upstream/main
+```
+
+</details>
+
+---
+
+<div align="center">
+
 ![new-api](/web/public/logo.png)
 
 # New API
 
 🍥 **次世代大規模モデルゲートウェイとAI資産管理システム**
-
-<p align="center">
-  <a href="./README.zh_CN.md">简体中文</a> |
-  <a href="./README.zh_TW.md">繁體中文</a> |
-  <a href="./README.md">English</a> |
-  <a href="./README.fr.md">Français</a> |
-  <strong>日本語</strong>
-</p>
 
 <p align="center">
   <a href="https://raw.githubusercontent.com/Calcium-Ion/new-api/main/LICENSE">
