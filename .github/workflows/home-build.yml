@@ -15,7 +15,9 @@ concurrency:
 jobs:
   build:
     name: Build and verify home image
-    if: github.repository == 'AyasukaRan/new-api' && (github.ref == 'refs/heads/ran' || github.event_name == 'workflow_dispatch')
+    if: >-
+      (github.repository == 'AyasukaRan/rApi' && github.ref == 'refs/heads/ran' && github.actor == github.repository_owner) ||
+      (github.repository == 'AyasukaRan/new-api' && (github.ref == 'refs/heads/ran' || github.event_name == 'workflow_dispatch'))
     runs-on: [self-hosted, linux, x64, home-110]
     permissions:
       contents: read
@@ -63,6 +65,13 @@ jobs:
           if [[ "$revision" != "$GITHUB_SHA" ]]; then
             echo '::error::The verified image does not match the workflow commit.'
             exit 1
+          fi
+          if [[ "$GITHUB_REPOSITORY" == "AyasukaRan/rApi" ]]; then
+            source_url=$(docker image inspect "$VERIFIED_IMAGE_ID" --format '{{index .Config.Labels "org.opencontainers.image.source"}}')
+            if [[ "$source_url" != "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" ]]; then
+              echo '::error::The verified image was built from a different repository.'
+              exit 1
+            fi
           fi
           export DOCKER_CONFIG
           DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/ghcr.XXXXXXXX")
