@@ -4,11 +4,11 @@
 
 **マルチノード AI ゲートウェイ**
 
-[简体中文](./README.md) · [繁體中文](./README.zh_TW.md) · [English](./README.en.md) · [Français](./README.fr.md) · **日本語**
+[简体中文](https://github.com/AyasukaRan/rApi/blob/ran/.github/README.md) · [繁體中文](https://github.com/AyasukaRan/rApi/blob/ran/.github/README.zh_TW.md) · [English](https://github.com/AyasukaRan/rApi/blob/ran/.github/README.en.md) · [Français](https://github.com/AyasukaRan/rApi/blob/ran/.github/README.fr.md) · **日本語**
 
 [![ビルド履歴](https://github.com/AyasukaRan/rApi/actions/workflows/home-build.yml/badge.svg?branch=ran)](https://github.com/AyasukaRan/rApi/actions/workflows/home-build.yml)
 
-[コンテナイメージ · Linux AMD64](https://github.com/AyasukaRan/rApi/pkgs/container/rapi) · [ビルド履歴](https://github.com/AyasukaRan/rApi/actions/workflows/home-build.yml) · [AGPL-3.0](../LICENSE)
+[コンテナイメージ · Linux AMD64](https://github.com/AyasukaRan/rApi/pkgs/container/rapi) · [ビルド履歴](https://github.com/AyasukaRan/rApi/actions/workflows/home-build.yml) · [AGPL-3.0](https://github.com/AyasukaRan/rApi/blob/ran/LICENSE)
 
 </div>
 
@@ -36,7 +36,7 @@ docker run -d --name rapi \
 
 ## 開発と運用
 
-[デプロイスクリプト](../deploy/home/) · [監視設定](../deploy/observability/) · [Grafana ダッシュボード](../experiments/grafana-dashboard/)
+[デプロイスクリプト](https://github.com/AyasukaRan/rApi/tree/ran/deploy/home) · [監視設定](https://github.com/AyasukaRan/rApi/tree/ran/deploy/observability) · [Grafana ダッシュボード](https://github.com/AyasukaRan/rApi/tree/ran/experiments/grafana-dashboard)
 
 | ブランチ | 用途 |
 | --- | --- |
@@ -61,7 +61,7 @@ git log --oneline HEAD..upstream/main
 
 ## 原著者とライセンス
 
-<img src="../web/public/logo.png" width="24" alt="New API" align="absmiddle"> [QuantumNous/new-api](https://github.com/QuantumNous/new-api) · [LICENSE](../LICENSE) · [NOTICE](../NOTICE) · [THIRD-PARTY-LICENSES.md](../THIRD-PARTY-LICENSES.md)
+<img src="https://raw.githubusercontent.com/AyasukaRan/rApi/ran/web/public/logo.png" width="24" alt="New API" align="absmiddle"> [QuantumNous/new-api](https://github.com/QuantumNous/new-api) · [LICENSE](https://github.com/AyasukaRan/rApi/blob/ran/LICENSE) · [NOTICE](https://github.com/AyasukaRan/rApi/blob/ran/NOTICE) · [THIRD-PARTY-LICENSES.md](https://github.com/AyasukaRan/rApi/blob/ran/THIRD-PARTY-LICENSES.md)
 
 Copyright (c) QuantumNous and contributors.
 

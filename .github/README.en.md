@@ -4,11 +4,11 @@
 
 **Multi-node AI gateway**
 
-[简体中文](./README.md) · [繁體中文](./README.zh_TW.md) · **English** · [Français](./README.fr.md) · [日本語](./README.ja.md)
+[简体中文](https://github.com/AyasukaRan/rApi/blob/ran/.github/README.md) · [繁體中文](https://github.com/AyasukaRan/rApi/blob/ran/.github/README.zh_TW.md) · **English** · [Français](https://github.com/AyasukaRan/rApi/blob/ran/.github/README.fr.md) · [日本語](https://github.com/AyasukaRan/rApi/blob/ran/.github/README.ja.md)
 
 [![Builds](https://github.com/AyasukaRan/rApi/actions/workflows/home-build.yml/badge.svg?branch=ran)](https://github.com/AyasukaRan/rApi/actions/workflows/home-build.yml)
 
-[Container image · Linux AMD64](https://github.com/AyasukaRan/rApi/pkgs/container/rapi) · [Builds](https://github.com/AyasukaRan/rApi/actions/workflows/home-build.yml) · [AGPL-3.0](../LICENSE)
+[Container image · Linux AMD64](https://github.com/AyasukaRan/rApi/pkgs/container/rapi) · [Builds](https://github.com/AyasukaRan/rApi/actions/workflows/home-build.yml) · [AGPL-3.0](https://github.com/AyasukaRan/rApi/blob/ran/LICENSE)
 
 </div>
 
@@ -36,7 +36,7 @@ The root `docker-compose.yml` uses the New API image. Use the GHCR address above
 
 ## Development and operations
 
-[Deployment scripts](../deploy/home/) · [Monitoring configuration](../deploy/observability/) · [Grafana dashboard](../experiments/grafana-dashboard/)
+[Deployment scripts](https://github.com/AyasukaRan/rApi/tree/ran/deploy/home) · [Monitoring configuration](https://github.com/AyasukaRan/rApi/tree/ran/deploy/observability) · [Grafana dashboard](https://github.com/AyasukaRan/rApi/tree/ran/experiments/grafana-dashboard)
 
 | Branch | Purpose |
 | --- | --- |
@@ -61,7 +61,7 @@ git log --oneline HEAD..upstream/main
 
 ## Attribution and license
 
-<img src="../web/public/logo.png" width="24" alt="New API" align="absmiddle"> [QuantumNous/new-api](https://github.com/QuantumNous/new-api) · [LICENSE](../LICENSE) · [NOTICE](../NOTICE) · [THIRD-PARTY-LICENSES.md](../THIRD-PARTY-LICENSES.md)
+<img src="https://raw.githubusercontent.com/AyasukaRan/rApi/ran/web/public/logo.png" width="24" alt="New API" align="absmiddle"> [QuantumNous/new-api](https://github.com/QuantumNous/new-api) · [LICENSE](https://github.com/AyasukaRan/rApi/blob/ran/LICENSE) · [NOTICE](https://github.com/AyasukaRan/rApi/blob/ran/NOTICE) · [THIRD-PARTY-LICENSES.md](https://github.com/AyasukaRan/rApi/blob/ran/THIRD-PARTY-LICENSES.md)
 
 Copyright (c) QuantumNous and contributors.
 
