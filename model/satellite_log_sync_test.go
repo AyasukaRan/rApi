@@ -163,6 +163,35 @@ func TestSatelliteTraceWireDatabaseMatrix(t *testing.T) {
 			repaired, err := GetRequestTraceLegContext(t.Context(), repairRecord.TraceId, 1)
 			require.NoError(t, err)
 			assert.Equal(t, body, repaired.Body)
+			t.Run("references_before_chunk_flush", func(t *testing.T) {
+				for i, format := range []string{"inline", "trace_chunk"} {
+					owner := 970 + i
+					first, _ := makeEvent(7260+i, owner)
+					ref, record := makeEvent(7270+i, owner)
+					wire, err := encodeSatelliteTraceWire(ref.Payload, record, nil)
+					require.NoError(t, err)
+					var envelope satelliteTraceWireEnvelope
+					require.NoError(t, common.Unmarshal(wire, &envelope))
+					require.NotEmpty(t, envelope.Chunks)
+					events := []SatelliteLogEvent{first}
+					if format == "trace_chunk" {
+						events = nil
+						for j, row := range envelope.Chunks {
+							payload, err := common.Marshal(row)
+							require.NoError(t, err)
+							key := row.Owner + "/" + strconv.FormatInt(row.Bucket, 10) + "/" + row.Digest
+							events = append(events, SatelliteLogEvent{ID: int64(8100 + j), Kind: format, SourceID: requestTraceDigest([]byte(key)), Payload: payload})
+						}
+					}
+					envelope.Chunks = nil
+					ref.Payload, err = common.Marshal(envelope)
+					require.NoError(t, err)
+					require.NoError(t, ImportSatelliteTraceEvents(t.Context(), "wire-node", append(events, ref)), format)
+					got, err := GetRequestTraceLegContext(t.Context(), record.TraceId, 1)
+					require.NoError(t, err)
+					assert.Equal(t, body, got.Body)
+				}
+			})
 			// The 4MiB sender budget now applies to wire bytes, not repeatedly
 			// expanded prefixes. A cold batch sends its attachments only once.
 			for id := 7300; id < 7308; id++ {
@@ -438,6 +467,118 @@ func TestSatelliteTraceWireDatabaseMatrix(t *testing.T) {
 						})
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestSatelliteTraceConcurrentImportDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useSystemTaskMatrixDB(t, dialect)
+			previous, kind := LOG_DB, common.LogDatabaseType()
+			LOG_DB = db
+			common.SetLogDatabaseType(common.DatabaseType(dialect))
+			t.Setenv("SATELLITE_ROLE", "")
+			t.Cleanup(func() {
+				LOG_DB = previous
+				common.SetLogDatabaseType(kind)
+				assert.NoError(t, db.Migrator().DropTable(&SatelliteLogReceipt{}, &RequestTrace{}, &RequestTracePayloadChunk{}))
+			})
+			require.NoError(t, db.AutoMigrate(&RequestTrace{}, &RequestTracePayloadChunk{}, &SatelliteLogReceipt{}))
+			var batches [2][]SatelliteLogEvent
+			bodies := []string{"a", "b", "b", "a"}
+			// Pin the bucket even if the fixture runs at midnight UTC.
+			at := time.Now().Add(24 * time.Hour).Unix()
+			for i, text := range bodies {
+				id := strconv.Itoa(4000 + i)
+				body := strings.Repeat(text, 6000)
+				record := satelliteTraceRecord{RequestTrace: RequestTrace{Id: 4000 + i, TraceId: id, RequestId: id,
+					Seq: 1, CreatedAt: at, Direction: TraceDirectionClientRequest, Body: body, BodySize: int64(len(body))}, PayloadUserID: 771}
+				payload, err := common.Marshal(record)
+				require.NoError(t, err)
+				batches[i/2] = append(batches[i/2], SatelliteLogEvent{ID: int64(4000 + i), Kind: "trace", SourceID: id, Payload: payload})
+			}
+
+			// Start both writers at their first chunk INSERT. A deadlock hidden by
+			// a transaction retry is still a failure. SQLite has one writer.
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			var writes [2][]string
+			type batchIndex struct{}
+			ready := make(chan struct{}, 2)
+			start := make(chan struct{})
+			if dialect == "sqlite" {
+				close(start)
+			} else {
+				pool, err := db.DB()
+				require.NoError(t, err)
+				pool.SetMaxOpenConns(2)
+			}
+			require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:trace_chunk_order", func(tx *gorm.DB) {
+				if tx.Statement.Table != db.NamingStrategy.TableName("request_trace_payload_chunks") {
+					return
+				}
+				i, ok := tx.Statement.Context.Value(batchIndex{}).(int)
+				if !ok {
+					return
+				}
+				if len(writes[i]) == 0 {
+					ready <- struct{}{}
+					select {
+					case <-start:
+					case <-ctx.Done():
+						tx.AddError(ctx.Err())
+						return
+					}
+				}
+				switch value := tx.Statement.ReflectValue.Interface().(type) {
+				case RequestTracePayloadChunk:
+					writes[i] = append(writes[i], value.Digest)
+				case []RequestTracePayloadChunk:
+					for _, row := range value {
+						writes[i] = append(writes[i], row.Digest)
+					}
+				}
+			}))
+			results := make(chan error, 2)
+			for i := range batches {
+				go func() {
+					results <- ImportSatelliteTraceEvents(context.WithValue(ctx, batchIndex{}, i), "parallel", batches[i])
+				}()
+			}
+			if dialect != "sqlite" {
+				for range batches {
+					select {
+					case <-ready:
+					case <-ctx.Done():
+						cancel()
+					}
+				}
+				close(start)
+			}
+			for range batches {
+				assert.NoError(t, <-results)
+			}
+			require.NoError(t, ctx.Err())
+			if dialect != "sqlite" {
+				require.Len(t, writes[0], 2)
+				assert.Equal(t, writes[0], writes[1], "opposite event order must take the same chunk locks exactly once")
+			}
+			for _, batch := range batches {
+				require.NoError(t, ImportSatelliteTraceEvents(t.Context(), "parallel", batch))
+			}
+			var count int64
+			require.NoError(t, db.Model(&RequestTracePayloadChunk{}).Count(&count).Error)
+			assert.EqualValues(t, 2, count)
+			require.NoError(t, db.Model(&RequestTrace{}).Count(&count).Error)
+			assert.EqualValues(t, 4, count)
+			require.NoError(t, db.Model(&SatelliteLogReceipt{}).Where("target_id > 0").Count(&count).Error)
+			assert.EqualValues(t, 4, count)
+			for i, text := range bodies {
+				row, err := GetRequestTraceLegContext(t.Context(), strconv.Itoa(4000+i), 1)
+				require.NoError(t, err)
+				assert.Equal(t, strings.Repeat(text, 6000), row.Body)
 			}
 		})
 	}

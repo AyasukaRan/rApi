@@ -516,6 +516,93 @@ func TestDeltaExpansionIncludesReferencedBytes(t *testing.T) {
 	}
 }
 
+func TestEscapedEventPreservation(t *testing.T) {
+	for _, separator := range []string{"\\n\\n", "\\r\\n\\r\\n"} {
+		t.Run(separator, func(t *testing.T) {
+			var b strings.Builder
+			b.WriteString("not an event data: {partial ")
+			for i, s := range []string{"开源", "𠮷", "🔭", "\\/", "\\u2028", "two words", "\\n", "a\\\"b", "\\\\", "call_17", "", "data: {embedded}"} {
+				fmt.Fprintf(&b, "data: {\\\"id\\\":\\\"local\\\",\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"content\\\":\\\"%s%d\\\"}}]}%s", s, i, separator)
+			}
+			b.WriteString("data: [DONE]\\n\\n final bytes")
+			src := []byte(b.String())
+			encoded := packEvents(src)
+			require.NotEmpty(t, encoded)
+			actual, err := unpackEvents(make([]byte, 0, len(src)), encoded, len(src))
+			require.NoError(t, err)
+			assert.Equal(t, src, actual)
+			sender, receiver := newDeltaCache(1<<20), newDeltaCache(1<<20)
+			wire, records, err := sender.encodeV2(src)
+			require.NoError(t, err)
+			var header zstd.Header
+			require.NoError(t, header.Decode(wire))
+			assert.Equal(t, uint32(0x72617069), header.DictionaryID)
+			result, err := receiver.decode(wire)
+			require.NoError(t, err)
+			assert.Equal(t, src, result)
+			sender.acknowledge(records)
+			ref, _, err := sender.encodeV2(src)
+			require.NoError(t, err)
+			_, err = receiver.decode(ref)
+			require.ErrorIs(t, err, errMissingChunk)
+			receiver.remember(result)
+			restored, err := receiver.decode(ref)
+			require.NoError(t, err)
+			assert.Equal(t, src, restored)
+			for _, broken := range [][]byte{encoded[:len(encoded)-1], {0x0d, 0xff, 0xff, 0x77}, {0xfa, 0x02, 0xff}, {0xff, 0xff, 0xff}} {
+				actual, err = unpackEvents(make([]byte, 0, len(src)), broken, len(src))
+				assert.Error(t, err)
+				assert.Empty(t, actual)
+			}
+		})
+	}
+}
+
+func TestDeltaFrameCompatibilityAndIntegrity(t *testing.T) {
+	// A rebuild must not silently change the dictionary under the same
+	// wire identifier while the other peer is still on an earlier release.
+	require.Equal(t, "9e33a05dad3319ded4ade3a470b8dcbb572fa434feddd2c0eaccf7f542490735", fmt.Sprintf("%x", sha256.Sum256(traceDictionary)))
+	c := newDeltaCache(0)
+	src := bytes.Repeat([]byte("delta and original bytes, including spaces and 截断标记\n"), 1536)
+	enc, err := deltaEncoder()
+	require.NoError(t, err)
+	v1, _, err := c.encode(src)
+	require.NoError(t, err)
+	first, err := c.decode(v1)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(src, first))
+	v2, _, err := c.encodeV2(src)
+	require.NoError(t, err)
+	decoded, err := c.decode(v2)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(src, decoded))
+	reader, err := deltaDecoder()
+	require.NoError(t, err)
+	frame, err := reader.DecodeAll(v2, nil)
+	require.NoError(t, err)
+	badHash := bytes.Clone(frame)
+	badHash[8] ^= 1
+	oversized := bytes.Clone(frame)
+	binary.BigEndian.PutUint32(oversized[4:8], queueBatchLimit+1)
+	cmdTooLong := bytes.Clone(frame)
+	binary.BigEndian.PutUint32(cmdTooLong[deltaHeaderSize:], 0xffffffff)
+	self := binary.BigEndian.AppendUint32([]byte("TD02"), 1)
+	hash := sha256.Sum256([]byte("A"))
+	self = append(self, hash[:]...)
+	self = binary.BigEndian.AppendUint32(self, 2)
+	self = append(self, 5, 0) // Local copy at offset 0 before any literal.
+	unknown := bytes.Clone(frame)
+	copy(unknown, "TD99")
+	for _, bad := range [][]byte{unknown, badHash, oversized, cmdTooLong, self, frame[:deltaHeaderSize-1], append(bytes.Clone(frame), 0)} {
+		out, err := c.decode(enc.EncodeAll(bad, nil))
+		assert.Error(t, err)
+		assert.Empty(t, out)
+	}
+	out, err := c.decode(v2[:len(v2)-1])
+	assert.Error(t, err)
+	assert.Empty(t, out)
+}
+
 func TestTraceDeltaRequiresOriginalDurableReceipt(t *testing.T) {
 	dir := t.TempDir()
 	q, err := newDiskQueue(dir, 4<<20, 8)
@@ -600,6 +687,68 @@ func TestTraceDeltaRequiresOriginalDurableReceipt(t *testing.T) {
 		n, _, _, err := q.backlog()
 		require.NoError(t, err)
 		assert.Zero(t, n)
+	}
+}
+
+func TestTraceDeltaReceiverRollback(t *testing.T) {
+	q, err := newDiskQueue(t.TempDir(), 2<<20, 6)
+	require.NoError(t, err)
+	peers := map[string]string{"node": testInboxSecret}
+	receiver := &inbox{q: q, peers: peers, cache: newDeltaCache(1 << 20), slots: make(chan struct{}, 1), codec: make(chan struct{}, 1)}
+	legacy := &inbox{q: q, peers: peers, slots: make(chan struct{}, 1)}
+	modes := make(chan string, 12)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		modes <- r.Header.Get("X-Satellite-Inbox")
+		switch r.Header.Get("X-Satellite-Nonce") {
+		case strings.Repeat("aa", 24):
+			// An unverified capability must not enable the new format.
+			_, _ = io.Copy(io.Discard, r.Body)
+			_, _ = w.Write([]byte(`{"version":1,"trace_delta_format":"TD02"}`))
+		case strings.Repeat("cc", 24):
+			if r.Header.Get("X-Satellite-Inbox") == "2" {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			legacy.ServeHTTP(w, r)
+		default:
+			receiver.ServeHTTP(w, r)
+		}
+	}))
+	defer server.Close()
+	sender := &inbox{sending: true, peers: peers, target: server.URL + service.SatelliteSyncPath,
+		client: server.Client(), cache: newDeltaCache(1 << 20), slots: make(chan struct{}, 1), codec: make(chan struct{}, 1)}
+	var history strings.Builder
+	for i := range 192 {
+		fmt.Fprintf(&history, `data: {\"id\":\"test-stream\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{\"content\":\"word %d\"}}]}\n\n`, i)
+	}
+	raw, err := service.EncodeSatelliteTraceBody([]byte(history.String()))
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(raw), 512)
+	require.Less(t, len(raw), 4096)
+	for _, tc := range []struct {
+		nonce string
+		want  string
+	}{{"aa", "1"}, {"bb", "1"}, {"cc", "21"}, {"dd", "1"}, {"ee", "2"}} {
+		r := testInboxRequest(raw, strings.Repeat(tc.nonce, 24), time.Now().Unix())
+		r.Header.Set("X-Satellite-Trace-Codec", service.TraceGzipCodec)
+		w := httptest.NewRecorder()
+		sender.ServeHTTP(w, r)
+		var seen string
+		for len(modes) > 0 {
+			seen += <-modes
+		}
+		require.Equal(t, tc.want, seen)
+		if tc.nonce == "aa" {
+			require.Equal(t, http.StatusBadGateway, w.Code)
+			continue
+		}
+		require.Equal(t, http.StatusOK, w.Code)
+		batch, err := q.next(t.Context())
+		require.NoError(t, err)
+		require.NotNil(t, batch)
+		assert.Equal(t, raw, batch.Raw)
+		require.NoError(t, q.complete(t.Context(), batch.ID))
 	}
 }
 

@@ -24,7 +24,12 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 	var encoded []byte
 	var records []deltaRecord
 	codec := r.Header.Get("X-Satellite-Trace-Codec")
-	if len(raw) >= 4096 && (codec == "" || codec == service.TraceGzipCodec) && time.Now().Unix() >= s.deltaRetryAt.Load() {
+	now := time.Now().Unix()
+	format, cutoff := deltaMagic, 4096
+	if now < s.deltaV2Until.Load() {
+		format, cutoff = deltaMagicV2, 512
+	}
+	if len(raw) >= cutoff && (codec == "" || codec == service.TraceGzipCodec) && now >= s.deltaRetryAt.Load() {
 		select {
 		case s.codec <- struct{}{}:
 		case <-ctx.Done():
@@ -32,7 +37,11 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 		}
 		plain, err := service.DecodeSatelliteSyncBody(raw, "gzip")
 		if err == nil {
-			encoded, records, err = s.cache.encode(plain)
+			if format == deltaMagicV2 {
+				encoded, records, err = s.cache.encodeV2(plain)
+			} else {
+				encoded, records, err = s.cache.encode(plain)
+			}
 		}
 		// Keep the large-upload limit even though the plaintext can now
 		// be collected before waiting for the remote receipt.
@@ -41,7 +50,7 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 		} else {
 			<-s.codec
 		}
-		if err != nil || len(encoded) > min(queueBatchLimit, len(raw)+len(raw)/32) {
+		if err != nil || len(encoded) > queueBatchLimit || len(encoded) >= len(raw) {
 			encoded = nil
 			records = nil
 		}
@@ -82,7 +91,9 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 		}
 		receipt, readErr := io.ReadAll(io.LimitReader(resp.Body, 1025))
 		resp.Body.Close()
-		if encoded != nil && (resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusUnsupportedMediaType || resp.StatusCode == http.StatusUnauthorized) {
+		// A receiver rolled back to TD01 rejects the newer frame with 400.
+		legacyPeer := format == deltaMagicV2 && resp.StatusCode == http.StatusBadRequest
+		if encoded != nil && (legacyPeer || resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusUnsupportedMediaType || resp.StatusCode == http.StatusUnauthorized) {
 			// Missing reference, codec version mismatch or primary rollback. The
 			// original request is retried at most once and uses the same nonce.
 			// One missing reference can be repaired by a cold cache. A peer
@@ -91,6 +102,8 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 			if resp.StatusCode == http.StatusPreconditionFailed && resp.Header.Get("X-Satellite-Delta-Miss") == "reference" {
 				reason = "reference"
 				s.cache.reset()
+			} else if legacyPeer {
+				s.deltaV2Until.Store(0)
 			} else {
 				s.deltaRetryAt.Store(time.Now().Add(time.Minute).Unix())
 			}
@@ -105,21 +118,25 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 		}
 		sig := resp.Header.Get("X-Satellite-Signature")
 		expected := service.SatelliteSyncSignature(secret, "trace-receipt", node, stamp, nonce, receipt)
-		var ack struct {
-			Version int    `json:"version"`
-			Stored  string `json:"stored_sha256"`
-		}
+		var ack traceReceipt
 		if readErr != nil || len(receipt) > 1024 || !hmac.Equal([]byte(sig), []byte(expected)) || common.Unmarshal(receipt, &ack) != nil || ack.Version != 1 || ack.Stored != fmt.Sprintf("%x", sha256.Sum256(raw)) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
+		if ack.DeltaFormat == deltaMagicV2 {
+			s.deltaV2Until.Store(time.Now().Add(5 * time.Minute).Unix())
+		} else {
+			s.deltaV2Until.Store(0)
+		}
 		if encoded != nil {
 			s.cache.acknowledge(records)
+		} else {
+			format = "gzip"
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Satellite-Signature", sig)
 		_, _ = w.Write(receipt)
-		log.Printf("trace receipt gzip_bytes=%d wire_bytes=%d delta=%t", len(raw), sent, encoded != nil)
+		log.Printf("trace receipt gzip_bytes=%d wire_bytes=%d delta=%t format=%s", len(raw), sent, encoded != nil, format)
 		return
 	}
 }

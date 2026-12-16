@@ -93,6 +93,12 @@ func StoreRequestTraceBody(trace *RequestTrace, body string, userID int) error {
 // Importers pass their transaction so chunks, trace metadata and delivery
 // receipts commit together. The public writer uses the ordinary log database.
 func storeRequestTraceBody(db *gorm.DB, trace *RequestTrace, body string, userID int) error {
+	return stageRequestTraceBody(db, trace, body, userID, nil)
+}
+
+// An importing transaction holds back all its chunk inserts until every event
+// has been checked. Ordinary writers still persist before publishing a manifest.
+func stageRequestTraceBody(db *gorm.DB, trace *RequestTrace, body string, userID int, pending satelliteTraceChunkWrites) error {
 	if trace == nil {
 		return errors.New("request trace is nil")
 	}
@@ -139,6 +145,10 @@ func storeRequestTraceBody(db *gorm.DB, trace *RequestTrace, body string, userID
 	}
 	digests := make([]string, 0, len(chunks))
 	for digest := range chunks {
+		if _, staged := pending[satelliteTraceWireChunkKey{owner, manifest.Bucket, digest}]; staged {
+			delete(chunks, digest)
+			continue
+		}
 		digests = append(digests, digest)
 	}
 	// Concurrent writers acquire unique-key locks in the same order.
@@ -163,7 +173,10 @@ func storeRequestTraceBody(db *gorm.DB, trace *RequestTrace, body string, userID
 			writer.Reset(io.Discard)
 			requestTraceCompressors.Put(writer)
 		}()
-		missing := make([]RequestTracePayloadChunk, 0, len(chunks))
+		var missing []RequestTracePayloadChunk
+		if pending == nil {
+			missing = make([]RequestTracePayloadChunk, 0, len(chunks))
+		}
 		for _, digest := range digests {
 			chunk, ok := chunks[digest]
 			if !ok {
@@ -177,10 +190,15 @@ func storeRequestTraceBody(db *gorm.DB, trace *RequestTrace, body string, userID
 			if err := writer.Close(); err != nil {
 				return err
 			}
-			missing = append(missing, RequestTracePayloadChunk{
+			row := RequestTracePayloadChunk{
 				Owner: owner, Bucket: manifest.Bucket, Digest: digest, Size: len(chunk),
 				Data: base64.StdEncoding.EncodeToString(compressed.Bytes()),
-			})
+			}
+			if pending != nil {
+				pending.stage(row, false)
+				continue
+			}
+			missing = append(missing, row)
 		}
 		query := db
 		if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {

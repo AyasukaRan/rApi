@@ -2,19 +2,18 @@ package model
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/tidwall/sjson"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -790,54 +789,80 @@ func ImportSatelliteTraceEvents(ctx context.Context, sourceNode string, events [
 	if len(events) == 0 {
 		return nil
 	}
-	batch := &satelliteTraceImportBatch{}
-	err := satelliteLogStore(LOG_DB).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		wire := &satelliteTraceWireImport{}
-		for _, event := range events {
-			_, _, err := importSatelliteLogEventWithWireTx(tx, sourceNode, event, wire, batch)
-			if err != nil {
-				return err
-			}
-		}
-		if len(batch.traces) == 0 {
+	db := satelliteLogStore(LOG_DB).WithContext(ctx)
+	for attempt := 0; ; attempt++ {
+		batch := &satelliteTraceImportBatch{}
+		err := db.Transaction(func(tx *gorm.DB) error {
+			return batch.importTx(tx, sourceNode, events)
+		})
+		if err == nil {
+			NotifyRetryTraceLogs(batch.traces)
 			return nil
 		}
-		// Bound both SQL parameters and text size, leaving room for MySQL
-		// escaping. One larger row remains deliverable as it was before batching.
-		for start := 0; start < len(batch.traces); {
-			end, size := start, 0
-			for end < len(batch.traces) && end-start < 16 {
-				if end > start && size+batch.rowBytes[end] > 1<<20 {
-					break
-				}
-				size += batch.rowBytes[end]
-				end++
-			}
-			rows := batch.traces[start:end]
-			if err := tx.Create(&rows).Error; err != nil {
-				return err
-			}
-			start = end
+		// Overlapping receipt claims or an older writer may still deadlock.
+		// Only retry a confirmed rollback, once, with fresh IDs and chunk state.
+		var pgErr *pgconn.PgError
+		var myErr *mysql.MySQLError
+		deadlock := errors.As(err, &pgErr) && pgErr.Code == "40P01" ||
+			errors.As(err, &myErr) && myErr.Number == 1213
+		if attempt != 0 || !deadlock || ctx.Err() != nil {
+			return errors.New("satellite trace import failed")
 		}
-		for i, trace := range batch.traces {
-			batch.receipts[i].TargetID = trace.Id
-		}
-		// Claims already belong to this transaction. Preserve their hash and
-		// timestamp; only attach the generated destination IDs in one statement.
-		return tx.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "source_node"}, {Name: "kind"}, {Name: "source_id"}},
-			DoUpdates: clause.AssignmentColumns([]string{"target_id"}),
-		}).Create(&batch.receipts).Error
-	})
-	if err != nil {
-		return errors.New("satellite trace import failed")
 	}
-	NotifyRetryTraceLogs(batch.traces)
-	return nil
+}
+
+func (batch *satelliteTraceImportBatch) importTx(tx *gorm.DB, sourceNode string, events []SatelliteLogEvent) error {
+	wire := &satelliteTraceWireImport{pending: make(satelliteTraceChunkWrites)}
+	for _, event := range events {
+		_, _, err := importSatelliteLogEventWithWireTx(tx, sourceNode, event, wire, batch)
+		if err != nil {
+			return err
+		}
+	}
+	if err := wire.pending.flush(tx); err != nil {
+		return err
+	}
+	if len(batch.traces) == 0 {
+		return nil
+	}
+	// Bound both SQL parameters and text size, leaving room for MySQL
+	// escaping. One larger row remains deliverable as it was before batching.
+	for start := 0; start < len(batch.traces); {
+		end, size := start, 0
+		for end < len(batch.traces) && end-start < 16 {
+			if end > start && size+batch.rowBytes[end] > 1<<20 {
+				break
+			}
+			size += batch.rowBytes[end]
+			end++
+		}
+		rows := batch.traces[start:end]
+		if err := tx.Create(&rows).Error; err != nil {
+			return err
+		}
+		start = end
+	}
+	for i, trace := range batch.traces {
+		batch.receipts[i].TargetID = trace.Id
+	}
+	// Claims already belong to this transaction. Preserve their hash and
+	// timestamp; only attach the generated destination IDs in one statement.
+	return tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "source_node"}, {Name: "kind"}, {Name: "source_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"target_id"}),
+	}).Create(&batch.receipts).Error
 }
 
 func importSatelliteLogEventTx(tx *gorm.DB, sourceNode string, event SatelliteLogEvent) (*Log, *RequestTrace, error) {
-	return importSatelliteLogEventWithWireTx(tx, sourceNode, event, &satelliteTraceWireImport{}, nil)
+	if event.Kind == "log" {
+		return importSatelliteLogEventWithWireTx(tx, sourceNode, event, &satelliteTraceWireImport{}, nil)
+	}
+	wire := &satelliteTraceWireImport{pending: make(satelliteTraceChunkWrites)}
+	log, trace, err := importSatelliteLogEventWithWireTx(tx, sourceNode, event, wire, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return log, trace, wire.pending.flush(tx)
 }
 
 func importSatelliteLogEventWithWireTx(tx *gorm.DB, sourceNode string, event SatelliteLogEvent, wire *satelliteTraceWireImport, batch *satelliteTraceImportBatch) (*Log, *RequestTrace, error) {
@@ -940,7 +965,7 @@ func importSatelliteLogEventWithWireTx(tx *gorm.DB, sourceNode string, event Sat
 			}
 			row.Body, row.BodyEncoding = string(manifest), requestTraceChunksEncoding
 		} else if row.BodyEncoding == "" {
-			if err := storeRequestTraceBody(tx, &row, row.Body, record.PayloadUserID); err != nil {
+			if err := stageRequestTraceBody(tx, &row, row.Body, record.PayloadUserID, wire.pending); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -969,22 +994,12 @@ func importSatelliteLogEventWithWireTx(tx *gorm.DB, sourceNode string, event Sat
 		if identity != event.SourceID {
 			return nil, nil, errors.New("invalid satellite trace chunk identity")
 		}
-		compressed, err := base64.StdEncoding.DecodeString(row.Data)
-		if err != nil {
-			return nil, nil, errors.New("invalid satellite trace chunk encoding")
-		}
-		reader, err := gzip.NewReader(bytes.NewReader(compressed))
-		if err != nil {
-			return nil, nil, errors.New("invalid satellite trace chunk compression")
-		}
-		body, readErr := io.ReadAll(io.LimitReader(reader, requestTraceChunkMaxBytes+1))
-		closeErr := reader.Close()
-		if readErr != nil || closeErr != nil || len(body) != row.Size || requestTraceDigest(body) != row.Digest {
-			return nil, nil, errors.New("satellite trace chunk integrity check failed")
-		}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+		if err := wire.verify(row); err != nil {
 			return nil, nil, err
 		}
+		// As with wire attachments, a later event can reference these verified
+		// bytes. A conflicting damaged row must not survive a successful ACK.
+		wire.pending.stage(row, true)
 	}
 	if importedLog != nil && DB == LOG_DB {
 		if err := projectSatelliteLogQuota(tx, sourceNode, event.SourceID, importedLog); err != nil {

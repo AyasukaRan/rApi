@@ -37,6 +37,15 @@ type inbox struct {
 	cache        *deltaCache
 	codec        chan struct{}
 	deltaRetryAt atomic.Int64
+	deltaV2Until atomic.Int64
+}
+
+// The optional capability is covered by the existing receipt signature.
+// Both older gateways and older egress processes accept the original fields.
+type traceReceipt struct {
+	Version     int    `json:"version"`
+	Stored      string `json:"stored_sha256"`
+	DeltaFormat string `json:"trace_delta_format,omitempty"`
 }
 
 func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -208,10 +217,11 @@ func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if mode == "2" {
 		s.cache.remember(plain)
 	}
-	receipt, err := common.Marshal(struct {
-		Version int    `json:"version"`
-		Digest  string `json:"stored_sha256"`
-	}{1, fmt.Sprintf("%x", sha256.Sum256(raw))})
+	ack := traceReceipt{Version: 1, Stored: fmt.Sprintf("%x", sha256.Sum256(raw))}
+	if s.cache != nil {
+		ack.DeltaFormat = deltaMagicV2
+	}
+	receipt, err := common.Marshal(ack)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
@@ -373,7 +383,10 @@ func main() {
 		s.codec = make(chan struct{}, 2)
 		s.large = make(chan struct{}, 2)
 		if s.sending {
-			s.cache = newDeltaCache(192 << 20)
+			// Only hashes are stored here. Leave headroom on the peer for
+			// uploads that were committed but whose receipts are still in flight.
+			s.cache = newDeltaCache(320 << 20)
+			s.cache.maxEntries = 48 << 10
 			s.client = &http.Client{Transport: &http.Transport{MaxConnsPerHost: 6, MaxIdleConnsPerHost: 6}, Timeout: 47 * time.Second, CheckRedirect: s.client.CheckRedirect}
 		} else {
 			s.cache = newDeltaCache(480 << 20)

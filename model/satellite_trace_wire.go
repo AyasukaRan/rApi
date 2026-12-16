@@ -2,10 +2,12 @@ package model
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"encoding/base64"
 	"errors"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -265,10 +267,62 @@ func encodeSatelliteTraceWire(payload []byte, record satelliteTraceRecord, attac
 	return wire, nil
 }
 
+// Transactions may receive the same chunks in opposite event order. All
+// formats must acquire their unique-key locks in one order across the entire
+// transaction, including repairs for an already acknowledged wire event.
+type satelliteTraceChunkWrite struct {
+	row    RequestTracePayloadChunk
+	repair bool
+}
+
+type satelliteTraceChunkWrites map[satelliteTraceWireChunkKey]satelliteTraceChunkWrite
+
+func (pending satelliteTraceChunkWrites) stage(row RequestTracePayloadChunk, repair bool) {
+	key := satelliteTraceWireChunkKey{row.Owner, row.Bucket, row.Digest}
+	if !pending[key].repair {
+		pending[key] = satelliteTraceChunkWrite{row, repair}
+	}
+}
+
+func (pending satelliteTraceChunkWrites) flush(tx *gorm.DB) error {
+	if len(pending) == 0 {
+		return nil
+	}
+	keys := slices.SortedFunc(maps.Keys(pending), func(a, b satelliteTraceWireChunkKey) int {
+		return cmp.Or(cmp.Compare(a.Owner, b.Owner), cmp.Compare(a.Bucket, b.Bucket), cmp.Compare(a.Digest, b.Digest))
+	})
+	for len(keys) > 0 {
+		repair := pending[keys[0]].repair
+		// Keep statements below the MySQL packet limit. Splitting by conflict
+		// policy is safe only for consecutive keys in the sorted sequence.
+		rows := make([]RequestTracePayloadChunk, 0, min(32, len(keys)))
+		for len(rows) < cap(rows) {
+			item := pending[keys[len(rows)]]
+			if item.repair != repair {
+				break
+			}
+			rows = append(rows, item.row)
+		}
+		conflict := clause.OnConflict{DoNothing: true}
+		if repair {
+			conflict = clause.OnConflict{
+				Columns:   []clause.Column{{Name: "owner"}, {Name: "bucket"}, {Name: "digest"}},
+				DoUpdates: clause.AssignmentColumns([]string{"size", "data"}),
+			}
+		}
+		if err := tx.Clauses(conflict).Create(&rows).Error; err != nil {
+			return err
+		}
+		keys = keys[len(rows):]
+	}
+	return nil
+}
+
 // Only this transaction's verified chunks are reused. A process-wide receiver
 // cache could outlive database retention or a rollback and ACK missing data.
 type satelliteTraceWireImport struct {
 	chunks       map[satelliteTraceWireChunkKey]string
+	pending      satelliteTraceChunkWrites
 	decodedBytes int
 	payloadBytes int
 }
@@ -307,9 +361,6 @@ func (state *satelliteTraceWireImport) normalize(tx *gorm.DB, payload []byte) ([
 	if m.Owner != owner {
 		return nil, nil, errors.New("satellite trace wire owner mismatch")
 	}
-	if state.chunks == nil {
-		state.chunks = make(map[satelliteTraceWireChunkKey]string)
-	}
 	wanted := make(map[string]bool, len(m.Chunks))
 	for _, digest := range m.Chunks {
 		if !satelliteTraceSpoolValidID(digest) {
@@ -326,24 +377,23 @@ func (state *satelliteTraceWireImport) normalize(tx *gorm.DB, payload []byte) ([
 		if err := state.verify(chunk); err != nil {
 			return nil, nil, err
 		}
-	}
-	// Verified attachments repair a corrupt same-key row as well as creating a
-	// missing row. Never ACK an in-memory body while retaining damaged SQL data.
-	// Reconstruction and all later events share this transaction.
-	for start := 0; start < len(envelope.Chunks); start += 32 {
-		batch := envelope.Chunks[start:min(start+32, len(envelope.Chunks))]
-		if err := tx.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "owner"}, {Name: "bucket"}, {Name: "digest"}},
-			DoUpdates: clause.AssignmentColumns([]string{"size", "data"}),
-		}).Create(&batch).Error; err != nil {
-			return nil, nil, err
-		}
+		state.pending.stage(chunk, true)
 	}
 	missing := make([]string, 0, len(wanted))
 	for digest := range wanted {
-		if _, ok := state.chunks[satelliteTraceWireChunkKey{owner, m.Bucket, digest}]; !ok {
-			missing = append(missing, digest)
+		key := satelliteTraceWireChunkKey{owner, m.Bucket, digest}
+		if _, ok := state.chunks[key]; ok {
+			continue
 		}
+		// An earlier inline or legacy chunk event has not reached SQL yet.
+		if staged, ok := state.pending[key]; ok {
+			if err := state.verify(staged.row); err != nil {
+				return nil, nil, err
+			}
+			state.pending.stage(staged.row, true)
+			continue
+		}
+		missing = append(missing, digest)
 	}
 	slices.Sort(missing)
 	for start := 0; start < len(missing); start += requestTraceChunkBatch {
@@ -394,6 +444,9 @@ func (state *satelliteTraceWireImport) verify(chunk RequestTracePayloadChunk) er
 	closeErr := reader.Close()
 	if readErr != nil || closeErr != nil || len(body) != chunk.Size || requestTraceDigest(body) != chunk.Digest {
 		return errors.New("satellite trace wire chunk integrity failed")
+	}
+	if state.chunks == nil {
+		state.chunks = make(map[satelliteTraceWireChunkKey]string)
 	}
 	key := satelliteTraceWireChunkKey{chunk.Owner, chunk.Bucket, chunk.Digest}
 	if _, exists := state.chunks[key]; !exists {

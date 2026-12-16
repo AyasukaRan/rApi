@@ -14,6 +14,7 @@ import (
 
 const (
 	deltaMagic        = "TD01"
+	deltaMagicV2      = "TD02"
 	deltaHeaderSize   = len(deltaMagic) + 4 + sha256.Size
 	deltaChunkHeader  = 2 + sha256.Size
 	deltaMinChunk     = 2 << 10
@@ -33,7 +34,7 @@ var (
 	})
 	deltaDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
 		return zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(8<<20),
-			zstd.WithDecoderMaxMemory(uint64(deltaFrameLimit)))
+			zstd.WithDecoderMaxMemory(uint64(deltaFrameLimit)), zstd.WithDecoderDicts(traceDictionary))
 	})
 )
 
@@ -88,15 +89,16 @@ type deltaEntry struct {
 // A sender only tracks the receiver's known digests and logical byte budget.
 // A receiver also keeps the immutable bytes needed to expand a reference.
 type deltaCache struct {
-	mu       sync.RWMutex
-	maxBytes int
-	used     int
-	entries  map[deltaDigest]*list.Element
-	recent   list.List
+	mu         sync.RWMutex
+	maxBytes   int
+	maxEntries int
+	used       int
+	entries    map[deltaDigest]*list.Element
+	recent     list.List
 }
 
 func newDeltaCache(maxBytes int) *deltaCache {
-	return &deltaCache{maxBytes: maxBytes, entries: make(map[deltaDigest]*list.Element)}
+	return &deltaCache{maxBytes: maxBytes, maxEntries: deltaCacheEntries, entries: make(map[deltaDigest]*list.Element)}
 }
 
 func (c *deltaCache) reset() {
@@ -126,7 +128,7 @@ func (c *deltaCache) insert(item deltaEntry) {
 		c.recent.MoveToFront(e)
 		return
 	}
-	for c.used > c.maxBytes-item.size || len(c.entries) >= deltaCacheEntries {
+	for c.used > c.maxBytes-item.size || len(c.entries) >= c.maxEntries {
 		removed := c.recent.Remove(c.recent.Back()).(deltaEntry)
 		delete(c.entries, removed.digest)
 		c.used -= removed.size
@@ -211,15 +213,35 @@ func (c *deltaCache) decode(encoded []byte) ([]byte, error) {
 		return nil, err
 	}
 	frame, err := decoder.DecodeAll(encoded, nil)
-	if err != nil || len(frame) < deltaHeaderSize || string(frame[:len(deltaMagic)]) != deltaMagic {
+	if err != nil || len(frame) < deltaHeaderSize {
 		return nil, errDeltaInvalid
 	}
+	format := string(frame[:len(deltaMagic)])
 	size := int(binary.BigEndian.Uint32(frame[len(deltaMagic):]))
 	if size <= 0 || size > queueBatchLimit {
 		return nil, errDeltaInvalid
 	}
 	expected := deltaDigest(frame[deltaHeaderSize-sha256.Size : deltaHeaderSize])
 	frame = frame[deltaHeaderSize:]
+	var plain []byte
+	switch format {
+	case deltaMagic:
+		plain, err = c.decodeV1Frame(frame, size)
+	case deltaMagicV2:
+		plain, err = c.decodeV2Frame(frame, size)
+	default:
+		return nil, errDeltaInvalid
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(plain) != size || sha256.Sum256(plain) != expected {
+		return nil, errDeltaInvalid
+	}
+	return plain, nil
+}
+
+func (c *deltaCache) decodeV1Frame(frame []byte, size int) ([]byte, error) {
 	seen := make(map[deltaDigest][]byte)
 	plain := make([]byte, 0, size)
 	for count := 0; len(frame) > 0; count++ {
@@ -250,9 +272,6 @@ func (c *deltaCache) decode(encoded []byte) ([]byte, error) {
 		}
 		seen[digest] = chunk
 		plain = append(plain, chunk...)
-	}
-	if len(plain) != size || sha256.Sum256(plain) != expected {
-		return nil, errDeltaInvalid
 	}
 	return plain, nil
 }
