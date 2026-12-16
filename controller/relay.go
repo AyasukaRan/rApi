@@ -307,7 +307,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				channel = selected
 			}
 		}
-		channel, channelErr = service.PrepareChannelKeyUsage(c, relayInfo, channel, pinKeyRetry)
+		inlineAttempt := channel.Type == constant.ChannelTypeDeepSeek && hasInlineDocument(relayInfo.Request)
+		if inlineAttempt {
+			channel, channelErr = prepareDeepSeekDocuments(c, relayInfo, channel, pinKeyRetry)
+		} else {
+			channel, channelErr = service.PrepareChannelKeyUsage(c, relayInfo, channel, pinKeyRetry)
+		}
 		if channelErr != nil {
 			newAPIError = channelErr
 			break
@@ -376,6 +381,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = relayHandler(c, relayInfo)
 		}
 		finishReply()
+		if inlineAttempt {
+			relayInfo.Request = request
+		}
 		service.NormalizeClientCanceledRelayError(c.Request.Context(), newAPIError)
 		service.FinishChannelKeyUsage(c, relayInfo)
 		observation = perfmetrics.RelayObservation(c.Request.Context(), relayInfo, newAPIError)
@@ -551,6 +559,9 @@ func recordChannelKeyFailoverFailure(c *gin.Context, channel *model.Channel, inf
 			}
 			root = inner
 		}
+		if service.IsDeepSeekSharedFailure(channel.Type, root) {
+			return
+		}
 		if root.GetErrorCode() != types.ErrorCodeDoRequestFailed {
 			if root.GetErrorType() == types.ErrorTypeNewAPIError {
 				return
@@ -567,6 +578,11 @@ func recordChannelKeyFailoverFailure(c *gin.Context, channel *model.Channel, inf
 	} else if info.StreamStatus != nil {
 		outcome := info.StreamStatus.OutcomeSnapshot()
 		if outcome.EndReason == relaycommon.StreamEndReasonPanic {
+			return
+		}
+		if channel.Type == constant.ChannelTypeDeepSeek &&
+			(outcome.ErrorStatus == 0 || outcome.ErrorStatus >= 500) {
+			// An interrupted stream is not evidence of an invalid credential.
 			return
 		}
 		status, message = outcome.ErrorStatus, info.StreamStatus.Summary()
@@ -589,6 +605,18 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 	upstreamURLs := common.UpstreamAddresses(c)
 	if format == types.RelayFormatClaude {
 		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
+		return
+	}
+	if common.GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeDeepSeek {
+		detail := apiError.ToOpenAIError(upstreamURLs...)
+		if format == types.RelayFormatOpenAIResponses {
+			data, err := common.Marshal(gin.H{"type": "error", "code": apiError.GetErrorCode(), "message": detail.Message, "param": nil})
+			if err == nil {
+				_ = helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "error"}, string(data))
+			}
+			return
+		}
+		_ = helper.ObjectData(c, gin.H{"error": detail})
 		return
 	}
 	_ = helper.ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})

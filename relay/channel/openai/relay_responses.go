@@ -183,7 +183,16 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	if deepSeekTerminal && (terminalUsage != nil || info.StreamStatus.ResponseFailed()) {
 		return terminalUsage, nil
 	}
-	return accumulator.Finish(), nil
+	usage := accumulator.Finish()
+	if info.GetChannelType() == constant.ChannelTypeDeepSeek {
+		if interruption := deepSeekStreamInterruption(c, info, usage.TotalTokens > 0); interruption != nil {
+			if usage.TotalTokens == 0 {
+				return nil, interruption
+			}
+			return usage, interruption
+		}
+	}
+	return usage, nil
 }
 
 // vendorBilledResponsesUsage accepts only actual bounded final usage. Explicit

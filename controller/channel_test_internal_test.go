@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	taskdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -490,6 +491,7 @@ func TestBuildTestLogOtherInjectsTieredInfo(t *testing.T) {
 }
 
 func TestDeepSeekChannelTestLogCost(t *testing.T) {
+	require.NoError(t, i18n.Init())
 	oldTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
 	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
@@ -534,7 +536,13 @@ func TestDeepSeekChannelTestLogCost(t *testing.T) {
 			adaptor.Init(info)
 			response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))}
 			raw, apiErr := adaptor.DoResponse(ctx, response, info)
-			require.Nil(t, apiErr)
+			if tc.name == "truncated stream" {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, kittypes.ErrorCode("upstream_stream_interrupted"), apiErr.GetErrorCode())
+				assert.NotContains(t, recorder.Body.String(), "[DONE]")
+			} else {
+				require.Nil(t, apiErr)
+			}
 			usage, err := coerceTestUsage(ctx, raw, tc.stream, 42)
 			require.NoError(t, err)
 			require.NoError(t, validateTestResponseBody(recorder.Body.Bytes(), tc.stream))

@@ -26,17 +26,31 @@ import (
 )
 
 func relayDeepSeekFileUpload(c *gin.Context, upload *service.DeepSeekFileUploadInfo) {
-	if common.GetContextKeyInt(c, constant.ContextKeyChannelType) != constant.ChannelTypeDeepSeek {
-		relayFileError(c, http.StatusBadRequest, "unsupported_channel", "file parsing requires a DeepSeek channel")
+	record, payload, status, apiErr := storeDeepSeekFile(c, upload, "file-ds-"+common.GetUUID())
+	if apiErr != nil {
+		relayFileError(c, apiErr.StatusCode, string(apiErr.GetErrorCode()), apiErr.Error())
 		return
+	}
+	payload, err := deepSeekFilePublicJSON(c, payload, record.FileId)
+	if err != nil {
+		relayFileError(c, 500, "internal_error", "failed to encode file response")
+		return
+	}
+	c.Data(status, "application/json", payload)
+}
+
+// Explicit uploads and inline documents share the same page meter, reservation,
+// provider exchange and settlement. Only the explicit endpoint writes a reply.
+func storeDeepSeekFile(c *gin.Context, upload *service.DeepSeekFileUploadInfo, alias string) (record *model.RelayFile, payload []byte, status int, apiErr *types.NewAPIError) {
+	if common.GetContextKeyInt(c, constant.ContextKeyChannelType) != constant.ChannelTypeDeepSeek {
+		return nil, nil, 0, types.NewErrorWithStatusCode(errors.New("file parsing requires a DeepSeek channel"), "unsupported_channel", http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
 	info := relaycommon.GenRelayInfoOpenAI(c, &dto.GeneralOpenAIRequest{Model: "deepseek-files"})
 	info.OriginModelName = "deepseek-files"
 	info.InitChannelMeta(c)
 	pricingBody, err := common.Marshal(map[string]any{"purpose": upload.Purpose})
 	if err != nil {
-		relayFileError(c, 500, "internal_error", "failed to prepare file pricing")
-		return
+		return nil, nil, 0, types.NewErrorWithStatusCode(errors.New("failed to prepare file pricing"), "internal_error", 500, types.ErrOptionWithSkipRetry())
 	}
 	info.BillingRequestInput = &billingexpr.RequestInput{Body: pricingBody}
 	// Parse once at upload; later conversations pay tokens but no parsing fee.
@@ -48,8 +62,7 @@ func relayDeepSeekFileUpload(c *gin.Context, upload *service.DeepSeekFileUploadI
 			if errors.As(err, &apiErr) {
 				status = apiErr.StatusCode
 			}
-			relayFileError(c, status, "page_count_failed", err.Error())
-			return
+			return nil, nil, 0, types.NewErrorWithStatusCode(errors.New(err.Error()), "page_count_failed", status, types.ErrOptionWithSkipRetry())
 		}
 		c.Set("deepseek_file_usage_basis", basis)
 		usage := &billingexpr.MeteredUsage{Unit: billingexpr.BillingUnitPage, Count: upload.Pages}
@@ -57,12 +70,10 @@ func relayDeepSeekFileUpload(c *gin.Context, upload *service.DeepSeekFileUploadI
 		info.BillingMeteredUsage = usage
 		price, err := helper.ModelPriceHelper(c, info, 0, &types.TokenCountMeta{})
 		if err != nil {
-			relayFileError(c, 400, "model_price_error", err.Error())
-			return
+			return nil, nil, 0, types.NewErrorWithStatusCode(errors.New(err.Error()), "model_price_error", 400, types.ErrOptionWithSkipRetry())
 		}
 		if apiErr := service.PreConsumeBilling(c, price.QuotaToPreConsume, info); apiErr != nil {
-			relayFileError(c, apiErr.StatusCode, "billing_failed", apiErr.Error())
-			return
+			return nil, nil, 0, types.NewErrorWithStatusCode(errors.New(apiErr.Error()), "billing_failed", apiErr.StatusCode, types.ErrOptionWithSkipRetry())
 		}
 	}
 	settled := false
@@ -72,7 +83,10 @@ func relayDeepSeekFileUpload(c *gin.Context, upload *service.DeepSeekFileUploadI
 			info.Billing.Refund(c)
 		}
 		if submitted && !settled {
-			status := c.Writer.Status()
+			status := 0
+			if apiErr != nil {
+				status = apiErr.StatusCode
+			}
 			if status < 400 {
 				status = 502
 			}
@@ -84,13 +98,11 @@ func relayDeepSeekFileUpload(c *gin.Context, upload *service.DeepSeekFileUploadI
 	}()
 	storage, err := common.GetBodyStorage(c)
 	if err != nil {
-		relayFileError(c, 400, "invalid_request_error", "invalid upload")
-		return
+		return nil, nil, 0, types.NewErrorWithStatusCode(errors.New("invalid upload"), "invalid_request_error", 400, types.ErrOptionWithSkipRetry())
 	}
 	reader, err := storage.NewReader()
 	if err != nil {
-		relayFileError(c, 500, "internal_error", "failed to read upload")
-		return
+		return nil, nil, 0, types.NewErrorWithStatusCode(errors.New("failed to read upload"), "internal_error", 500, types.ErrOptionWithSkipRetry())
 	}
 	defer reader.Close()
 	_, params, _ := mime.ParseMediaType(c.GetHeader("Content-Type"))
@@ -136,48 +148,46 @@ func relayDeepSeekFileUpload(c *gin.Context, upload *service.DeepSeekFileUploadI
 	submitted = true
 	resp, err := relayFileUpstream(c, http.MethodPost, "/files", pipeReader, contentType, -1)
 	if err != nil {
-		relayFileError(c, 502, "upstream_request_failed", "file upload could not complete")
-		return
+		return nil, nil, 0, types.NewErrorWithStatusCode(errors.New("file upload could not complete"), "upstream_request_failed", 502, types.ErrOptionWithSkipRetry())
 	}
 	defer resp.Body.Close()
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, relayFileMaxResponseBytes+1))
+	payload, err = io.ReadAll(io.LimitReader(resp.Body, relayFileMaxResponseBytes+1))
 	if err != nil || len(payload) > relayFileMaxResponseBytes || !ojson.ValidBytes(payload) {
-		relayFileError(c, 502, "upstream_read_failed", "invalid file response")
-		return
+		return nil, nil, 0, types.NewErrorWithStatusCode(errors.New("invalid file response"), "upstream_read_failed", 502, types.ErrOptionWithSkipRetry())
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || ojson.GetBytes(payload, "error").Exists() {
 		status := resp.StatusCode
 		if status < 400 {
 			status = http.StatusBadGateway
 		}
-		relayFileError(c, status, "upstream_error", "provider file upload failed")
-		return
+		return nil, nil, 0, types.NewErrorWithStatusCode(errors.New("provider file upload failed"), "upstream_error", status, types.ErrOptionWithSkipRetry())
 	}
 	id := ojson.GetBytes(payload, "id").String()
 	if id == "" || len(id) > 191 {
-		relayFileError(c, 502, "upstream_error", "provider returned no valid file id")
-		return
+		return nil, nil, 0, types.NewErrorWithStatusCode(errors.New("provider returned no valid file id"), "upstream_error", 502, types.ErrOptionWithSkipRetry())
 	}
 	channel := &model.Channel{Id: info.ChannelId}
-	record := &model.RelayFile{FileId: "file-ds-" + common.GetUUID(), UpstreamFileId: id, Provider: "deepseek", UserId: info.UserId, ChannelId: info.ChannelId,
+	record = &model.RelayFile{FileId: alias, UpstreamFileId: id, Provider: "deepseek", UserId: info.UserId, ChannelId: info.ChannelId,
 		KeyIdentity: channel.KeyIdentity(common.GetContextKeyString(c, constant.ContextKeyChannelKey)), Model: upload.Model, Purpose: upload.Purpose, Filename: upload.Filename, Bytes: upload.Bytes, ExpiresAt: ojson.GetBytes(payload, "expires_at").Int()}
+	if c.GetBool("deepseek_inline_document") && upload.ExpiresAfter > 0 {
+		// A missing or unusually late provider expiry must not make a
+		// temporary reference permanent.
+		limit := info.StartTime.Unix() + upload.ExpiresAfter
+		if record.ExpiresAt <= 0 || record.ExpiresAt > limit {
+			record.ExpiresAt = limit
+		}
+	}
 	if err = record.Insert(); err != nil {
 		if deleted, deleteErr := relayFileUpstream(c, http.MethodDelete, "/files/"+url.PathEscape(id), nil, "", 0); deleteErr == nil {
 			deleted.Body.Close()
 		}
-		relayFileError(c, 500, "internal_error", "failed to record file ownership")
-		return
+		return nil, nil, 0, types.NewErrorWithStatusCode(errors.New("failed to record file ownership"), "internal_error", 500, types.ErrOptionWithSkipRetry())
 	}
 	if upload.Purpose != "user_data" {
 		service.PostTextConsumeQuota(c, info, &dto.Usage{}, nil)
 	}
 	settled = true
-	payload, err = deepSeekFilePublicJSON(c, payload, record.FileId)
-	if err != nil {
-		relayFileError(c, 500, "internal_error", "failed to encode file response")
-		return
-	}
-	c.Data(resp.StatusCode, "application/json", payload)
+	return record, payload, resp.StatusCode, nil
 }
 
 // File IDs are resource identifiers. Only their owner-scoped aliases and the

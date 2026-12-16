@@ -725,6 +725,14 @@ func TestDeepSeekInvalidKeyFailoverDatabaseMatrix(t *testing.T) {
 			}
 			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
 			require.NoError(t, db.AutoMigrate(&model.PerfMetric{}, &model.ChannelPerfMetric{}, &model.ChannelModelActivity{}, &model.ChannelBalanceSample{}, &model.Log{}))
+			if dialect.kind == "sqlite" {
+				// Serialize the observation worker and the credential transaction
+				// on this isolated database. SQLite cannot upgrade a competing
+				// read snapshot to a writer.
+				pool, err := db.DB()
+				require.NoError(t, err)
+				pool.SetMaxOpenConns(1)
+			}
 			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false", "quota_setting.enable_free_model_pre_consume": "false"}))
 			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"fallback":1}`))
 			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"deepseek-flash":0}`))

@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
@@ -22,9 +21,12 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type Adaptor struct {
@@ -33,25 +35,58 @@ type Adaptor struct {
 // CompleteJSONModePrompt runs after outbound overrides, outside raw passthrough.
 // DeepSeek requires the explicit JSON output intent to appear in message text.
 func CompleteJSONModePrompt(body []byte) []byte {
-	if ojson.GetBytes(body, "response_format.type").String() != "json_object" || !ojson.ValidBytes(body) {
+	return completeJSONModePrompt(body, false)
+}
+
+func completeJSONModePrompt(body []byte, responses bool) []byte {
+	format, list, partType := "response_format", "messages", "text"
+	if responses {
+		format, list, partType = "text.format", "input", "input_text"
+	}
+	if gjson.GetBytes(body, format+".type").String() != "json_object" || !gjson.ValidBytes(body) {
 		return body
 	}
-	messages := ojson.GetBytes(body, "messages")
-	if !messages.IsArray() {
+	root := gjson.ParseBytes(body)
+	if !rectificationObject(root) || !rectificationObject(root.Get(format)) || responses && !rectificationObject(root.Get("text")) {
 		return body
 	}
 	path, text := "", ""
+	messages := root.Get(list)
+	if responses {
+		if instructions := root.Get("instructions"); instructions.Type == gjson.String {
+			if containsJSONKeyword(instructions.String()) {
+				return body
+			}
+			path, text = "instructions", instructions.String()
+		}
+		if messages.Type == gjson.String {
+			if containsJSONKeyword(messages.String()) {
+				return body
+			}
+			path, text = list, messages.String()
+		} else if !messages.IsArray() {
+			return body
+		}
+	} else if !messages.IsArray() {
+		return body
+	}
 	for i, message := range messages.Array() {
 		role := message.Get("role").String()
-		if role != "system" && role != "user" {
+		if role != "system" && role != "user" && !(responses && role == "developer") {
+			continue
+		}
+		if !rectificationObject(message) {
+			return body
+		}
+		if kind := message.Get("type"); responses && kind.Exists() && kind.String() != "message" {
 			continue
 		}
 		content := message.Get("content")
-		if content.Type == ojson.String {
+		if content.Type == gjson.String {
 			if containsJSONKeyword(content.String()) {
 				return body
 			}
-			path, text = fmt.Sprintf("messages.%d.content", i), content.String()
+			path, text = fmt.Sprintf("%s.%d.content", list, i), content.String()
 			continue
 		}
 		if !content.IsArray() {
@@ -59,24 +94,33 @@ func CompleteJSONModePrompt(body []byte) []byte {
 		}
 		for j, block := range content.Array() {
 			value := block.Get("text")
-			if block.Get("type").String() != "text" || value.Type != ojson.String {
+			if block.Get("type").String() != partType || value.Type != gjson.String {
 				continue
 			}
-			if containsJSONKeyword(value.String()) {
+			if !rectificationObject(block) || containsJSONKeyword(value.String()) {
 				return body
 			}
-			path, text = fmt.Sprintf("messages.%d.content.%d.text", i, j), value.String()
+			path, text = fmt.Sprintf("%s.%d.content.%d.text", list, i, j), value.String()
 		}
 	}
 	if path == "" {
 		return body
 	}
 	// Append to the latest existing text so the cached prompt prefix stays intact.
-	updated, err := ojson.SetBytes(body, path, text+"\n\nRespond with a JSON object.")
+	updated, err := sjson.SetBytes(body, path, text+"\n\nRespond with a JSON object.")
 	if err != nil {
 		return body
 	}
 	return updated
+}
+
+func canonicalEffort(value string) string {
+	switch normalized := strings.ToLower(value); normalized {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		return normalized
+	default:
+		return value
+	}
 }
 
 func containsJSONKeyword(text string) bool {
@@ -238,6 +282,7 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 			request.Messages[i].Role = "system"
 		}
 	}
+	request.ReasoningEffort = canonicalEffort(request.ReasoningEffort)
 	if err := applyDeepSeekV4OpenAIThinkingSuffix(info, request); err != nil {
 		return nil, err
 	}
@@ -503,13 +548,20 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	response, err := channel.DoApiRequest(a, c, info, requestBody)
 	if err == nil && response != nil && response.StatusCode == http.StatusBadRequest &&
 		info.RelayMode == constant.RelayModeChatCompletions && info.GetFinalRequestRelayFormat() == types.RelayFormatOpenAI &&
-		!c.GetBool("deepseek_image_base64_retried") {
-		if body := retryUnsupportedImageBody(c, response); body != nil {
+		!info.ChannelSetting.PassThroughBodyEnabled && !model_setting.GetGlobalSettings().PassThroughRequestEnabled &&
+		!c.GetBool("deepseek_image_base64_retried") && !c.GetBool("deepseek_output_limit_retried") {
+		if body := retryRejectedChatBody(c, response); body != nil {
 			_ = response.Body.Close()
 			if apiErr := requestplugin.Egress(c, info, body); apiErr != nil {
 				return nil, apiErr
 			}
-			c.Set("deepseek_image_base64_retried", true)
+			rule := "deepseek_reduce_output_limit"
+			if !c.GetBool("deepseek_output_limit_retried") {
+				c.Set("deepseek_image_base64_retried", true)
+				rule = "deepseek_inline_image"
+			}
+			service.RequestPolicy(c).AddEvent(service.PolicyEvent{ChannelID: info.ChannelId, Rule: rule,
+				Decision: service.PolicyDecision{Action: "rectify", Reason: rule, Source: "deepseek_rectifier_v1"}})
 			// Stay inside this attempt: same key, both exchanges traced, one settlement.
 			response, err = channel.DoApiRequest(a, c, info, bytes.NewReader(body), c.Request.Context())
 		}

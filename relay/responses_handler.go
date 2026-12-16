@@ -74,6 +74,14 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 
 	usage, newAPIError := adaptor.DoResponse(c, httpResp, info)
 	if newAPIError != nil {
+		if info.GetChannelType() == constant.ChannelTypeDeepSeek && newAPIError.GetErrorCode() == "upstream_stream_interrupted" {
+			if partial, ok := usage.(*dto.Usage); ok && partial != nil {
+				// A partial answer has already reached the client. Settle this
+				// attempt once and let the controller send the stream error.
+				types.ErrOptionWithSkipRetry()(newAPIError)
+				ConsumeResponsesQuota(c, info, partial)
+			}
+		}
 		// reset status code 重置状态码
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 		return newAPIError

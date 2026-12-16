@@ -61,6 +61,13 @@ func RectifyChatMessages(c *gin.Context, info *relaycommon.RelayInfo, req *dto.G
 		if !ok {
 			continue
 		}
+		if m.Role == "assistant" && len(parts) == 1 {
+			if part, ok := parts[0].(map[string]any); ok && len(part) == 1 && part["type"] == "text" {
+				m.Content = []any{map[string]any{"type": "text", "text": ""}}
+				stats.EmptyText++
+				continue
+			}
+		}
 		index := -1
 		var text string
 		stringsFound := 0
@@ -144,6 +151,7 @@ func recordChatRectification(c *gin.Context, channelID int, started time.Time, s
 	}{
 		{"deepseek_plain_reasoning_summary", stats.Summaries},
 		{"deepseek_string_content", stats.Strings},
+		{"deepseek_empty_assistant_text", stats.EmptyText},
 	} {
 		if rule.count == 0 {
 			continue
@@ -175,7 +183,7 @@ func RectifyRequest(c *gin.Context, info *relaycommon.RelayInfo, body []byte, fo
 		}
 		if chat {
 			if stats.SkipReason != "" {
-				stats.Summaries, stats.Strings = 0, 0
+				stats.Summaries, stats.Strings, stats.EmptyText = 0, 0, 0
 			}
 			recordChatRectification(c, info.ChannelId, started, stats)
 		}
@@ -191,7 +199,7 @@ func RectifyRequest(c *gin.Context, info *relaycommon.RelayInfo, body []byte, fo
 	}
 	var possible bool
 	if chat {
-		possible = bytes.Contains(body, []byte(`"reasoning"`)) || hasStringContentArray(body)
+		possible = bytes.Contains(body, []byte(`"reasoning"`)) || bytes.Contains(body, []byte(`"assistant"`)) || hasStringContentArray(body)
 	} else {
 		possible = bytes.Contains(body, []byte(`"assistant"`))
 	}
@@ -228,6 +236,17 @@ func RectifyRequest(c *gin.Context, info *relaycommon.RelayInfo, body []byte, fo
 				if len(parts) > 4096 {
 					stats.SkipReason = "part_limit"
 					return body
+				}
+				if message.Get("role").String() == "assistant" && len(parts) == 1 &&
+					parts[0].Get("type").String() == "text" && rectificationObject(parts[0], "type") {
+					updated, err := sjson.Set(message.Raw, "content.0.text", "")
+					if err != nil {
+						stats.SkipReason = "edit_failed"
+						return body
+					}
+					edits = append(edits, replacement{message.Index, message.Index + len(message.Raw), updated})
+					stats.EmptyText++
+					continue
 				}
 				texts := make([]string, 0, len(parts))
 				wrapped, reasoningIndex, summary := 0, -1, ""

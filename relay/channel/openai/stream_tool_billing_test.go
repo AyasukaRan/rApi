@@ -12,10 +12,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -142,6 +144,72 @@ func TestChatStreamForwardsFirstDeltaWithoutLookahead(t *testing.T) {
 			}
 			assert.True(t, info.HasSendResponse())
 			assert.Equal(t, string(relaycommon.ResponseOutcomeCompleted), info.StreamStatus.ResponseOutcome())
+		})
+	}
+}
+
+func TestDeepSeekStreamInterruption(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+	const delta = `data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}` + "\n\n"
+	const usageFrame = `data: {"choices":[],"usage":{"prompt_tokens":32,"completion_tokens":7,"total_tokens":39}}` + "\n\n"
+	const responses = `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n"
+	for _, tc := range []struct {
+		name, body                              string
+		responses, reset, retry, done, reported bool
+	}{
+		{name: "reset before first event", reset: true, retry: true},
+		{name: "empty responses", responses: true, retry: true},
+		{name: "chat reset after output", body: delta, reset: true},
+		{name: "chat EOF", body: delta},
+		{name: "chat incomplete with bill", body: delta + usageFrame, reported: true},
+		{name: "bill without output", body: usageFrame, reported: true},
+		{name: "responses reset", responses: true, body: responses, reset: true},
+		{name: "responses missing terminal", responses: true, body: responses + "data: [DONE]\n\n"},
+		{name: "legitimate length cutoff", body: delta + `data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}` + "\n\n", done: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, recorder, resp, info := newImageTestContext(t, tc.body, "text/event-stream", true)
+			if tc.reset {
+				resp.Body = io.NopCloser(io.MultiReader(resp.Body, iotest.ErrReader(io.ErrUnexpectedEOF)))
+			}
+			info.ChannelType, info.UpstreamModelName = constant.ChannelTypeDeepSeek, "deepseek-flash"
+			info.SetEstimatePromptTokens(100)
+			info.DisablePing = true
+			var usage *dto.Usage
+			var apiErr *types.NewAPIError
+			if tc.responses {
+				info.RelayMode, info.RelayFormat = relayconstant.RelayModeResponses, types.RelayFormatOpenAIResponses
+				usage, apiErr = OaiResponsesStreamHandler(c, info, resp)
+			} else {
+				info.RelayMode, info.RelayFormat = relayconstant.RelayModeChatCompletions, types.RelayFormatOpenAI
+				usage, apiErr = OaiStreamHandler(c, info, resp)
+			}
+			if tc.done {
+				require.Nil(t, apiErr)
+				assert.Contains(t, recorder.Body.String(), "[DONE]")
+				return
+			}
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+			assert.Equal(t, types.ErrorCode("upstream_stream_interrupted"), apiErr.GetErrorCode())
+			assert.True(t, info.StreamStatus.ResponseFailed())
+			assert.NotContains(t, recorder.Body.String(), "[DONE]")
+			assert.Equal(t, !tc.retry, types.IsSkipRetryError(apiErr))
+			if tc.retry {
+				assert.Nil(t, usage)
+				assert.Empty(t, recorder.Body.String())
+				return
+			}
+			require.NotNil(t, usage)
+			if tc.reported {
+				assert.Equal(t, 39, usage.TotalTokens)
+			} else {
+				assert.Positive(t, usage.CompletionTokens)
+				assert.Equal(t, 1, strings.Count(recorder.Body.String(), "partial"))
+			}
 		})
 	}
 }

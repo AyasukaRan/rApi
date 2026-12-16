@@ -73,6 +73,13 @@ func relayFileUpstream(c *gin.Context, method string, path string, body io.Reade
 		return nil, fmt.Errorf("build http client: %w", err)
 	}
 	logger.LogDebug(c, "relay file request: %s", relaycommon.SanitizeURLForLog(req.URL.String()))
+	if c.GetBool("deepseek_inline_document") {
+		// An inline attachment and the upload credential stay on the exact
+		// verified origin. Do not modify the shared relay client's policy.
+		uploadClient := *client
+		uploadClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		return uploadClient.Do(req)
+	}
 	return client.Do(req)
 }
 

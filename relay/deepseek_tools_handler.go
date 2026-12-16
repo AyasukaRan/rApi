@@ -104,6 +104,9 @@ func DeepSeekToolsHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIErr
 
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+		if info.ChannelType == constant.ChannelTypeDeepSeek && info.RelayMode == relayconstant.RelayModeToolsFetch && httpResp.StatusCode == http.StatusNotFound {
+			types.ErrOptionWithSkipRetry()(newAPIError)
+		}
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 		return newAPIError
 	}

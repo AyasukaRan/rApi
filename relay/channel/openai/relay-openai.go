@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel/openrouter"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -198,6 +199,15 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		return deepSeekChatAccountingUsage(c, info, usage, failureUsageVerified), upstreamFailure
 	}
 
+	if info.ChannelType == constant.ChannelTypeDeepSeek && info.RelayFormat == types.RelayFormatOpenAI {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		if lastStreamData == "" {
+			if interruption := deepSeekStreamInterruption(c, info, false); interruption != nil {
+				return nil, interruption
+			}
+		}
+	}
+
 	// 处理最后的响应
 	shouldSendLastResp := true
 	lastDecodeData := lastStreamData
@@ -240,10 +250,19 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		usageVerified = info.ChannelType == constant.ChannelTypeDeepSeek && containStreamUsage && service.DeepSeekUpstreamTokenUsageVerified(common.StringToByteSlice(usageFrame))
 	}
 
-	if info.RelayFormat == types.RelayFormatOpenAI {
-		if shouldSendLastResp && !lastStreamDataSent {
-			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
+	var interruption *types.NewAPIError
+	if info.ChannelType == constant.ChannelTypeDeepSeek && info.RelayFormat == types.RelayFormatOpenAI {
+		// A usage-only probe may have a real [DONE] but no choices.
+		if !containStreamUsage || info.StreamStatus.EndReason != relaycommon.StreamEndReasonDone {
+			interruption = deepSeekStreamInterruption(c, info, containStreamUsage || responseTextBuilder.Len() > 0 || toolCount > 0)
 		}
+		if interruption != nil && !types.IsSkipRetryError(interruption) {
+			return nil, interruption
+		}
+	}
+	if info.RelayFormat == types.RelayFormatOpenAI && shouldSendLastResp && !lastStreamDataSent &&
+		(interruption == nil || ojson.Valid(lastStreamData)) {
+		_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 	}
 
 	stream := info.StreamStatus.OutcomeSnapshot()
@@ -273,9 +292,33 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
 	}
 
+	if interruption != nil || info.ChannelType == constant.ChannelTypeDeepSeek && canceled {
+		return deepSeekChatAccountingUsage(c, info, usage, usageVerified), interruption
+	}
 	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
 
 	return deepSeekChatAccountingUsage(c, info, usage, usageVerified), nil
+}
+
+// DeepSeek Chat ends with a finish_reason and Responses has its own terminal
+// event. EOF (or a bare [DONE]) cannot establish that the answer is complete.
+// The controller owns the single error envelope and any pre-output retry.
+func deepSeekStreamInterruption(c *gin.Context, info *relaycommon.RelayInfo, billed bool) *types.NewAPIError {
+	outcome := info.StreamStatus.OutcomeSnapshot()
+	if outcome.Response != relaycommon.ResponseOutcomeUnknown || c.Request.Context().Err() != nil ||
+		outcome.EndReason == relaycommon.StreamEndReasonClientGone || outcome.EndReason == relaycommon.StreamEndReasonPingFail {
+		return nil
+	}
+	detail := types.OpenAIError{
+		Code: "upstream_stream_interrupted", Type: "upstream_error",
+		Message: i18n.T(c, i18n.MsgDeepSeekStreamInterrupted),
+	}
+	info.StreamStatus.MarkFailed("upstream_stream_interrupted", detail.Type, http.StatusBadGateway)
+	err := types.WithOpenAIError(detail, http.StatusBadGateway)
+	if billed || !helper.RelayResponseReplayable(c) {
+		types.ErrOptionWithSkipRetry()(err)
+	}
+	return err
 }
 
 // observeStreamChoices collects billable function call names and records the

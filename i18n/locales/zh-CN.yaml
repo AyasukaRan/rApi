@@ -3,6 +3,13 @@
 
 # Errors returned to AI clients
 file.reference_limit: "最多允许引用 {{.Max}} 个文件"
+relay.deepseek_stream_interrupted: "上游在响应完成前中断了数据流。"
+relay.deepseek_image_unsupported: "此 DeepSeek 渠道不支持图片生成或编辑。"
+file.invalid_document: "请上传文件名和内容一致的 PDF 或 DOCX，最多 20 份，合计不超过 100 MiB。"
+file.document_unavailable: "文档处理暂时不可用。"
+file.document_account: "同一请求的文件必须属于同一上游账号。"
+file.document_credential: "此文档绑定的凭据不可用。"
+file.document_upload_failed: "无法解析附件，请检查文件格式、页数和可用额度。"
 file.image_size_limit: "图片文件不能超过 {{.Max}} MiB"
 common.database_error: "数据库出错，请联系管理员"
 auth.user_banned: "用户已被封禁"

@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,9 +22,14 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// An upstream URL fetch can report an unsupported image even when its bytes
-// are valid. Inspect only that rejection; successful requests keep their body.
-func retryUnsupportedImageBody(c *gin.Context, response *http.Response) []byte {
+var (
+	contextLimit = regexp.MustCompile(`^this model's maximum context length is ([0-9]{1,9}) tokens\. however, you requested ([0-9]{1,10}) tokens \(([0-9]{1,9}) in the messages, ([0-9]{1,9}) in the completion\)\.(?: please reduce the length of the messages or completion\.)?$`)
+	outputLimit  = regexp.MustCompile(`^invalid max_tokens value, the valid range of max_tokens is \[([0-9]{1,9}), ([0-9]{1,9})\]\.?$`)
+)
+
+// Retry only an explicit, unbilled validation rejection. Keep the exact
+// response available to the caller if no lossless correction is possible.
+func retryRejectedChatBody(c *gin.Context, response *http.Response) []byte {
 	if response == nil || response.StatusCode != http.StatusBadRequest || response.Body == nil ||
 		response.Request == nil || response.Request.GetBody == nil || c.Request.Context().Err() != nil {
 		return nil
@@ -46,8 +53,13 @@ func retryUnsupportedImageBody(c *gin.Context, response *http.Response) []byte {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if common.Unmarshal(errorBody, &rejection) != nil ||
-		!strings.Contains(strings.ToLower(rejection.Error.Message), "you have uploaded an unsupported image") {
+	if common.Unmarshal(errorBody, &rejection) != nil || gjson.GetBytes(errorBody, "usage").Exists() {
+		return nil
+	}
+	message := strings.ToLower(strings.TrimSpace(rejection.Error.Message))
+	contextMatch, limitMatch := contextLimit.FindStringSubmatch(message), outputLimit.FindStringSubmatch(message)
+	if contextMatch == nil && limitMatch == nil && !strings.Contains(message, "you have uploaded an unsupported image") &&
+		!strings.Contains(message, "failed to download image from ") {
 		return nil
 	}
 
@@ -61,6 +73,51 @@ func retryUnsupportedImageBody(c *gin.Context, response *http.Response) []byte {
 	body, err := io.ReadAll(io.LimitReader(reader, maxBodyBytes+1))
 	if err != nil || int64(len(body)) > maxBodyBytes || !gjson.ValidBytes(body) {
 		return nil
+	}
+	if contextMatch != nil || limitMatch != nil {
+		root := gjson.ParseBytes(body)
+		if !rectificationObject(root) || root.Get("max_completion_tokens").Exists() || root.Get("max_output_tokens").Exists() {
+			return nil
+		}
+		field := root.Get("max_tokens")
+		requested, err := strconv.ParseUint(field.Raw, 10, 30)
+		if field.Type != gjson.Number || err != nil || requested == 0 {
+			return nil
+		}
+		// Never truncate input or infer a budget from a local token estimate.
+		// The provider's accounting must match this exact outbound request.
+		var available uint64
+		if contextMatch != nil {
+			window, _ := strconv.ParseUint(contextMatch[1], 10, 64)
+			total, _ := strconv.ParseUint(contextMatch[2], 10, 64)
+			prompt, _ := strconv.ParseUint(contextMatch[3], 10, 64)
+			completion, _ := strconv.ParseUint(contextMatch[4], 10, 64)
+			if prompt >= window || total != prompt+completion || completion != requested {
+				return nil
+			}
+			available = window - prompt
+		} else {
+			minimum, _ := strconv.ParseUint(limitMatch[1], 10, 64)
+			available, _ = strconv.ParseUint(limitMatch[2], 10, 64)
+			if minimum > available {
+				return nil
+			}
+		}
+		if available == 0 || available >= requested {
+			return nil
+		}
+		if minimum := root.Get("min_tokens"); minimum.Exists() {
+			m, err := strconv.ParseUint(minimum.Raw, 10, 30)
+			if err != nil || m > available {
+				return nil
+			}
+		}
+		corrected, err := sjson.SetBytes(body, "max_tokens", available)
+		if err != nil || c.Request.Context().Err() != nil {
+			return nil
+		}
+		c.Set("deepseek_output_limit_retried", true)
+		return corrected
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()

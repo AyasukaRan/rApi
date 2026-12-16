@@ -122,6 +122,7 @@ func testRelayDeepSeekBufferedChat(t *testing.T, kind, dsn string) {
 		{name: "complete fields and usage", body: complete, status: 200, consumed: 1},
 		{name: "raw passthrough keeps unknown request fields", body: complete, passthrough: true, status: 200, consumed: 1},
 		{name: "client stream stays SSE", body: complete, downstreamStream: true, status: 200, consumed: 1},
+		{name: "interrupted stream settles actual usage once", body: first + `data: {"choices":[],"usage":` + usage + "}\n\n", downstreamStream: true, status: 200, consumed: 1},
 		{name: "other provider stays nonstream", body: `{"choices":[{"message":{"role":"assistant","content":"ordinary"},"finish_reason":"stop"}],"usage":` + usage + `}`, jsonResponse: true, channelType: constant.ChannelTypeOpenAI, status: 200, consumed: 1},
 		{name: "upstream JSON compatibility", body: `{"choices":[{"message":{"role":"assistant","content":"ordinary"},"finish_reason":"stop"}],"usage":` + usage + `}`, jsonResponse: true, status: 200, consumed: 1},
 		{name: "provider finish reason retained", body: strings.ReplaceAll(complete, `"finish_reason":"stop"`, `"finish_reason":"aborted"`), status: 200, consumed: 1},
@@ -311,12 +312,19 @@ func testRelayDeepSeekBufferedChat(t *testing.T, kind, dsn string) {
 				}
 			} else if fixture.downstreamStream {
 				assert.Contains(t, recorder.Body.String(), "data: ")
+				if fixture.name == "interrupted stream settles actual usage once" {
+					assert.NotContains(t, recorder.Body.String(), "[DONE]")
+					assert.Equal(t, 1, strings.Count(recorder.Body.String(), "upstream_stream_interrupted"))
+				}
 			} else if fixture.cancel {
 				assert.Empty(t, recorder.Body.String())
 			}
 			var logs []model.Log
 			require.NoError(t, db.Where("request_id = ? AND type = ?", "buffer-"+fixture.name, model.LogTypeConsume).Find(&logs).Error)
 			require.Len(t, logs, fixture.consumed, "reported usage must settle once, including a failed response")
+			if fixture.name == "interrupted stream settles actual usage once" {
+				assert.Equal(t, "failed", ojson.Get(logs[0].Other, "stream_status.response_status").String())
+			}
 			if len(logs) > 0 {
 				if fixture.estimated {
 					assert.Zero(t, logs[0].PromptTokens, "unknown input/cache must not be charged at guessed rates")
@@ -655,6 +663,44 @@ func testRelayMultiKeyFailoverResponseHeaderTimeout(t *testing.T, kind, dsn stri
 	}
 }
 
+func TestDeepSeekSharedFailuresKeepOtherKeysRoutable(t *testing.T) {
+	db := modelManagementDB(t, "sqlite", "")
+	for _, tc := range []struct {
+		name       string
+		provider   int
+		status     int
+		code       types.ErrorCode
+		quarantine bool
+	}{
+		{"dial", constant.ChannelTypeDeepSeek, 500, types.ErrorCodeDoRequestFailed, false},
+		{"upstream", constant.ChannelTypeDeepSeek, 503, types.ErrorCodeBadResponseStatusCode, false},
+		{"stream reset", constant.ChannelTypeDeepSeek, 0, "", false},
+		{"key rate", constant.ChannelTypeDeepSeek, 429, types.ErrorCodeBadResponseStatusCode, true},
+		{"balance", constant.ChannelTypeDeepSeek, 402, types.ErrorCodeBadResponseStatusCode, true},
+		{"other channel", constant.ChannelTypeOpenAI, 503, types.ErrorCodeBadResponseStatusCode, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := &model.Channel{Type: tc.provider, Name: tc.name, Models: "deepseek-flash", Group: "default", Key: "first\nsecond", Status: common.ChannelStatusEnabled,
+				ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModeFailover}}
+			require.NoError(t, db.Create(ch).Error)
+			c, _ := probeRoutingContext(ch.Models, "default")
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{OriginModelName: ch.Models, RelayFormat: types.RelayFormatOpenAI, RelayMode: relayconstant.RelayModeChatCompletions, ChannelMeta: &relaycommon.ChannelMeta{ApiKey: "first", ChannelType: ch.Type}}
+			service.MarkGroupKeyAttempt(c, ch, "first")
+			var apiErr *types.NewAPIError
+			if tc.status == 0 {
+				info.StreamStatus = relaycommon.NewStreamStatus()
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, io.ErrUnexpectedEOF)
+			} else {
+				apiErr = types.NewOpenAIError(errors.New("provider failure"), tc.code, tc.status)
+			}
+			recordChannelKeyFailoverFailure(c, ch, info, apiErr, common.GetPointer(false))
+			assert.Equal(t, tc.quarantine, ch.RelayCredentialProbeError(ch.Models, "first") != nil)
+			assert.Nil(t, ch.RelayCredentialProbeError(ch.Models, "second"))
+		})
+	}
+}
+
 func TestFailoverRecoveryDoesNotProbeNonConversationRequests(t *testing.T) {
 	db := modelManagementDB(t, "sqlite", "")
 	for _, test := range []struct {
@@ -976,6 +1022,28 @@ func TestRelayKeepAliveHonorsStreamSettings(t *testing.T) {
 			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 			require.Equal(t, "error", response["type"])
 		})
+	}
+}
+
+func TestDeepSeekStreamErrorAfterKeepAlive(t *testing.T) {
+	for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatOpenAIResponses} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/stream", nil)
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeDeepSeek)
+		helper.SetEventStreamHeaders(c)
+		require.NoError(t, helper.PingData(c))
+		apiErr := types.WithOpenAIError(types.OpenAIError{Code: "upstream_stream_interrupted", Type: "upstream_error", Message: "Stream interrupted."}, http.StatusBadGateway)
+		writeRelayStreamError(c, format, apiErr)
+		body := recorder.Body.String()
+		assert.Equal(t, 1, strings.Count(body, "upstream_stream_interrupted"))
+		assert.NotContains(t, body, "[DONE]")
+		if format == types.RelayFormatOpenAIResponses {
+			assert.Contains(t, body, "event: error\n")
+			assert.Contains(t, body, `"type":"error"`)
+		} else {
+			assert.Contains(t, body, `"error":{`)
+		}
 	}
 }
 

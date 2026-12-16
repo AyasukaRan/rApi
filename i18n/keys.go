@@ -24,6 +24,13 @@ const (
 
 	MsgDistributorInvalidRequest               = "distributor.invalid_request"
 	MsgFileReferenceLimit                      = "file.reference_limit"
+	MsgDeepSeekStreamInterrupted               = "relay.deepseek_stream_interrupted"
+	MsgDeepSeekImageUnsupported                = "relay.deepseek_image_unsupported"
+	MsgDocumentInvalid                         = "file.invalid_document"
+	MsgDocumentUnavailable                     = "file.document_unavailable"
+	MsgDocumentAccount                         = "file.document_account"
+	MsgDocumentCredential                      = "file.document_credential"
+	MsgDocumentUploadFailed                    = "file.document_upload_failed"
 	MsgFileImageSizeLimit                      = "file.image_size_limit"
 	MsgDistributorInvalidChannelId             = "distributor.invalid_channel_id"
 	MsgDistributorChannelDisabled              = "distributor.channel_disabled"

@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 
 	"github.com/QuantumNous/new-api/common"
@@ -42,6 +43,12 @@ type RelayFile struct {
 // database failure. Both are answered to the client as a 404 so the response
 // cannot be used to probe which ids exist on the shared provider account.
 var ErrRelayFileNotFound = errors.New("file not found")
+
+// Serialise cache fills across overlapping gateway processes. A document can
+// appear in several conversations at once, including multi-file requests.
+func WithDeepSeekDocumentLock(ctx context.Context, scope string, operation func() error) error {
+	return withDatabaseOperationLock(DB, ctx, "ds-document", scope, operation)
+}
 
 func (file *RelayFile) Insert() error {
 	file.CreatedAt = common.GetTimestamp()

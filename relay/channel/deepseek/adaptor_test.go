@@ -38,6 +38,64 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDeepSeekOutputBudgetRecovery(t *testing.T) {
+	service.InitHttpClient()
+	const excess = "This model's maximum context length is 1048576 tokens. However, you requested 1129858 tokens (873858 in the messages, 256000 in the completion). Please reduce the length of the messages or completion."
+	const limit = "Invalid max_tokens value, the valid range of max_tokens is [1, 393216]"
+	for _, tc := range []struct {
+		name, message, budget, expected string
+		billed, passthrough             bool
+	}{
+		{name: "remaining context", message: excess, budget: "256000", expected: "174718"},
+		{name: "provider upper bound", message: limit, budget: "999999", expected: "393216"},
+		{name: "input alone too long", message: strings.NewReplacer("1129858", "1457610", "873858", "1201610").Replace(excess), budget: "256000"},
+		{name: "inconsistent request", message: excess, budget: "250000"},
+		{name: "minimum output", message: excess, budget: `256000,"min_tokens":200000`},
+		{name: "zero", message: limit, budget: "0"},
+		{name: "already paid", message: excess, budget: "256000", billed: true},
+		{name: "pass through", message: excess, budget: "256000", passthrough: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"messages":[{"role":"user","content":"keep this exact prompt"}],"temperature":0,"opaque":9007199254740993,"max_tokens":` + tc.budget + "}"
+			errorBody := fmt.Sprintf(`{"error":{"message":%q}}`, tc.message)
+			if tc.billed {
+				errorBody = `{"usage":{"prompt_tokens":1},` + errorBody[1:]
+			}
+			seen := make(chan string, 3)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				assert.Equal(t, "Bearer synthetic-key", r.Header.Get("Authorization"))
+				seen <- string(data)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, errorBody)
+			}))
+			defer upstream.Close()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			c.Request.Header.Set("Content-Type", "application/json")
+			info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeChatCompletions, RelayFormat: types.RelayFormatOpenAI,
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek, ChannelBaseUrl: upstream.URL, ApiKey: "synthetic-key"}}
+			info.ChannelSetting.PassThroughBodyEnabled = tc.passthrough
+			result, err := (&deepseek.Adaptor{}).DoRequest(c, info, strings.NewReader(body))
+			require.NoError(t, err)
+			response := result.(*http.Response)
+			defer response.Body.Close()
+			data, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			assert.JSONEq(t, errorBody, string(data))
+			require.NotEmpty(t, seen)
+			assert.Equal(t, body, <-seen)
+			if tc.expected != "" {
+				require.Len(t, seen, 1)
+				assert.Equal(t, strings.Replace(body, tc.budget, tc.expected, 1), <-seen)
+			}
+			assert.Empty(t, seen)
+		})
+	}
+}
+
 func TestDeepSeekUnsupportedImageFallback(t *testing.T) {
 	const imageError = `{"error":{"message":".messages[0].content[0]: You have uploaded an unsupported image. Please make sure your image is valid and in a supported image format.","type":"invalid_request_error"}}`
 	const retryError = `{"error":{"message":"You have uploaded an unsupported image: retry also rejected","type":"invalid_request_error"}}`
@@ -56,6 +114,7 @@ func TestDeepSeekUnsupportedImageFallback(t *testing.T) {
 		wantRequests, wantDownloads                      int32
 	}{
 		{name: "JSON same key recovery", status: 400, rejection: imageError, wantRequests: 2, wantDownloads: 1},
+		{name: "provider cannot download image", status: 400, rejection: `{"error":{"message":"Failed to download image from URL."}}`, wantRequests: 2, wantDownloads: 1},
 		{name: "SSE same key recovery", status: 400, rejection: imageError, stream: true, wantRequests: 2, wantDownloads: 1},
 		{name: "second rejection is final", status: 400, rejection: imageError, secondFailure: true, wantRequests: 2, wantDownloads: 1},
 		{name: "outer retry cannot repeat fallback", status: 400, rejection: imageError, secondFailure: true, outerRetry: true, wantRequests: 3, wantDownloads: 1},
@@ -763,6 +822,42 @@ func TestDeepSeekThinkingHistoryKeepsPassthroughAndOtherProvidersUntouched(t *te
 			}
 			assert.NotContains(t, actual.Messages[2], "reasoning_content")
 		})
+	}
+}
+
+func TestDeepSeekResponsesJSONAndEffort(t *testing.T) {
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}}
+	a := &deepseek.Adaptor{}
+	for _, tc := range []struct{ input, path string }{
+		{`"input":"Reply"`, "input"},
+		{`"input":[{"role":"user","content":"Reply"}]`, "input.0.content"},
+		{`"input":[{"role":"developer","content":"Keep it short"},{"role":"user","content":[{"type":"input_text","text":"Reply"}]},{"type":"reasoning","content":[{"type":"reasoning_text","text":"reason"}]},{"type":"function_call","arguments":"{\"x\":2}"}]`, "input.1.content.0.text"},
+		{`"instructions":"Reply","input":[{"type":"function_call_output","output":"do not touch"}]`, "instructions"},
+		{`"instructions":"Send JsOn","input":"Reply"`, ""},
+		{`"input":[{"type":"reasoning","content":[{"type":"reasoning_text","text":"reason"}]},{"type":"function_call","arguments":"{}"}]`, ""},
+		{`"input":[{"role":"assistant","content":"Reply"}]`, ""},
+		{`"input":[{"role":"user","content":"Reply","content":"Ambiguous"}]`, ""},
+	} {
+		body := []byte(`{"model":"deepseek-flash","reasoning":{"effort":"Low"},"text":{"format":{"type":"json_object"}},` + tc.input + `}`)
+		normalized, err := a.FinalizeResponsesRequest(info, body)
+		require.NoError(t, err)
+		assert.Equal(t, "low", ojson.GetBytes(normalized, "reasoning.effort").String())
+		assert.Equal(t, "Low", ojson.GetBytes(body, "reasoning.effort").String())
+		repeated, err := a.FinalizeResponsesRequest(info, normalized)
+		require.NoError(t, err)
+		assert.Equal(t, normalized, repeated)
+		if tc.path != "" {
+			assert.Equal(t, "Reply\n\nRespond with a JSON object.", ojson.GetBytes(normalized, tc.path).String())
+			normalized, err = ojson.SetBytes(normalized, tc.path, "Reply")
+			require.NoError(t, err)
+		}
+		assert.Equal(t, strings.Replace(string(body), `"Low"`, `"low"`, 1), string(normalized))
+	}
+	for _, effort := range []string{"Low", "High", "UNKNOWN"} {
+		in := &dto.GeneralOpenAIRequest{Model: "deepseek-flash", ReasoningEffort: effort}
+		_, err := a.ConvertOpenAIRequest(nil, info, in)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"Low": "low", "High": "high", "UNKNOWN": "UNKNOWN"}[effort], in.ReasoningEffort)
 	}
 }
 

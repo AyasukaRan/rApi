@@ -133,6 +133,31 @@ func IsRequestParameterError(err *types.NewAPIError) bool {
 	return operation_setting.ClassifyRelayError(err) == operation_setting.ErrorCategoryParameter
 }
 
+// DeepSeek shares a connection pool across credentials. A failed connection or
+// service outage can affect many keys at once. Keep the failed attempt visible,
+// but never require a credential recovery probe for this class of failure.
+func IsDeepSeekSharedFailure(channelType int, err *types.NewAPIError) bool {
+	if channelType != constant.ChannelTypeDeepSeek || err == nil || types.IsChannelError(err) {
+		return false
+	}
+	switch err.StatusCode {
+	case 401, 402, 403, 429:
+		return false
+	}
+	switch err.GetErrorCode() {
+	case types.ErrorCodeDoRequestFailed, types.ErrorCodeReadResponseBodyFailed, "upstream_stream_interrupted":
+		return true
+	}
+	if err.StatusCode != 408 && (err.StatusCode < 500 || err.StatusCode > 599) {
+		return false
+	}
+	switch err.ToOpenAIError().Type {
+	case "authentication_error", "permission_error", "invalid_api_key", "insufficient_quota":
+		return false
+	}
+	return RelayErrorSource(err) != "local"
+}
+
 func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
 	if err == nil {
 		return
@@ -140,7 +165,7 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	upstreamURLs := common.UpstreamAddresses(c)
 	message := relayLogErrorText(c, relayInfo, err.MaskSensitiveErrorWithStatusCode(upstreamURLs...))
 	logger.LogError(c, common.LogText("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(message)))
-	if ShouldDisableChannel(err) && channelError.AutoBan {
+	if channelError.AutoBan && !IsDeepSeekSharedFailure(channelError.ChannelType, err) && ShouldDisableChannel(err) {
 		reason := message
 		gopool.Go(func() {
 			DisableChannel(channelError, reason)

@@ -383,6 +383,9 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 			if tc.status < 200 || tc.status >= 300 {
 				require.NotNil(t, apiErr)
 				assert.Equal(t, tc.status, apiErr.StatusCode)
+				if tc.path == fetch && tc.status == http.StatusNotFound {
+					assert.True(t, types.IsSkipRetryError(apiErr))
+				}
 				return
 			}
 			require.Nil(t, apiErr)

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -16,6 +17,17 @@ import (
 // FinalizeResponsesRequest normalizes the effective history and thinking mode
 // after channel parameter overrides, preserving unrelated raw JSON fields.
 func (a *Adaptor) FinalizeResponsesRequest(info *relaycommon.RelayInfo, body []byte) ([]byte, error) {
+	if info.GetChannelType() == constant.ChannelTypeDeepSeek && !info.ChannelSetting.PassThroughBodyEnabled {
+		if effort := gjson.GetBytes(body, "reasoning.effort"); effort.Type == gjson.String {
+			if normalized := canonicalEffort(effort.String()); normalized != effort.String() {
+				if updated, err := sjson.SetBytes(body, "reasoning.effort", normalized); err == nil {
+					body = updated
+					info.SetReasoningEffort(normalized)
+				}
+			}
+		}
+		body = completeJSONModePrompt(body, true)
+	}
 	baseURL := "https://api.deepseek.com"
 	if info != nil && info.ChannelMeta != nil && info.ChannelBaseUrl != "" {
 		baseURL = info.ChannelBaseUrl

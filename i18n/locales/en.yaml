@@ -2,6 +2,13 @@
 
 # Errors returned to AI clients
 file.reference_limit: "At most {{.Max}} file references are allowed"
+relay.deepseek_stream_interrupted: "The upstream stream ended before the response completed."
+relay.deepseek_image_unsupported: "This DeepSeek channel does not support image generation or editing."
+file.invalid_document: "Provide PDF or DOCX attachments with matching file names and content. Use at most 20 documents totaling up to 100 MiB."
+file.document_unavailable: "Document processing is temporarily unavailable."
+file.document_account: "Files in one request must belong to the same upstream account."
+file.document_credential: "The credential for this document is unavailable."
+file.document_upload_failed: "Unable to parse the attached document. Check its format, page count and available quota."
 file.image_size_limit: "Image file must not exceed {{.Max}} MiB"
 common.database_error: "Database error, please contact the administrator"
 auth.user_banned: "User has been banned"

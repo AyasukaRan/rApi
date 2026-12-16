@@ -29,6 +29,7 @@ type RectificationStats struct {
 	DurationUS int64  `json:"duration_us"`
 	Summaries  int    `json:"summaries"`
 	Strings    int    `json:"strings"`
+	EmptyText  int    `json:"empty_text,omitempty"`
 	Preserved  int    `json:"preserved,omitempty"`
 	SkipReason string `json:"skip_reason,omitempty"`
 }
@@ -166,7 +167,8 @@ func RecordPolicyFailure(c *gin.Context, channelID int, err *types.NewAPIError, 
 	}
 	state.AddEvent(event)
 	event.Decision, event.Health = decision, "unchanged"
-	if source != "local" && decision.Reason != "same_key_transient_retry" && c.GetBool("auto_ban") && ShouldDisableChannel(err) {
+	if source != "local" && decision.Reason != "same_key_transient_retry" && c.GetBool("auto_ban") &&
+		!IsDeepSeekSharedFailure(common.GetContextKeyInt(c, constant.ContextKeyChannelType), err) && ShouldDisableChannel(err) {
 		event.Health = "channel_disable_requested"
 		if common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey) {
 			event.Health = "key_disable_requested"

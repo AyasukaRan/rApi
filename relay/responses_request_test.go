@@ -276,6 +276,10 @@ func TestDeepSeekRectificationSafeRepresentations(t *testing.T) {
 		{name: "mismatched tool remains unchanged", responses: true, fields: `"input":[` + call + `,{"role":"assistant","content":""},{"type":"function_call_output","call_id":"c2","output":"Result"}]`},
 		{name: "numeric output id is not an association", responses: true, fields: `"input":[{"type":"function_call","call_id":"1","name":"lookup","arguments":"{}"},{"role":"assistant","content":[{"type":"output_text","text":""}]},{"type":"function_call_output","call_id":1,"output":"Result"}]`},
 		{name: "off mode untouched", fields: `"reasoning_effort":"off","thinking":false,"messages":[{"role":"user","content":"Hello"}]`},
+		{name: "empty assistant placeholder", fields: `"messages":[{"role":"assistant","content":[{"type":"text"}]}]`, want: `"messages":[{"role":"assistant","content":[{"type":"text","text":""}]}]`, rules: []string{"deepseek_empty_assistant_text"}},
+		{name: "missing user text untouched", fields: `"messages":[{"role":"user","content":[{"type":"text"}]}]`},
+		{name: "explicit null stays null", fields: `"messages":[{"role":"assistant","content":[{"type":"text","text":null}]}]`},
+		{name: "signed text stays intact", fields: `"messages":[{"role":"assistant","content":[{"type":"text","signature":"opaque"}]}]`},
 		{name: "responses off untouched", responses: true, fields: `"reasoning":{"effort":"off"},"input":[]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

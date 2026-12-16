@@ -1,7 +1,10 @@
 package controller
 
 import (
+	"archive/zip"
 	"bytes"
+	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -12,7 +15,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
@@ -20,7 +25,12 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -331,6 +341,201 @@ func verifyDeepSeekFileCRUD(t *testing.T, file *model.RelayFile, channel *model.
 	other, err := model.GetRelayFile(2, file.FileId)
 	require.NoError(t, err)
 	assert.Equal(t, "other-owner-file", other.UpstreamFileId, "delete must remain owner scoped")
+}
+
+func TestDeepSeekInlineDocuments(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	var contents bytes.Buffer
+	archive := zip.NewWriter(&contents)
+	for _, name := range []string{"[Content_Types].xml", "word/document.xml"} {
+		p, err := archive.Create(name)
+		require.NoError(t, err)
+		_, err = io.WriteString(p, "<synthetic/>")
+		require.NoError(t, err)
+	}
+	require.NoError(t, archive.Close())
+	doc := "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64," + base64.StdEncoding.EncodeToString(contents.Bytes())
+	part := fmt.Sprintf(`{"type":"file","file":{"filename":"private-name.docx","file_data":%q}}`, doc)
+	chat := `{"model":"deepseek-flash","messages":[{"role":"user","content":[{"type":"text","text":"read"},` + part + "," + part + `]}]}`
+	responses := fmt.Sprintf(`{"model":"deepseek-flash","input":[{"role":"user","content":[{"type":"input_file","filename":"another-name.docx","file_data":%q}]}]}`, doc)
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			require.NoError(t, db.AutoMigrate(&model.Log{}, &model.RelayFile{}, &model.Token{}, &model.UserSubscription{}, &model.ChannelBalanceSample{}, &model.SatelliteAccountingState{}, &model.SatelliteLogOutbox{}))
+			if dialect.kind == "sqlite" {
+				pool, err := db.DB()
+				require.NoError(t, err)
+				pool.SetMaxOpenConns(1)
+			}
+			oldLogs, oldBatch, oldTrace, oldQuota := common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RequestTraceEnabled, common.QuotaPerUnit
+			common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RequestTraceEnabled, common.QuotaPerUnit = true, false, false, 500000
+			t.Cleanup(func() {
+				common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RequestTraceEnabled, common.QuotaPerUnit = oldLogs, oldBatch, oldTrace, oldQuota
+			})
+			t.Setenv("REQUEST_SETTLEMENT_ENABLED", "true")
+			oldExport := common.DataExportEnabled
+			common.DataExportEnabled = false
+			t.Cleanup(func() { common.DataExportEnabled = oldExport })
+			require.NoError(t, model.InitRequestSettlementStore())
+			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false", "billing_setting.billing_mode": `{"deepseek-files":"tiered_expr"}`, "billing_setting.billing_expr": `{"deepseek-files":"tier(\"page\", fixed(0.0015)) * document_pages"}`}))
+			user := &model.User{Id: 5578021, Username: "inline-doc", Password: "unused", Group: "default", Status: common.UserStatusEnabled, Quota: 1000000, AffCode: "docfile"}
+			require.NoError(t, db.Create(user).Error)
+			token := &model.Token{UserId: user.Id, Key: "fixture-doc-token", Name: "fixture-doc", RemainQuota: 1000000, Status: common.TokenStatusEnabled}
+			require.NoError(t, db.Create(token).Error)
+			ch := &model.Channel{Name: "documents", Type: constant.ChannelTypeDeepSeek, Key: "doc-first\ndoc-other", Models: "deepseek-flash", Group: "default", Status: common.ChannelStatusEnabled, BaseURL: common.GetPointer("https://api.deepseek.com"),
+				ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling}}
+			require.NoError(t, db.Create(ch).Error)
+			socket := filepath.Join(t.TempDir(), "meter.sock")
+			if len(socket) >= 103 {
+				dir, err := os.MkdirTemp("/tmp", "doc-")
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = os.Remove(dir) })
+				socket = filepath.Join(dir, "meter.sock")
+			}
+			listener, err := net.Listen("unix", socket)
+			require.NoError(t, err)
+			var paginations atomic.Int32
+			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/pages?format=docx", r.URL.RequestURI())
+				data, readErr := io.ReadAll(r.Body)
+				assert.NoError(t, readErr)
+				assert.Equal(t, contents.Bytes(), data)
+				paginations.Add(1)
+				_, _ = io.WriteString(w, `{"pages":2,"basis":"local_pagination","engine":"synthetic"}`)
+			})}
+			go func() { _ = server.Serve(listener) }()
+			t.Cleanup(func() { _ = server.Close() })
+			t.Setenv("DEEPSEEK_DOCUMENT_PAGES_SOCKET", socket)
+			service.ResetProxyClientCache()
+			service.InitHttpClient()
+			client, err := service.GetHttpClientWithProxySettings("", dto.ChannelSettings{})
+			require.NoError(t, err)
+			previous := client.Transport
+			t.Cleanup(func() { client.Transport = previous })
+			var uploads atomic.Int32
+			client.Transport = channelProbeTestTransport(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				assert.Equal(t, "https://api.deepseek.com/files", r.URL.String())
+				assert.Equal(t, "Bearer doc-first", r.Header.Get("Authorization"))
+				assert.Empty(t, r.Header.Get("Cookie"))
+				form, parseErr := r.MultipartReader()
+				if !assert.NoError(t, parseErr) {
+					return nil, parseErr
+				}
+				for _, want := range []string{"text_recognition", "created_at", "86400", contents.String()} {
+					part, readErr := form.NextPart()
+					if !assert.NoError(t, readErr) {
+						return nil, readErr
+					}
+					data, readErr := io.ReadAll(part)
+					assert.NoError(t, readErr)
+					assert.Equal(t, want, string(data))
+					if part.FormName() == "file" {
+						assert.Equal(t, "document.docx", part.FileName())
+					}
+				}
+				_, parseErr = form.NextPart()
+				assert.ErrorIs(t, parseErr, io.EOF)
+				n := uploads.Add(1)
+				payload := fmt.Sprintf(`{"object":"file","id":"file-api-fixture%d"}`, n)
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(payload)), Request: r}, nil
+			})
+			prepare := func(body, key string, response bool) (*gin.Context, *relaycommon.RelayInfo, *types.NewAPIError) {
+				c, _ := probeRoutingContext(ch.Models, "default")
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Request.Header.Set("Cookie", "private-fixture")
+				c.Set("id", user.Id)
+				c.Set("token_id", token.Id)
+				c.Set("token_key", token.Key)
+				c.Set("token_group", "default")
+				c.Set("username", user.Username)
+				c.Set("user_setting", dto.UserSetting{BillingPreference: "wallet_only"})
+				c.Set(common.RequestIdKey, "parent-id")
+				require.Nil(t, middleware.SetupContextForSelectedChannel(c, ch, ch.Models))
+				c.Set("channel_key", key)
+				var req dto.Request = &dto.GeneralOpenAIRequest{}
+				if response {
+					req = &dto.OpenAIResponsesRequest{}
+					c.Request.URL.Path = "/v1/responses"
+				}
+				require.NoError(t, common.UnmarshalJsonStr(body, req))
+				require.True(t, hasInlineDocument(req))
+				info := relaycommon.GenRelayInfoOpenAI(c, req)
+				if response {
+					info = relaycommon.GenRelayInfoResponses(c, req.(*dto.OpenAIResponsesRequest))
+				}
+				_, apiErr := prepareDeepSeekDocuments(c, info, ch, false)
+				assert.False(t, c.Writer.Written())
+				assert.Equal(t, "parent-id", c.GetString(common.RequestIdKey))
+				assert.Empty(t, c.GetString(string(constant.ContextKeyConsumeLogRequestID)))
+				return c, info, apiErr
+			}
+			feedCtx, stopFeed := context.WithCancel(t.Context())
+			feedDone := model.StartLiveLogFeed(feedCtx)
+			t.Cleanup(func() { stopFeed(); <-feedDone })
+			cursor := model.LiveLogCursor()
+			c, info, apiErr := prepare(chat, "doc-first", false)
+			require.Nil(t, apiErr)
+			assert.True(t, service.GetChannelConstraints(c).SuppressesRetry())
+			raw, err := common.Marshal(info.Request)
+			require.NoError(t, err)
+			assert.NotContains(t, string(raw), "file_data")
+			for _, i := range []string{"1", "2"} {
+				assert.Equal(t, "file-api-fixture1", ojson.GetBytes(raw, "messages.0.content."+i+".file_id").String())
+			}
+			ch.ChannelInfo.MultiKeyMode = constant.MultiKeyModeWeightedUsage
+			require.NoError(t, db.Model(ch).Update("channel_info", ch.ChannelInfo).Error)
+			c, info, apiErr = prepare(responses, "doc-other", true)
+			require.Nil(t, apiErr)
+			assert.Equal(t, "doc-first", c.GetString("channel_key"))
+			assert.Equal(t, "file-api-fixture1", ojson.GetBytes(info.Request.(*dto.OpenAIResponsesRequest).Input, "0.content.0.file_id").String())
+			require.EqualValues(t, 1, uploads.Load())
+			assert.EqualValues(t, 1, paginations.Load())
+			waitDelivered := func(count int) {
+				t.Helper()
+				// SQL settlement precedes the asynchronous live-log notification.
+				// Wait for that publication before restoring the database fixture.
+				require.Eventually(t, func() bool {
+					refs, _, reset := model.LiveLogChanges(cursor, user.Id)
+					return !reset && len(refs) == count
+				}, 5*time.Second, 10*time.Millisecond)
+			}
+			waitDelivered(1)
+			var rows []model.Log
+			require.NoError(t, db.Where("user_id = ? AND model_name = ?", user.Id, "deepseek-files").Find(&rows).Error)
+			require.Len(t, rows, 1)
+			assert.Equal(t, 1500, rows[0].Quota)
+			assert.NotEqual(t, "parent-id", rows[0].RequestId)
+			assert.NotContains(t, rows[0].Other, "file-api-")
+			var paid model.RequestSettlement
+			require.NoError(t, db.Where("request_id = ?", rows[0].RequestId).First(&paid).Error)
+			assert.Equal(t, 1500, paid.ActualQuota)
+			ch.ChannelInfo.MultiKeyStatusList = map[int]int{0: common.ChannelStatusManuallyDisabled}
+			require.NoError(t, db.Model(ch).Update("channel_info", ch.ChannelInfo).Error)
+			_, _, apiErr = prepare(chat, "doc-other", false)
+			require.NotNil(t, apiErr)
+			assert.EqualValues(t, 1, uploads.Load())
+			ch.ChannelInfo.MultiKeyStatusList = nil
+			require.NoError(t, db.Model(ch).Update("channel_info", ch.ChannelInfo).Error)
+			require.NoError(t, db.Model(&model.RelayFile{}).Where("user_id = ?", user.Id).Update("expires_at", 1).Error)
+			_, renewed, apiErr := prepare(chat, "doc-first", false)
+			require.Nil(t, apiErr)
+			renewedRaw, err := common.Marshal(renewed.Request)
+			require.NoError(t, err)
+			assert.Equal(t, "file-api-fixture2", ojson.GetBytes(renewedRaw, "messages.0.content.1.file_id").String())
+			assert.EqualValues(t, 2, uploads.Load())
+			waitDelivered(2)
+			_, _, apiErr = prepare(strings.ReplaceAll(chat, doc, "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,YWJj"), "doc-first", false)
+			require.NotNil(t, apiErr)
+			assert.Equal(t, 400, apiErr.StatusCode)
+			assert.EqualValues(t, 2, uploads.Load())
+		})
+	}
 }
 
 func TestDeepSeekFileUploadValidation(t *testing.T) {
