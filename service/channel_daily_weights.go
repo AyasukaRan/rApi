@@ -57,8 +57,15 @@ func ReconcileChannelDailyWeights(ctx context.Context, now time.Time) (int, erro
 		}
 		previous := channel.ChannelInfo.DailyBalanceWeights
 		applied := previous != nil && previous.AppliedDay != "" && len(previous.Weights) > 0
-		if previous != nil && previous.Day == day && applied && previous.AppliedSource != "history_24h" {
-			if previous.Status != "waiting_logs" && previous.Status != "waiting_boundaries" {
+		if previous != nil && previous.Day == day {
+			// Late usage can replace provisional weights, but a full-day scan
+			// must not run on every five-minute heartbeat.
+			if previous.PendingUsage() {
+				if now.Unix()-previous.CheckedAt < 6*3600 {
+					continue
+				}
+			} else if applied && previous.AppliedSource != "history_24h" &&
+				previous.Status != "waiting_logs" && previous.Status != "waiting_boundaries" {
 				continue
 			}
 		}
@@ -73,9 +80,9 @@ func ReconcileChannelDailyWeights(ctx context.Context, now time.Time) (int, erro
 			}
 			result.Day = day
 		}
-		// Seed only once from existing observations. The next fully verified
-		// midnight calculation always takes precedence over this provisional result.
-		if result.Status != "ready" && !applied && common.LogConsumeEnabled {
+		// Seed while waiting for the first day's evidence. Do not override
+		// a known gap, recharge or balance mismatch with a looser estimate.
+		if !applied && (result.Status == "waiting_boundaries" || result.Status == "waiting_logs") {
 			result, err = reconcileHistoricalDailyWeights(ctx, channel, now.Unix())
 			if err != nil {
 				failures = errors.Join(failures, err)
@@ -383,9 +390,10 @@ func reconcileDailyWeightSamples(ctx context.Context, channel *model.Channel, st
 			return result, nil
 		}
 	}
-	for after := 0; ; {
+	cursorAt, afterID := usageStart, 0
+	for {
 		pageCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		logs, err := model.ListChannelDailyUsagePage(pageCtx, channel.Id, usageStart, usageEnd, after)
+		logs, err := model.ListChannelDailyUsagePage(pageCtx, channel.Id, cursorAt, usageEnd, afterID)
 		cancel()
 		if err != nil {
 			return nil, err
@@ -418,8 +426,8 @@ func reconcileDailyWeightSamples(ctx context.Context, channel *model.Channel, st
 			if log.Type == model.LogTypeError {
 				row.errorRequests++
 			}
+			row.Requests++
 			if historical && row.Status == "incomplete_history" {
-				row.Requests++
 				row.UnconfirmedRequests++
 				continue
 			}
@@ -429,22 +437,16 @@ func reconcileDailyWeightSamples(ctx context.Context, channel *model.Channel, st
 			}
 			cost, quote, err := costLog(&log, row.Currency)
 			if err != nil {
-				if historical {
-					row.Requests++
-					if log.Type == model.LogTypeError {
-						row.UnconfirmedRequests++
-					} else {
-						// Unknown successful model/metering cannot silently turn
-						// into external consumption. Retain this account's share.
-						row.Status, row.Evidence = "incomplete_history", "retained_target_share"
-					}
-					continue
+				if historical && log.Type != model.LogTypeError {
+					row.Status, row.Evidence = "incomplete_history", "retained_target_share"
+				} else {
+					// The account is known. Deduct only verified official costs
+					// and expose its remaining balance drop as an upper bound.
+					row.UnconfirmedRequests++
 				}
-				result.Status = "usage_incomplete"
-				return result, nil
+				continue
 			}
 			row.usage = row.usage.Add(cost)
-			row.Requests++
 			if historical && (!log.IsStream || log.Type == model.LogTypeError) {
 				row.EstimatedRequests++
 			}
@@ -456,33 +458,28 @@ func reconcileDailyWeightSamples(ctx context.Context, channel *model.Channel, st
 		if len(logs) < 256 {
 			break
 		}
-		after = logs[len(logs)-1].Id
+		last := logs[len(logs)-1]
+		cursorAt, afterID = last.CreatedAt, last.Id
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 	}
-	if historical {
-		pricedRequests := int64(0)
-		for _, row := range accounts {
-			if row.errorRequests > 0 && row.successfulRequests == 0 {
-				row.Status, row.Evidence = "incomplete_history", "retained_target_share"
-			}
-			if row.Status != "incomplete_history" {
-				pricedRequests += row.successfulRequests
-			}
+	var pricedRequests int64
+	unconfirmed := false
+	for _, row := range accounts {
+		unconfirmed = unconfirmed || row.UnconfirmedRequests > 0
+		if row.successfulRequests == 0 && (row.UnconfirmedRequests > 0 || historical && row.errorRequests > 0) {
+			// Without any verifiable usage, a busy account could appear to
+			// have spent its entire balance externally. Preserve its share.
+			row.Status, row.Evidence = "incomplete_history", "retained_target_share"
 		}
-		if pricedRequests == 0 {
-			result.Status = "usage_incomplete"
-			return result, nil
+		if row.Status != "incomplete_history" {
+			pricedRequests += row.successfulRequests
 		}
 	}
 	maxPerKey := decimal.Zero
 	perKey := make(map[string]decimal.Decimal, len(identities))
 	retainedKeys := make(map[string]bool)
-	unconfirmed := false
-	for _, row := range accounts {
-		unconfirmed = unconfirmed || row.UnconfirmedRequests > 0
-	}
 	for _, account := range slices.Sorted(maps.Keys(accounts)) {
 		row := accounts[account]
 		if row.Status == "incomplete_history" {
@@ -502,7 +499,7 @@ func reconcileDailyWeightSamples(ctx context.Context, channel *model.Channel, st
 		}
 		external := first.Sub(last).Sub(row.usage)
 		row.GatewayUsage, row.ExternalUsage = row.usage.String(), external.String()
-		row.ExternalUsageUpperBound = historical && unconfirmed
+		row.ExternalUsageUpperBound = row.UnconfirmedRequests > 0 || historical && unconfirmed
 		row.PriceVersions = slices.Sorted(maps.Keys(row.versions))
 		row.Status = "ready"
 		if external.IsNegative() {
@@ -534,11 +531,21 @@ func reconcileDailyWeightSamples(ctx context.Context, channel *model.Channel, st
 	if result.Status == "balance_mismatch" {
 		return result, nil
 	}
+	if pricedRequests == 0 && (historical || unconfirmed) {
+		result.Status = "usage_incomplete"
+		return result, nil
+	}
 	if !maxPerKey.IsPositive() {
 		result.Status = "no_external_usage"
 		return result, nil
 	}
 	if len(retainedKeys) > 0 {
+		if !historical {
+			keys := channel.GetKeys()
+			for i, key := range keyConfigs {
+				keyConfigs[i].RoutingWeight = channel.EffectiveRoutingWeightForKey(keys[key.KeyIndex])
+			}
+		}
 		// Keep incomplete-history credentials' original target shares. Scaling
 		// only the measured Keys to 1000 would otherwise silently starve a newly
 		// added Key whose previous target was, for example, one twelfth.

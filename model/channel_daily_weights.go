@@ -68,6 +68,23 @@ type ChannelDailyWeightResult struct {
 	BalanceConfigurationHash string                     `json:"balance_configuration_hash,omitempty"`
 }
 
+// PendingUsage distinguishes a provisional allocation from a settled day.
+// Only the primary's background job revisits these records.
+func (r *ChannelDailyWeightResult) PendingUsage() bool {
+	if r.Source != "calendar_day" {
+		return false
+	}
+	if r.Status == "usage_incomplete" {
+		return true
+	}
+	for _, account := range r.Accounts {
+		if account.UnconfirmedRequests > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (channel *Channel) ApplyDailyBalanceWeighting(input *ChannelDailyBalanceWeighting) error {
 	if input == nil {
 		return nil
@@ -156,7 +173,9 @@ func SaveChannelDailyWeights(ctx context.Context, source *Channel, result *Chann
 			}
 			comparable := *previous
 			comparable.CheckedAt = result.CheckedAt
-			if reflect.DeepEqual(&comparable, result) {
+			// An unchanged provisional result still needs its next review
+			// deferred. Otherwise every scheduler tick rescans the entire day.
+			if reflect.DeepEqual(&comparable, result) && !result.PendingUsage() {
 				return nil
 			}
 		}
@@ -170,11 +189,13 @@ func SaveChannelDailyWeights(ctx context.Context, source *Channel, result *Chann
 	return err
 }
 
-// ListChannelDailyUsagePage never reads trace bodies or performs work on relay.
-func ListChannelDailyUsagePage(ctx context.Context, channelID int, start, end int64, after int) ([]Log, error) {
+// ListChannelDailyUsagePage seeks within the existing (created_at, id) index.
+// IDs alone can start a daily scan at the beginning of the entire log history.
+func ListChannelDailyUsagePage(ctx context.Context, channelID int, start, end int64, afterID int) ([]Log, error) {
 	var rows []Log
 	err := LOG_DB.WithContext(ctx).Select("id", "channel_id", "created_at", "type", "model_name", "prompt_tokens", "completion_tokens", "is_stream", "other").
-		Where("channel_id = ? AND created_at >= ? AND created_at < ? AND id > ?", channelID, start, end, after).
-		Where("type IN ?", []int{LogTypeConsume, LogTypeError, LogTypeTestConsume}).Order("id").Limit(256).Find(&rows).Error
+		Where("channel_id = ? AND created_at >= ? AND created_at < ?", channelID, start, end).
+		Where("(created_at > ? OR id > ?)", start, afterID).
+		Where("type IN ?", []int{LogTypeConsume, LogTypeError, LogTypeTestConsume}).Order("created_at, id").Limit(256).Find(&rows).Error
 	return rows, err
 }

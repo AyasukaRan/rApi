@@ -465,6 +465,7 @@ func runDailyBalanceReferenceCases(t *testing.T, db, logDB *gorm.DB) {
 	t.Setenv("SATELLITE_SYNC_NODES", "")
 	require.NoError(t, db.AutoMigrate(&model.ChannelBalanceSample{}, &model.SystemInstance{}))
 	channel := &model.Channel{Name: "daily reference", Type: constant.ChannelTypeDeepSeek, Key: "daily-reference-a\ndaily-reference-b\ndaily-reference-c", Group: "default", ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 3, MultiKeyMode: constant.MultiKeyModeWeightedUsage}}
+	channel.ChannelInfo.DailyBalanceWeighting = &model.ChannelDailyBalanceWeighting{Enabled: true}
 	require.NoError(t, db.Create(channel).Error)
 	t.Cleanup(func() {
 		require.NoError(t, logDB.Where("channel_id = ?", channel.Id).Delete(&model.Log{}).Error)
@@ -473,7 +474,6 @@ func runDailyBalanceReferenceCases(t *testing.T, db, logDB *gorm.DB) {
 	})
 	a, b := channel.KeyIdentity("daily-reference-a"), channel.KeyIdentity("daily-reference-b")
 	c := channel.KeyIdentity("daily-reference-c")
-	channel.ChannelInfo.DailyBalanceWeighting = &model.ChannelDailyBalanceWeighting{Enabled: true}
 	identities, err := channel.BalanceHistoryIdentityByKey()
 	require.NoError(t, err)
 	start := time.Date(2026, time.December, 4, 0, 0, 0, 0, time.FixedZone("CST", 8*3600)).Unix()
@@ -715,15 +715,111 @@ func runDailyBalanceReferenceCases(t *testing.T, db, logDB *gorm.DB) {
 			require.NoError(t, logDB.Model(&model.Log{}).Where("id = ?", log.Id).Update("created_at", log.CreatedAt).Error)
 		}
 	})
-	broken := logs[0]
-	broken.Id = 0
-	broken.Type = model.LogTypeError
-	broken.PromptTokens = 0
-	require.NoError(t, logDB.Create(&broken).Error)
-	result, err = reconcileDailyWeightChannel(t.Context(), channel, start, end, end+3600)
-	require.NoError(t, err)
-	assert.Equal(t, "usage_incomplete", result.Status, "an error record with discarded usage does not prove the upstream call was free")
-	require.NoError(t, logDB.Delete(&broken).Error)
+	t.Run("late synchronized logs sharing a second span multiple pages", func(t *testing.T) {
+		// Later IDs can have earlier timestamps than both existing requests.
+		late := make([]model.Log, 257)
+		for i := range late {
+			late[i] = model.Log{ChannelId: channel.Id, CreatedAt: start + 20, Type: model.LogTypeConsume,
+				ModelName: "deepseek-flash", PromptTokens: 1000, IsStream: true, Other: logs[0].Other}
+		}
+		require.NoError(t, logDB.CreateInBatches(&late, 20).Error)
+		t.Cleanup(func() { require.NoError(t, logDB.Delete(&late).Error) })
+		got, err := reconcileDailyWeightChannel(t.Context(), channel, start, end, end+3600)
+		require.NoError(t, err)
+		require.Equal(t, "ready", got.Status)
+		assert.Equal(t, map[string]int{a: 337, b: 337, c: 1000}, got.Weights)
+		for _, account := range got.Accounts {
+			if slices.Contains(account.KeyIdentities, a) {
+				assert.EqualValues(t, 259, account.Requests)
+				assert.Equal(t, "3.257", account.GatewayUsage)
+			}
+		}
+	})
+	t.Run("partial day uses confirmed official costs and revisits missing evidence", func(t *testing.T) {
+		oldLogging := common.LogConsumeEnabled
+		common.LogConsumeEnabled = true
+		t.Cleanup(func() { common.LogConsumeEnabled = oldLogging })
+		require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+		require.NoError(t, model.SaveChannelDailyWeights(t.Context(), channel, &model.ChannelDailyWeightResult{
+			Day: "2026-12-03", CheckedAt: end - 3600, Status: "ready", Source: "history_24h",
+			AppliedDay: "2026-12-03", AppliedSource: "history_24h", Weights: map[string]int{a: 1000, b: 1000, c: 1000},
+		}))
+		require.NoError(t, model.SaveChannelDailyWeights(t.Context(), channel, &model.ChannelDailyWeightResult{
+			Day: "2026-12-04", CheckedAt: end + 360, Status: "usage_incomplete", Source: "calendar_day",
+		}))
+		partial := []model.Log{
+			{ChannelId: channel.Id, CreatedAt: start + 20, Type: model.LogTypeConsume, ModelName: "deepseek-flash", CompletionTokens: 500,
+				Other: fmt.Sprintf(`{"cache_tokens":0,"admin_info":{"official_usage_key_identity":"%s","local_count_tokens":true},"stream_status":{"status":"error","end_reason":"client_gone"}}`, a)},
+			{ChannelId: channel.Id, CreatedAt: start + 21, Type: model.LogTypeConsume, ModelName: "deepseek-flash", PromptTokens: 1_000_000,
+				Other: fmt.Sprintf(`{"cache_tokens":0,"admin_info":{"key_routing":{"key_identity":"%s"},"usage_billing_path":"upstream"}}`, b)},
+			{ChannelId: channel.Id, CreatedAt: start + 22, Type: model.LogTypeError, ModelName: "deepseek-flash", Other: logs[0].Other},
+		}
+		require.NoError(t, logDB.Create(&partial).Error)
+		t.Cleanup(func() {
+			require.NoError(t, logDB.Delete(&partial).Error)
+			require.NoError(t, db.Model(channel).Update("channel_info", channel.ChannelInfo).Error)
+		})
+		run := func(now int64, processed int) *model.ChannelDailyWeightResult {
+			t.Helper()
+			n, err := ReconcileChannelDailyWeights(t.Context(), time.Unix(now, 0))
+			require.NoError(t, err)
+			require.Equal(t, processed, n)
+			var current model.Channel
+			require.NoError(t, db.First(&current, channel.Id).Error)
+			require.NotNil(t, current.ChannelInfo.DailyBalanceWeights)
+			return current.ChannelInfo.DailyBalanceWeights
+		}
+		firstCheck := end + 7*3600
+		got := run(firstCheck, 1)
+		require.Equal(t, "ready", got.Status)
+		assert.Equal(t, "2026-12-04", got.AppliedDay)
+		assert.Equal(t, "calendar_day", got.AppliedSource)
+		assert.Equal(t, map[string]int{a: 350, b: 350, c: 1000}, got.Weights)
+		require.Len(t, got.Accounts, 2)
+		for _, account := range got.Accounts {
+			if slices.Contains(account.KeyIdentities, a) {
+				assert.Equal(t, "3", account.GatewayUsage)
+				assert.Equal(t, "7", account.ExternalUsage)
+				assert.EqualValues(t, 5, account.Requests)
+				assert.EqualValues(t, 3, account.UnconfirmedRequests)
+				assert.True(t, account.ExternalUsageUpperBound)
+			} else {
+				assert.False(t, account.ExternalUsageUpperBound)
+			}
+		}
+		run(firstCheck+300, 0)
+		assert.Equal(t, got.Weights, run(firstCheck+6*3600, 1).Weights)
+		run(firstCheck+6*3600+300, 0)
+		for _, log := range partial {
+			require.NoError(t, logDB.Model(&model.Log{}).Where("id = ?", log.Id).Updates(map[string]any{
+				"type": model.LogTypeConsume, "other": logs[0].Other, "prompt_tokens": 1_000_000, "completion_tokens": 0,
+			}).Error)
+		}
+		recovered := run(firstCheck+12*3600, 1)
+		assert.Equal(t, map[string]int{a: 200, b: 200, c: 1000}, recovered.Weights)
+		for _, account := range recovered.Accounts {
+			assert.Zero(t, account.UnconfirmedRequests)
+			assert.False(t, account.ExternalUsageUpperBound)
+		}
+		run(end+20*3600, 0)
+	})
+	t.Run("missing evidence alone cannot justify routing more traffic", func(t *testing.T) {
+		unknown := model.Log{ChannelId: channel.Id, CreatedAt: start + 20, Type: model.LogTypeError, ModelName: "deepseek-flash",
+			Other: fmt.Sprintf(`{"admin_info":{"official_usage_key_identity":"%s"}}`, c)}
+		require.NoError(t, logDB.Create(&unknown).Error)
+		t.Cleanup(func() { require.NoError(t, logDB.Delete(&unknown).Error) })
+		original := *channel
+		original.ChannelInfo.DailyBalanceWeights = &model.ChannelDailyWeightResult{Weights: map[string]int{a: 250, b: 250, c: 1000}}
+		got, err := reconcileDailyWeightChannel(t.Context(), &original, start, end, end+3600)
+		require.NoError(t, err)
+		assert.Equal(t, "ready", got.Status)
+		assert.Equal(t, original.ChannelInfo.DailyBalanceWeights.Weights, got.Weights)
+		require.NoError(t, logDB.Model(&model.Log{}).Where("id = ?", unknown.Id).Update("other", "{}").Error)
+		got, err = reconcileDailyWeightChannel(t.Context(), channel, start, end, end+3600)
+		require.NoError(t, err)
+		assert.Equal(t, "usage_incomplete", got.Status)
+		assert.Empty(t, got.Weights, "unattributed records cannot be assigned to an account")
+	})
 	require.NoError(t, db.Delete(&samples[0]).Error)
 	result, err = reconcileDailyWeightChannel(t.Context(), channel, start, end, end+3600)
 	require.NoError(t, err)
