@@ -837,7 +837,7 @@ func TestKeyUsageRoutingSnapshotAcrossNodes(t *testing.T) {
 		common.OptionMapRWMutex.Unlock()
 		assert.NoError(t, primary.Close())
 		assert.NoError(t, satellite.Close())
-		assert.NoError(t, db.Migrator().DropTable(&model.KeyUsageArchive{}, &model.SatelliteLogReceipt{}, &model.SatelliteLogOutbox{}))
+		assert.NoError(t, db.Migrator().DropTable(&model.KeyUsageArchive{}, &model.KeyUsageBucketVersion{}, &model.SatelliteLogReceipt{}, &model.SatelliteLogOutbox{}))
 	})
 	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	channel := model.Channel{Type: 1, Name: "routing", Key: "fixture"}

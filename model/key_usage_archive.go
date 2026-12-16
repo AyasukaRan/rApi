@@ -58,49 +58,11 @@ func WithKeyUsageSyncLock(ctx context.Context, operation func() error) error {
 	return withDatabaseOperationLock(DB, ctx, "sat-key-usage", common.SatelliteNodeID(), operation)
 }
 
-// SatelliteRoutingTotals reads the authoritative remote attempts for the
-// 24-hour routing window. Primary attempts remain in its own live Redis totals.
-// Only the background snapshot exchange calls this query.
-func SatelliteRoutingTotals(ctx context.Context, now int64) (*keyusage.RoutingSnapshot, error) {
-	if DB == nil || common.IsSatellite() {
-		return nil, keyusage.ErrUnavailable
-	}
-	snapshot := &keyusage.RoutingSnapshot{AsOf: now, Channels: make(map[int]map[string]keyusage.RoutingTotal)}
-	var channels []int
-	if err := DB.WithContext(ctx).Model(&Channel{}).Pluck("id", &channels).Error; err != nil {
-		return nil, err
-	}
-	for _, channel := range channels {
-		snapshot.Channels[channel] = make(map[string]keyusage.RoutingTotal)
-	}
-	var rows []struct {
-		ChannelID   int
-		KeyIdentity string
-		Tokens      int64
-		Cost        float64
-		Unknown     int64
-		Attempts    int64
-	}
-	err := DB.WithContext(ctx).Model(&KeyUsageArchive{}).
-		Select("channel_id, key_identity, SUM(input_tokens) + SUM(output_tokens) AS tokens, COALESCE(SUM(cost_usd), 0) AS cost, COUNT(*) - COUNT(cost_usd) AS unknown, COUNT(*) AS attempts").
-		Where("started_at > ? AND started_at <= ? AND source_node <> ?", now-(24*time.Hour).Milliseconds(), now+90_000, "primary").
-		Group("channel_id, key_identity").Scan(&rows).Error
-	if err != nil {
-		return nil, err
-	}
-	for _, row := range rows {
-		if keys := snapshot.Channels[row.ChannelID]; keys != nil {
-			keys[row.KeyIdentity] = keyusage.RoutingTotal{Tokens: row.Tokens, CostUSD: row.Cost, Unknown: row.Unknown, Attempts: row.Attempts}
-		}
-	}
-	return snapshot, nil
-}
-
 func MigrateKeyUsageArchive(db *gorm.DB) error {
 	if common.IsSatellite() {
 		return nil
 	}
-	return db.AutoMigrate(&KeyUsageArchive{})
+	return db.AutoMigrate(&KeyUsageArchive{}, &KeyUsageBucketVersion{})
 }
 
 func keyUsageArchiveIdentity(channelID int, id string) string {
@@ -248,7 +210,10 @@ func ImportKeyUsageArchive(ctx context.Context, sourceNode string, payload KeyUs
 				return err
 			}
 		}
-		return nil
+		if sourceNode == "primary" {
+			return nil
+		}
+		return invalidateKeyUsageBuckets(tx, rows)
 	})
 }
 
@@ -268,6 +233,11 @@ func settleArchivedKeyUsage(tx *gorm.DB, sourceNode string, payload KeyUsageArch
 	}
 	if row.ChannelID != payload.ChannelID || row.ReservationID != id || sourceNode != "" && row.SourceNode != sourceNode {
 		return keyusage.ErrConflict
+	}
+	if row.SourceNode != "primary" {
+		if err := invalidateKeyUsageBuckets(tx, []KeyUsageArchive{row}); err != nil {
+			return err
+		}
 	}
 	if payload.Operation == "correct" {
 		return tx.Model(&row).Updates(map[string]any{"cost_usd": *payload.CostUSD, "cost_actual": true, "cost_reconciled": true}).Error

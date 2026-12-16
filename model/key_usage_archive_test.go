@@ -39,12 +39,12 @@ func TestKeyUsageArchiveDatabaseMatrix(t *testing.T) {
 			t.Setenv("SATELLITE_ROLE", "")
 			t.Setenv("SATELLITE_NODE_ID", "archive-us")
 			t.Cleanup(func() {
-				require.NoError(t, db.Migrator().DropTable(&KeyUsageArchive{}, &Sub2APIBill{}, &SatelliteLogOutbox{}, &SatelliteLogReceipt{}))
+				require.NoError(t, db.Migrator().DropTable(&KeyUsageArchive{}, &KeyUsageBucketVersion{}, &Sub2APIBill{}, &SatelliteLogOutbox{}, &SatelliteLogReceipt{}))
 				LOG_DB = previousLog
 				sub2APIStorageDB.Store(previousSub2)
 				common.SetDatabaseTypes(previousMainType, previousLogType)
 			})
-			require.NoError(t, db.Migrator().DropTable(&KeyUsageArchive{}, &Sub2APIBill{}, &SatelliteLogOutbox{}, &SatelliteLogReceipt{}))
+			require.NoError(t, db.Migrator().DropTable(&KeyUsageArchive{}, &KeyUsageBucketVersion{}, &Sub2APIBill{}, &SatelliteLogOutbox{}, &SatelliteLogReceipt{}))
 			ctx := context.Background()
 			store := KeyUsageHistoryStore{}
 			started := time.Now().Add(-25 * time.Hour).UnixMilli()
@@ -66,6 +66,61 @@ func TestKeyUsageArchiveDatabaseMatrix(t *testing.T) {
 				require.NoError(t, db.First(&retained, legacy.ID).Error)
 				assert.Equal(t, legacy, retained)
 				require.NoError(t, db.Delete(&legacy).Error)
+				// Upgrade the previous release with real archived data, without
+				// assuming that existing attempts have a version stamp.
+				require.NoError(t, db.Migrator().DropTable(&KeyUsageBucketVersion{}))
+				previous := KeyUsageArchive{Identity: keyUsageArchiveIdentity(90, base.ID), ReservationID: base.ID, ChannelID: 90, KeyIdentity: base.KeyIdentity, StartedAt: started, SourceNode: "old", Status: "finished", InputTokens: 80}
+				require.NoError(t, db.Create(&previous).Error)
+				require.NoError(t, MigrateKeyUsageArchive(db))
+				require.NoError(t, MigrateKeyUsageArchive(db))
+				var retainedUsage KeyUsageArchive
+				require.NoError(t, db.First(&retainedUsage, previous.ID).Error)
+				assert.Equal(t, previous, retainedUsage)
+				assert.True(t, db.Migrator().HasIndex(&KeyUsageArchive{}, "idx_key_usage_archive_query"))
+				assert.True(t, db.Migrator().HasIndex(&KeyUsageArchive{}, "idx_key_usage_archive_retention"))
+				duplicate := previous
+				duplicate.ID = 0
+				require.Error(t, db.Create(&duplicate).Error)
+				require.NoError(t, db.Delete(&previous).Error)
+			})
+
+			t.Run("rolling totals include late inserts, corrections and exact edges", func(t *testing.T) {
+				require.NoError(t, db.AutoMigrate(&Channel{}))
+				t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&Channel{})) })
+				channel := Channel{Type: 1, Name: "bucket", Key: "fixture"}
+				require.NoError(t, db.Create(&channel).Error)
+				now := time.Now().Add(-10 * time.Minute).Truncate(5 * time.Minute).Add(time.Minute).UnixMilli()
+				cutoff := now - (24 * time.Hour).Milliseconds()
+				var entries []keyusage.ArchiveSnapshot
+				for i, at := range []int64{cutoff, cutoff + 1, now - 3600000, now + 90000, now + 90001} {
+					e := base
+					e.StartedAt, e.ID = at, fmt.Sprintf("bucket-edge-%d", i)
+					e.InputTokens, e.OutputTokens = 1<<i, 0
+					entries = append(entries, archiveSnapshot(t, e))
+				}
+				payload := KeyUsageArchivePayload{Operation: "archive", ChannelID: channel.Id, Snapshots: entries}
+				require.NoError(t, ImportKeyUsageArchive(ctx, "archive-us", payload))
+				observed, err := SatelliteRoutingTotals(ctx, now)
+				require.NoError(t, err)
+				assert.Equal(t, keyusage.RoutingTotal{Attempts: 3, Tokens: 14, Unknown: 3}, observed.Channels[channel.Id][base.KeyIdentity])
+				next, err := SatelliteRoutingTotals(ctx, now+300000)
+				require.NoError(t, err)
+				assert.Equal(t, keyusage.RoutingTotal{Attempts: 3, Tokens: 28, Unknown: 3}, next.Channels[channel.Id][base.KeyIdentity])
+				late := base
+				late.ID, late.StartedAt = "late", now-7200000
+				payload.Snapshots = []keyusage.ArchiveSnapshot{archiveSnapshot(t, late)}
+				require.NoError(t, ImportKeyUsageArchive(ctx, "second", payload))
+				require.NoError(t, ImportKeyUsageArchive(ctx, "second", payload))
+				require.NoError(t, store.CorrectCost(ctx, channel.Id, entries[2].Event.ID, 1.5))
+				fresh, err := SatelliteRoutingTotals(ctx, now+300001)
+				require.NoError(t, err)
+				assert.Equal(t, keyusage.RoutingTotal{Attempts: 4, Tokens: 128, Unknown: 3, CostUSD: 1.5}, fresh.Channels[channel.Id][base.KeyIdentity])
+				late.Revision, late.InputTokens = 2, 130
+				payload.Snapshots = []keyusage.ArchiveSnapshot{archiveSnapshot(t, late)}
+				require.NoError(t, ImportKeyUsageArchive(ctx, "second", payload))
+				latest, err := SatelliteRoutingTotals(ctx, now+300002)
+				require.NoError(t, err)
+				assert.Equal(t, keyusage.RoutingTotal{Attempts: 4, Tokens: 178, Unknown: 3, CostUSD: 1.5}, latest.Channels[channel.Id][base.KeyIdentity])
 			})
 
 			t.Run("revision replay and authoritative corrections", func(t *testing.T) {
@@ -253,6 +308,7 @@ func TestKeyUsageArchiveDatabaseMatrix(t *testing.T) {
 				t.Setenv("SATELLITE_ROLE", "satellite")
 				require.NoError(t, MigrateKeyUsageArchive(logDB))
 				assert.False(t, logDB.Migrator().HasTable(&KeyUsageArchive{}))
+				assert.False(t, logDB.Migrator().HasTable(&KeyUsageBucketVersion{}))
 				require.NoError(t, MigrateSatelliteLogSync())
 				require.NoError(t, MigrateSatelliteLogSync())
 				_, err = store.Query(ctx, 2, started-1, started+1, keyusage.Cursor{}, 10)
