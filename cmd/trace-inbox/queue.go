@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -41,6 +42,12 @@ type diskBatch struct {
 	Raw  []byte
 }
 
+type batchClaim struct {
+	diskBatch
+	file  *os.File
+	ready int
+}
+
 type queueDir struct {
 	*os.File
 	root *os.Root
@@ -53,7 +60,8 @@ func (d *queueDir) Close() error {
 type queueState struct {
 	files, markers                int
 	bytes, oldestUnix, latestNano int64
-	first                         string
+	ready                         int
+	heads                         []string
 }
 
 func newDiskQueue(dir string, maxBytes int64, maxFiles int) (*diskQueue, error) {
@@ -209,8 +217,15 @@ func (d *queueDir) scan(ctx context.Context, replayKey string) (queueState, erro
 			if unixTime := stamp / int64(time.Second); s.files == 1 || unixTime < s.oldestUnix {
 				s.oldestUnix = unixTime
 			}
-			if !info.ModTime().After(now) && (s.first == "" || id < s.first) {
-				s.first = id
+			if replayKey != "" || info.ModTime().After(now) {
+				continue
+			}
+			// Keep a bounded FIFO shortlist. A worker may hold any of the
+			// other heads until the local transaction has been acknowledged.
+			s.ready++
+			if i, _ := slices.BinarySearch(s.heads, id); i < maxImportWorkers {
+				s.heads = slices.Insert(s.heads, i, id)
+				s.heads = s.heads[:min(len(s.heads), maxImportWorkers)]
 			}
 		}
 	}
@@ -283,44 +298,59 @@ func (q *diskQueue) enqueue(ctx context.Context, node, nonce string, raw []byte)
 	return id, nil
 }
 
-// The single importer retries the same head after a crash or failed import.
-// Keep an open descriptor while reading so ingress need not wait on large I/O.
-func (q *diskQueue) next(ctx context.Context) (*diskBatch, error) {
+// Hold only a per-file lock during import. The gzip still counts toward
+// capacity and replay protection. Closing the file or crashing releases it.
+func (q *diskQueue) claim(ctx context.Context) (*batchClaim, error) {
 	d, err := q.lock(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer d.Close()
 	state, err := d.scan(ctx, "")
-	if err != nil || state.first == "" {
-		d.Close()
-		return nil, err
-	}
-	id := state.first
-	file, err := d.root.Open(id + ".gz")
-	d.Close()
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
-	info, err := file.Stat()
+	for _, id := range state.heads {
+		file, err := d.root.Open(id + ".gz")
+		if err != nil {
+			return nil, err
+		}
+		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			file.Close()
+			if err == syscall.EWOULDBLOCK {
+				continue
+			}
+			return nil, err
+		}
+		return &batchClaim{
+			diskBatch: diskBatch{ID: id, Node: queueID.FindStringSubmatch(id)[2]},
+			file:      file, ready: state.ready,
+		}, nil
+	}
+	return nil, nil
+}
+
+func (b *batchClaim) read(ctx context.Context) error {
+	info, err := b.file.Stat()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > queueBatchLimit {
-		return nil, errors.Join(errors.New("invalid trace inbox batch size"), q.deferBatch(ctx, id, time.Minute))
+		return errors.New("invalid trace inbox batch size")
 	}
 	raw := make([]byte, info.Size())
-	if _, err := io.ReadFull(file, raw); err != nil {
-		return nil, err
+	if _, err := io.ReadFull(b.file, raw); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
-	prefix := id[:len(id)-sha256.Size*2]
-	if prefix+batchChecksum(prefix, raw) != id {
-		return nil, errors.Join(errors.New("trace inbox checksum mismatch"), q.deferBatch(ctx, id, time.Minute))
+	prefix := b.ID[:len(b.ID)-sha256.Size*2]
+	if prefix+batchChecksum(prefix, raw) != b.ID {
+		return errors.New("trace inbox checksum mismatch")
 	}
-	return &diskBatch{ID: id, Node: queueID.FindStringSubmatch(id)[2], Raw: raw}, nil
+	b.Raw = raw
+	return nil
 }
 
 // The name preserves admission order. mtime only controls retry eligibility,

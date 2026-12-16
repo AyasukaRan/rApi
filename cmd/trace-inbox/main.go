@@ -247,14 +247,10 @@ func (s *inbox) forwardLegacy(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 64<<10))
 }
 
-func (s *inbox) importBatch(ctx context.Context, b *diskBatch) (int, error) {
-	secret := s.peers[b.Node]
+func (s *inbox) importBatch(ctx context.Context, node string, plain []byte) (int, error) {
+	secret := s.peers[node]
 	if len(secret) < 32 {
 		return 0, errors.New("unrecognized node")
-	}
-	plain, err := service.DecodeSatelliteSyncBody(b.Raw, "gzip")
-	if err != nil {
-		return 0, errors.New("invalid stored gzip")
 	}
 	var batch struct {
 		Version int    `json:"version"`
@@ -274,7 +270,9 @@ func (s *inbox) importBatch(ctx context.Context, b *diskBatch) (int, error) {
 		}
 		pending[event.ID] = true
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.target, bytes.NewReader(b.Raw))
+	// The import target is loopback only and verifies the same signed JSON.
+	// Forward it directly to avoid a second decompression on the primary.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.target, bytes.NewReader(plain))
 	if err != nil {
 		return 0, errors.New("invalid import target")
 	}
@@ -284,13 +282,12 @@ func (s *inbox) importBatch(ctx context.Context, b *diskBatch) (int, error) {
 	}
 	nonce, stamp := hex.EncodeToString(random[:]), strconv.FormatInt(time.Now().Unix(), 10)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Content-Encoding", "gzip")
 	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("X-Satellite-Node", b.Node)
+	req.Header.Set("X-Satellite-Node", node)
 	req.Header.Set("X-Satellite-Time", stamp)
 	req.Header.Set("X-Satellite-Nonce", nonce)
-	req.Header.Set("X-Satellite-Authorization", service.SatelliteSyncSignature(secret, "admission", b.Node, stamp, nonce, nil))
-	req.Header.Set("X-Satellite-Signature", service.SatelliteSyncSignature(secret, "request", b.Node, stamp, nonce, plain))
+	req.Header.Set("X-Satellite-Authorization", service.SatelliteSyncSignature(secret, "admission", node, stamp, nonce, nil))
+	req.Header.Set("X-Satellite-Signature", service.SatelliteSyncSignature(secret, "request", node, stamp, nonce, plain))
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return 0, errors.New("local import unavailable")
@@ -303,7 +300,7 @@ func (s *inbox) importBatch(ctx context.Context, b *diskBatch) (int, error) {
 	if err != nil || len(body) > 64<<10 {
 		return 0, errors.New("invalid import response")
 	}
-	expected := service.SatelliteSyncSignature(secret, "response", b.Node, stamp, nonce, body)
+	expected := service.SatelliteSyncSignature(secret, "response", node, stamp, nonce, body)
 	if !hmac.Equal([]byte(expected), []byte(resp.Header.Get("X-Satellite-Signature"))) {
 		return 0, errors.New("unauthenticated import response")
 	}
@@ -321,44 +318,6 @@ func (s *inbox) importBatch(ctx context.Context, b *diskBatch) (int, error) {
 		delete(pending, id)
 	}
 	return len(ack.Acknowledged), nil
-}
-
-func (s *inbox) runImporter(ctx context.Context) {
-	var report time.Time
-	for ctx.Err() == nil {
-		if time.Now().After(report) {
-			files, size, oldest, err := s.q.backlog()
-			log.Printf("backlog batches=%d bytes=%d oldest_unix=%d scan_ok=%t", files, size, oldest, err == nil)
-			report = time.Now().Add(30 * time.Second)
-		}
-		b, err := s.q.next(ctx)
-		delay := 300 * time.Millisecond
-		if err != nil {
-			log.Print("trace inbox read failed")
-			delay = time.Second
-		} else if b != nil {
-			started := time.Now()
-			n, err := s.importBatch(ctx, b)
-			if err == nil {
-				if s.q.complete(ctx, b.ID) == nil {
-					log.Printf("imported events=%d duration_ms=%d", n, time.Since(started).Milliseconds())
-					continue
-				}
-				log.Print("trace inbox completion deferred")
-			} else if ctx.Err() == nil {
-				log.Printf("retrying retained trace batch: %v", err)
-				if s.q.deferBatch(ctx, b.ID, 30*time.Second) != nil {
-					log.Print("trace retry scheduling failed")
-				}
-			}
-			delay = time.Second
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(delay):
-		}
-	}
 }
 
 func main() {
@@ -394,7 +353,15 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if os.Args[1] == "import" {
-		s.runImporter(ctx)
+		workers := 1
+		if value := os.Getenv("TRACE_IMPORT_WORKERS"); value != "" {
+			workers, err = strconv.Atoi(value)
+			if err != nil || workers < 1 || workers > maxImportWorkers {
+				log.Fatal("invalid trace importer worker limit")
+			}
+		}
+		s.client.Transport = &http.Transport{MaxConnsPerHost: workers, MaxIdleConnsPerHost: workers}
+		s.runImporter(ctx, workers)
 		return
 	}
 	s.sending = os.Args[1] == "send"

@@ -21,7 +21,8 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 	ctx, cancel := context.WithTimeout(r.Context(), 48*time.Second)
 	defer cancel()
 	node, stamp, nonce := r.Header.Get("X-Satellite-Node"), r.Header.Get("X-Satellite-Time"), r.Header.Get("X-Satellite-Nonce")
-	var plain, encoded []byte
+	var encoded []byte
+	var records []deltaRecord
 	codec := r.Header.Get("X-Satellite-Trace-Codec")
 	if len(raw) >= 4096 && (codec == "" || codec == service.TraceGzipCodec) && time.Now().Unix() >= s.deltaRetryAt.Load() {
 		select {
@@ -29,12 +30,12 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 		case <-ctx.Done():
 			return
 		}
-		var err error
-		plain, err = service.DecodeSatelliteSyncBody(raw, "gzip")
+		plain, err := service.DecodeSatelliteSyncBody(raw, "gzip")
 		if err == nil {
-			encoded, err = s.cache.encode(plain)
+			encoded, records, err = s.cache.encode(plain)
 		}
-		// Do not pin six very large expanded bodies during slow WAN writes.
+		// Keep the large-upload limit even though the plaintext can now
+		// be collected before waiting for the remote receipt.
 		if len(plain) > 24<<20 {
 			defer func() { <-s.codec }()
 		} else {
@@ -42,7 +43,7 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 		}
 		if err != nil || len(encoded) > min(queueBatchLimit, len(raw)+len(raw)/32) {
 			encoded = nil
-			plain = nil
+			records = nil
 		}
 	}
 	sent := 0
@@ -113,7 +114,7 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 			return
 		}
 		if encoded != nil {
-			s.cache.remember(plain)
+			s.cache.acknowledge(records)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Satellite-Signature", sig)

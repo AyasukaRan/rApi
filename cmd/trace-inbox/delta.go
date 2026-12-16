@@ -28,7 +28,7 @@ var (
 	errDeltaInvalid = errors.New("invalid trace delta")
 	// EncodeAll and DecodeAll share bounded, concurrency-safe worker pools.
 	deltaEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
-		return zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest),
+		return zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedBetterCompression),
 			zstd.WithWindowSize(8<<20), zstd.WithSingleSegment(false))
 	})
 	deltaDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
@@ -81,11 +81,12 @@ type deltaDigest = [sha256.Size]byte
 
 type deltaEntry struct {
 	digest deltaDigest
+	size   int
 	data   []byte
 }
 
-// One node per cache. Entries are immutable and are published only by remember
-// after a durable receipt. Neither endpoint needs the cache for crash recovery.
+// A sender only tracks the receiver's known digests and logical byte budget.
+// A receiver also keeps the immutable bytes needed to expand a reference.
 type deltaCache struct {
 	mu       sync.RWMutex
 	maxBytes int
@@ -106,13 +107,33 @@ func (c *deltaCache) reset() {
 	c.used = 0
 }
 
-func (c *deltaCache) lookup(digest deltaDigest) []byte {
+func (c *deltaCache) lookup(digest deltaDigest) deltaEntry {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if e := c.entries[digest]; e != nil {
-		return e.Value.(deltaEntry).data
+		return e.Value.(deltaEntry)
 	}
-	return nil
+	return deltaEntry{}
+}
+
+func (c *deltaCache) insert(item deltaEntry) {
+	if item.size > c.maxBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.entries[item.digest]; e != nil {
+		c.recent.MoveToFront(e)
+		return
+	}
+	for c.used > c.maxBytes-item.size || len(c.entries) >= deltaCacheEntries {
+		removed := c.recent.Remove(c.recent.Back()).(deltaEntry)
+		delete(c.entries, removed.digest)
+		c.used -= removed.size
+	}
+	item.data = bytes.Clone(item.data)
+	c.entries[item.digest] = c.recent.PushFront(item)
+	c.used += item.size
 }
 
 func (c *deltaCache) remember(plain []byte) {
@@ -120,48 +141,48 @@ func (c *deltaCache) remember(plain []byte) {
 		return
 	}
 	for chunk := range deltaChunks(plain) {
-		if len(chunk) > c.maxBytes {
-			continue
-		}
-		digest := sha256.Sum256(chunk)
-		c.mu.Lock()
-		if e := c.entries[digest]; e != nil {
-			c.recent.MoveToFront(e)
-		} else {
-			for c.used > c.maxBytes-len(chunk) || len(c.entries) >= deltaCacheEntries {
-				removed := c.recent.Remove(c.recent.Back()).(deltaEntry)
-				delete(c.entries, removed.digest)
-				c.used -= len(removed.data)
-			}
-			c.entries[digest] = c.recent.PushFront(deltaEntry{digest, bytes.Clone(chunk)})
-			c.used += len(chunk)
-		}
-		c.mu.Unlock()
+		c.insert(deltaEntry{digest: sha256.Sum256(chunk), size: len(chunk), data: chunk})
+	}
+}
+
+type deltaRecord struct {
+	digest  deltaDigest
+	size    int
+	literal bool
+}
+
+// Advance the sender's LRU in the original chunk order only after a verified
+// durable receipt. Records contain no references to the expanded request.
+func (c *deltaCache) acknowledge(records []deltaRecord) {
+	for _, r := range records {
+		c.insert(deltaEntry{digest: r.digest, size: r.size})
 	}
 }
 
 // Zstd encloses a version, a big-endian uint32 length, the SHA-256 of the
 // reconstructed batch and a sequence of (uint16 size, digest, literal) records.
 // A zero size references an earlier literal here or a previously stored chunk.
-func (c *deltaCache) encode(plain []byte) ([]byte, error) {
+func (c *deltaCache) encode(plain []byte) ([]byte, []deltaRecord, error) {
 	if len(plain) == 0 || len(plain) > queueBatchLimit {
-		return nil, errDeltaInvalid
+		return nil, nil, errDeltaInvalid
 	}
 	encoder, err := deltaEncoder()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	seen := make(map[deltaDigest]bool)
-	var records []deltaEntry
+	hint := len(plain) / (8 << 10)
+	seen := make(map[deltaDigest]bool, hint)
+	records := make([]deltaRecord, 0, hint)
 	size := deltaHeaderSize
 	for chunk := range deltaChunks(plain) {
 		digest := sha256.Sum256(chunk)
-		if seen[digest] || c.lookup(digest) != nil {
-			chunk = nil
+		literal := !seen[digest] && c.lookup(digest).size == 0
+		if literal {
+			size += len(chunk)
 		}
 		seen[digest] = true
-		size += deltaChunkHeader + len(chunk)
-		records = append(records, deltaEntry{digest, chunk})
+		size += deltaChunkHeader
+		records = append(records, deltaRecord{digest: digest, size: len(chunk), literal: literal})
 	}
 	frame := make([]byte, 0, size)
 	frame = append(frame, deltaMagic...)
@@ -169,11 +190,16 @@ func (c *deltaCache) encode(plain []byte) ([]byte, error) {
 	digest := sha256.Sum256(plain)
 	frame = append(frame, digest[:]...)
 	for _, record := range records {
-		frame = binary.BigEndian.AppendUint16(frame, uint16(len(record.data)))
+		n := 0
+		if record.literal {
+			n = record.size
+		}
+		frame = binary.BigEndian.AppendUint16(frame, uint16(n))
 		frame = append(frame, record.digest[:]...)
-		frame = append(frame, record.data...)
+		frame = append(frame, plain[:n]...)
+		plain = plain[record.size:]
 	}
-	return encoder.EncodeAll(frame, nil), nil
+	return encoder.EncodeAll(frame, nil), records, nil
 }
 
 func (c *deltaCache) decode(encoded []byte) ([]byte, error) {
@@ -211,7 +237,7 @@ func (c *deltaCache) decode(encoded []byte) ([]byte, error) {
 		if n == 0 {
 			chunk = seen[digest]
 			if chunk == nil {
-				chunk = c.lookup(digest)
+				chunk = c.lookup(digest).data
 			}
 			if chunk == nil {
 				return nil, errMissingChunk

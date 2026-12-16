@@ -36,6 +36,19 @@ func testQueueGzip(t *testing.T) []byte {
 	return body.Bytes()
 }
 
+// Inspect a queued file without reserving it across assertions.
+func (q *diskQueue) next(ctx context.Context) (*diskBatch, error) {
+	b, err := q.claim(ctx)
+	if err != nil || b == nil {
+		return nil, err
+	}
+	defer b.file.Close()
+	if err := b.read(ctx); err != nil {
+		return nil, err
+	}
+	return &b.diskBatch, nil
+}
+
 func TestDiskQueueRestartAndReplay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
@@ -275,15 +288,14 @@ func TestInboxDurableReceipt(t *testing.T) {
 	require.NotNil(t, batch)
 	assert.Equal(t, raw, batch.Raw)
 	assert.Equal(t, "node", batch.Node)
-	_, err = s.importBatch(t.Context(), batch)
+	plain, err := service.DecodeSatelliteSyncBody(batch.Raw, "gzip")
+	require.NoError(t, err)
+	_, err = s.importBatch(t.Context(), batch.Node, plain)
 	assert.Error(t, err)
 }
 
 func TestInboxImportRequiresAuthenticatedExactACK(t *testing.T) {
 	plain := []byte(`{"version":1,"mode":"traces","events":[{"id":17,"kind":"trace"},{"id":29,"kind":"trace_chunk"}]}`)
-	raw, err := service.EncodeSatelliteSyncBody(plain)
-	require.NoError(t, err)
-	b := &diskBatch{Node: "node", Raw: raw}
 	seen := sync.Map{}
 	for _, tc := range []struct {
 		name             string
@@ -302,10 +314,10 @@ func TestInboxImportRequiresAuthenticatedExactACK(t *testing.T) {
 			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				wire, err := io.ReadAll(r.Body)
 				assert.NoError(t, err)
-				assert.Equal(t, raw, wire)
+				assert.Equal(t, plain, wire)
 				assert.Equal(t, service.SatelliteSyncPath, r.URL.Path)
 				assert.Empty(t, r.Header.Get("X-Satellite-Inbox"))
-				assert.Equal(t, "gzip", r.Header.Get("Content-Encoding"))
+				assert.Empty(t, r.Header.Get("Content-Encoding"))
 				assert.Equal(t, "node", r.Header.Get("X-Satellite-Node"))
 				stamp, nonce := r.Header.Get("X-Satellite-Time"), r.Header.Get("X-Satellite-Nonce")
 				assert.Regexp(t, `^[0-9a-f]{48}$`, nonce)
@@ -320,7 +332,7 @@ func TestInboxImportRequiresAuthenticatedExactACK(t *testing.T) {
 			}))
 			defer target.Close()
 			s := &inbox{peers: map[string]string{"node": testInboxSecret}, target: target.URL + service.SatelliteSyncPath, client: target.Client()}
-			count, err := s.importBatch(t.Context(), b)
+			count, err := s.importBatch(t.Context(), "node", plain)
 			if tc.accepted {
 				require.NoError(t, err)
 				assert.Equal(t, 2, count)
@@ -365,9 +377,7 @@ func TestInboxOnlyForwardsLegacyRequestsDirectly(t *testing.T) {
 		`{"version":1,"mode":"logs","events":[{"id":17,"kind":"trace"}]}`,
 		`{"version":1,"mode":"traces","events":[{"id":17,"kind":"log"}]}`,
 	} {
-		body, err := service.EncodeSatelliteSyncBody([]byte(invalid))
-		require.NoError(t, err)
-		_, err = s.importBatch(t.Context(), &diskBatch{Node: "node", Raw: body})
+		_, err := s.importBatch(t.Context(), "node", []byte(invalid))
 		assert.Error(t, err)
 	}
 }
@@ -416,15 +426,15 @@ func TestDeltaShiftedTraceRequiresConfirmedChunks(t *testing.T) {
 	first := []byte(`{"id":9,"messages":[` + history.String() + `{"role":"assistant","content":"first"}]}`)
 	next := []byte(`{"id":1024,"messages":[` + history.String() + `{"role":"assistant","content":"第二次\\n"}]}`)
 	sender, receiver := newDeltaCache(1<<20), newDeltaCache(1<<20)
-	full, err := sender.encode(first)
+	full, firstRecords, err := sender.encode(first)
 	require.NoError(t, err)
 	original, err := receiver.decode(full)
 	require.NoError(t, err)
 	require.True(t, bytes.Equal(first, original))
 
 	// A successful decode alone cannot grant permission to send references.
-	sender.remember(first)
-	delta, err := sender.encode(next)
+	sender.acknowledge(firstRecords)
+	delta, _, err := sender.encode(next)
 	require.NoError(t, err)
 	missing, err := receiver.decode(delta)
 	require.ErrorIs(t, err, errMissingChunk)
@@ -443,7 +453,7 @@ func TestDeltaShiftedTraceRequiresConfirmedChunks(t *testing.T) {
 	_, err = receiver.decode(delta)
 	require.ErrorIs(t, err, errMissingChunk)
 	sender.reset()
-	retry, err := sender.encode(next)
+	retry, _, err := sender.encode(next)
 	require.NoError(t, err)
 	decoded, err = receiver.decode(retry)
 	require.NoError(t, err)
@@ -453,10 +463,10 @@ func TestDeltaShiftedTraceRequiresConfirmedChunks(t *testing.T) {
 func TestCorruptTraceDeltaCannotSeedCache(t *testing.T) {
 	plain := []byte(`{"id":7,"messages":[{"content":"unsaved"}]}`)
 	sender, receiver := newDeltaCache(1<<20), newDeltaCache(1<<20)
-	wire, err := sender.encode(plain)
+	wire, records, err := sender.encode(plain)
 	require.NoError(t, err)
-	sender.remember(plain)
-	ref, err := sender.encode(plain)
+	sender.acknowledge(records)
+	ref, _, err := sender.encode(plain)
 	require.NoError(t, err)
 
 	damaged := bytes.Clone(wire)
@@ -570,7 +580,7 @@ func TestTraceDeltaRequiresOriginalDurableReceipt(t *testing.T) {
 	assert.Empty(t, w.Header().Get("X-Satellite-Signature"))
 	plain, err := service.DecodeSatelliteSyncBody(raw, "gzip")
 	require.NoError(t, err)
-	cold, err := sender.cache.encode(plain)
+	cold, _, err := sender.cache.encode(plain)
 	require.NoError(t, err)
 	_, err = newDeltaCache(0).decode(cold)
 	require.NoError(t, err)
@@ -667,4 +677,192 @@ func TestTraceEgressCanReduceLargeGzipBeforeAdmission(t *testing.T) {
 	sender.ServeHTTP(w, testInboxRequest(original, strings.Repeat("67", 24), time.Now().Unix()))
 	assert.Equal(t, http.StatusInsufficientStorage, w.Code)
 	assert.Empty(t, w.Header().Get("X-Satellite-Signature"))
+}
+
+func TestClaimedBatchesRemainDurableAcrossImporters(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	first, err := newDiskQueue(dir, 4096, 2)
+	require.NoError(t, err)
+	second, err := newDiskQueue(dir, 4096, 2)
+	require.NoError(t, err)
+	raw := testQueueGzip(t)
+	a, err := first.enqueue(ctx, "node", strings.Repeat("ab", 24), raw)
+	require.NoError(t, err)
+	b, err := first.enqueue(ctx, "node", strings.Repeat("cd", 24), raw)
+	require.NoError(t, err)
+	one, err := first.claim(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, one)
+	defer one.file.Close()
+	require.Equal(t, a, one.ID)
+	two, err := second.claim(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, two)
+	defer two.file.Close()
+	require.Equal(t, b, two.ID)
+	none, err := first.claim(ctx)
+	require.NoError(t, err)
+	assert.Nil(t, none)
+	_, err = second.enqueue(ctx, "node", strings.Repeat("ab", 24), raw)
+	assert.ErrorIs(t, err, errQueueReplay)
+	_, err = second.enqueue(ctx, "node", strings.Repeat("ef", 24), raw)
+	assert.ErrorIs(t, err, errQueueFull)
+	// An importer can exit without creating a marker or cleaning up a lease.
+	require.NoError(t, one.file.Close())
+	recovered, err := second.next(ctx)
+	require.NoError(t, err)
+	require.Equal(t, &diskBatch{ID: a, Node: "node", Raw: raw}, recovered)
+}
+
+type importTransport func(*http.Request) (*http.Response, error)
+
+func (f importTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestParallelImportDrainsSignedBatchesAndRetainsFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q, err := newDiskQueue(t.TempDir(), 4096, 8)
+		require.NoError(t, err)
+		for i := 1; i <= 8; i++ {
+			raw, err := service.EncodeSatelliteSyncBody([]byte(fmt.Sprintf(`{"version":1,"mode":"traces","events":[{"id":%d,"kind":"trace"}]}`, i)))
+			require.NoError(t, err)
+			_, err = q.enqueue(t.Context(), "node", fmt.Sprintf("%048x", i), raw)
+			require.NoError(t, err)
+		}
+		issued := make(chan int, 8)
+		release := make(chan struct{})
+		transport := importTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			var envelope struct {
+				Events []struct {
+					ID int `json:"id"`
+				} `json:"events"`
+			}
+			if err := common.DecodeJson(r.Body, &envelope); err != nil {
+				return nil, err
+			}
+			id := envelope.Events[0].ID
+			issued <- id
+			if id != 3 {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+			}
+			body := fmt.Sprintf(`{"version":1,"acknowledged":[%d]}`, id)
+			reply := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+			if id != 3 {
+				reply.Header.Set("X-Satellite-Signature", service.SatelliteSyncSignature(testInboxSecret, "response", "node", r.Header.Get("X-Satellite-Time"), r.Header.Get("X-Satellite-Nonce"), []byte(body)))
+			}
+			return reply, nil
+		})
+		s := &inbox{q: q, peers: map[string]string{"node": testInboxSecret}, target: "http://127.0.0.1" + service.SatelliteSyncPath, client: &http.Client{Transport: transport}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			s.runImporter(ctx, 3)
+		}()
+		require.Equal(t, 1, <-issued)
+		require.Equal(t, 2, <-issued)
+		require.Equal(t, 3, <-issued)
+		synctest.Wait()
+		// The unsigned receipt must throttle admission, leaving batches 1 and 2 in flight.
+		time.Sleep(2 * time.Second)
+		assert.Empty(t, issued)
+		cancel()
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("importer abandoned accepted work during shutdown")
+		default:
+		}
+		close(release)
+		<-stopped
+		count, _, _, err := q.backlog()
+		require.NoError(t, err)
+		assert.Equal(t, 6, count)
+		head, err := q.next(t.Context())
+		require.NoError(t, err)
+		require.NotNil(t, head)
+		plain, err := service.DecodeSatelliteSyncBody(head.Raw, "gzip")
+		require.NoError(t, err)
+		assert.Contains(t, string(plain), `"id":4`)
+		time.Sleep(30 * time.Second)
+		head, err = q.next(t.Context())
+		require.NoError(t, err)
+		require.NotNil(t, head)
+		plain, err = service.DecodeSatelliteSyncBody(head.Raw, "gzip")
+		require.NoError(t, err)
+		assert.Contains(t, string(plain), `"id":3`)
+	})
+}
+
+func TestSenderTracksOnlyConfirmedReferencesWithinLogicalBudget(t *testing.T) {
+	one, two := []byte("first record"), []byte("other record")
+	sender := newDeltaCache(len(one))
+	cold := newDeltaCache(0)
+	_, first, err := sender.encode(one)
+	require.NoError(t, err)
+	_, second, err := sender.encode(two)
+	require.NoError(t, err)
+	// Only the second upload has been acknowledged so far.
+	sender.acknowledge(second)
+	wire, _, err := sender.encode(one)
+	require.NoError(t, err)
+	got, err := cold.decode(wire)
+	require.NoError(t, err)
+	assert.Equal(t, one, got)
+	ref, _, err := sender.encode(two)
+	require.NoError(t, err)
+	_, err = cold.decode(ref)
+	assert.ErrorIs(t, err, errMissingChunk)
+	_, err = sender.decode(ref)
+	assert.ErrorIs(t, err, errMissingChunk, "the transmitter should not retain the body")
+	sender.acknowledge(first)
+	wire, _, err = sender.encode(two)
+	require.NoError(t, err)
+	got, err = cold.decode(wire)
+	require.NoError(t, err)
+	assert.Equal(t, two, got)
+}
+
+func TestImportExpansionWaitsForOtherBatchesBeforeCrossingLimit(t *testing.T) {
+	// A tiny last member makes the gzip trailer an unsafe size estimate.
+	first := bytes.Repeat([]byte("x"), parallelBatchLimit)
+	raw, err := service.EncodeSatelliteSyncBody(first)
+	require.NoError(t, err)
+	last, err := service.EncodeSatelliteSyncBody([]byte("z"))
+	require.NoError(t, err)
+	raw = append(raw, last...)
+	synctest.Test(t, func(t *testing.T) {
+		w := &importWindow{active: 1, done: make(chan importResult, 1)}
+		var decoded []byte
+		var expansionErr error
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			decoded, expansionErr = w.expand(raw)
+		}()
+		synctest.Wait()
+		select {
+		case <-finished:
+			t.Fatal("oversized expansion overlapped an in-flight import")
+		default:
+		}
+		w.done <- importResult{}
+		<-finished
+		require.NoError(t, expansionErr)
+		require.Len(t, decoded, len(first)+1)
+		assert.True(t, bytes.Equal(first, decoded[:len(first)]))
+		assert.Equal(t, byte('z'), decoded[len(first)])
+		raw[len(raw)-8] ^= 1
+		decoded, expansionErr = w.expand(raw)
+		assert.ErrorIs(t, expansionErr, gzip.ErrChecksum)
+		assert.Empty(t, decoded)
+	})
 }
