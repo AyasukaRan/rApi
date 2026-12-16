@@ -163,7 +163,7 @@ func (watch *satelliteTraceSpoolUsageWatch) refresh(root *os.Root) bool {
 			if name == "." || name == ".." || strings.ContainsRune(name, '/') {
 				return false
 			}
-			if name != ".lock" {
+			if name != ".lock" && name != satelliteTraceUploadLock {
 				changed[name] = struct{}{}
 				if len(changed) > 65536 {
 					return false

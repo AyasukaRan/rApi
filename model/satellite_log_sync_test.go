@@ -977,6 +977,30 @@ func TestSatelliteTraceSpoolDatabaseMatrix(t *testing.T) {
 	}
 }
 
+func TestSatelliteTraceUploaderHandoff(t *testing.T) {
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	t.Setenv("SATELLITE_TRACE_SPOOL_ENABLED", "true")
+	t.Setenv("SATELLITE_TRACE_SPOOL_DIR", t.TempDir())
+	var senders []string
+	ran, err := TryRunSatelliteTraceUploader(func() {
+		senders = append(senders, "old")
+		// Separate opens of the same shared spool must not select twice.
+		other, err := TryRunSatelliteTraceUploader(func() { senders = append(senders, "duplicate") })
+		require.NoError(t, err)
+		assert.False(t, other)
+		// Upload ownership neither blocks storage nor consumes a spool slot.
+		remaining, err := satelliteTraceSpoolCapacity(1024, 1)
+		require.NoError(t, err)
+		assert.EqualValues(t, 1024, remaining)
+	})
+	require.NoError(t, err)
+	require.True(t, ran)
+	ran, err = TryRunSatelliteTraceUploader(func() { senders = append(senders, "new") })
+	require.NoError(t, err)
+	require.True(t, ran)
+	assert.Equal(t, []string{"old", "new"}, senders)
+}
+
 func TestSatelliteTraceSpoolCapacityBackpressure(t *testing.T) {
 	t.Setenv("SATELLITE_ROLE", "satellite")
 	t.Setenv("SATELLITE_TRACE_SPOOL_ENABLED", "true")

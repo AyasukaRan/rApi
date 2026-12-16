@@ -20,6 +20,7 @@ import (
 )
 
 const (
+	satelliteTraceUploadLock    = ".upload.lock"
 	satelliteTraceSpoolEncoding = "spool_v1"
 	satelliteTraceSpoolMaxBytes = 48 << 30
 	satelliteTraceSpoolMaxFiles = 524288
@@ -112,7 +113,7 @@ func scanSatelliteTraceSpoolUsage(root *os.Root) (*satelliteTraceSpoolUsage, err
 	for {
 		entries, readErr := dir.ReadDir(256)
 		for _, entry := range entries {
-			if entry.Name() == ".lock" {
+			if entry.Name() == ".lock" || entry.Name() == satelliteTraceUploadLock {
 				continue
 			}
 			info, err := entry.Info()
@@ -185,32 +186,63 @@ func satelliteTraceSpoolValidID(id string) bool {
 	return true
 }
 
+func openSatelliteTraceSpoolLock(name string) (*os.File, error) {
+	directory, err := satelliteTraceSpoolDirectory()
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return nil, errors.New("satellite trace spool directory cannot be opened")
+	}
+	defer root.Close()
+	if info, err := root.Lstat(name); err == nil && !info.Mode().IsRegular() {
+		return nil, errors.New("satellite trace spool lock is invalid")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, errors.New("satellite trace spool lock is unavailable")
+	}
+	file, err := root.OpenFile(name, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, errors.New("satellite trace spool lock cannot be opened")
+	}
+	if err := file.Chmod(0600); err != nil {
+		file.Close()
+		return nil, errors.New("satellite trace spool lock permissions failed")
+	}
+	return file, nil
+}
+
+// TryRunSatelliteTraceUploader elects a single sender across overlapping gateway
+// releases with the same spool. Never hold the write/cleanup lock during upload.
+// The OS releases the lease if the owner exits, including an unclean shutdown.
+func TryRunSatelliteTraceUploader(run func()) (bool, error) {
+	if !satelliteTraceSpoolEnabled() {
+		run()
+		return true, nil
+	}
+	file, err := openSatelliteTraceSpoolLock(satelliteTraceUploadLock)
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	locked, err := tryLockSatelliteTraceSpool(file)
+	if err != nil || !locked {
+		return false, err
+	}
+	defer unlockSatelliteTraceSpool(file)
+	run()
+	return true, nil
+}
+
 // All writers and collectors take this process-shared lock before database
 // registration or deletion. Busy storage fails promptly instead of blocking a
 // trace writer indefinitely. Reads keep an open descriptor and need no lock.
 func withSatelliteTraceSpoolLock(fn func() error) error {
-	directory, err := satelliteTraceSpoolDirectory()
+	file, err := openSatelliteTraceSpoolLock(".lock")
 	if err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(directory)
-	if err != nil {
-		return errors.New("satellite trace spool directory cannot be opened")
-	}
-	defer root.Close()
-	if info, err := root.Lstat(".lock"); err == nil && !info.Mode().IsRegular() {
-		return errors.New("satellite trace spool lock is invalid")
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return errors.New("satellite trace spool lock is unavailable")
-	}
-	file, err := root.OpenFile(".lock", os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return errors.New("satellite trace spool lock cannot be opened")
-	}
 	defer file.Close()
-	if err := file.Chmod(0600); err != nil {
-		return errors.New("satellite trace spool lock permissions failed")
-	}
 	deadline := time.Now().Add(250 * time.Millisecond)
 	for {
 		locked, err := tryLockSatelliteTraceSpool(file)

@@ -632,7 +632,20 @@ func runSatelliteCleanupWorker(ctx context.Context) {
 
 func runSatelliteSyncWorker(ctx context.Context, mode string) {
 	if mode == SatelliteSyncModeTraces && common.GetEnvOrDefaultBool("SATELLITE_TRACE_INBOX_ENABLED", false) {
-		runTraceUploads(ctx)
+		for ctx.Err() == nil {
+			ran, err := model.TryRunSatelliteTraceUploader(func() { runTraceUploads(ctx) })
+			if ran || ctx.Err() != nil {
+				return
+			}
+			delay := time.Second
+			if err != nil {
+				common.SysError("satellite trace uploader lock unavailable")
+				delay = 10 * time.Second
+			}
+			if !waitSatelliteSync(ctx, delay) {
+				return
+			}
+		}
 		return
 	}
 	backoff := time.Second
