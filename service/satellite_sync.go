@@ -366,6 +366,7 @@ func postSatelliteBatch(ctx context.Context, mode string, body, encodedBody []by
 	responseLimit := SatelliteSyncBodyLimit
 	if traceInbox {
 		req.Header.Set("X-Satellite-Inbox", "1")
+		req.Header.Set("X-Satellite-Trace-Codec", TraceGzipCodec)
 		req.Header.Set("Accept-Encoding", "identity")
 		admission, signature, response = "trace-admission", "trace-gzip", "trace-receipt"
 		signedBody = encodedBody
@@ -433,7 +434,7 @@ func prepareTraceUpload(ctx context.Context, fifo bool, inFlight []int64) (trace
 	if err != nil {
 		return batch, err
 	}
-	batch.compressed, err = EncodeSatelliteSyncBody(body)
+	batch.compressed, err = EncodeSatelliteTraceBody(body)
 	if err != nil {
 		return batch, err
 	}

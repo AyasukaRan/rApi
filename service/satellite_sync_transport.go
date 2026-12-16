@@ -5,19 +5,41 @@ import (
 	"compress/gzip"
 	"errors"
 	"io"
+
+	tracegzip "github.com/klauspost/compress/gzip"
 )
 
 var ErrSatelliteSyncBodyTooLarge = errors.New("satellite sync body exceeds limit")
+
+// TraceGzipCodec names the exact gzip byte representation reconstructed from
+// trace deltas. Change it if the pinned compressor or its settings change.
+const TraceGzipCodec = "kp-1"
+
+// EncodeSatelliteTraceBody must produce the same signed bytes on different Go
+// toolchains. Use the module-pinned compressor, one write and a fixed header.
+func EncodeSatelliteTraceBody(body []byte) ([]byte, error) {
+	return encodeSatelliteGzip(body, true)
+}
 
 // EncodeSatelliteSyncBody compresses background replication, never the relay
 // request path. Signatures continue to cover the original JSON bytes so older
 // peers and HTTP transports that automatically decompress remain compatible.
 func EncodeSatelliteSyncBody(body []byte) ([]byte, error) {
+	return encodeSatelliteGzip(body, false)
+}
+
+func encodeSatelliteGzip(body []byte, trace bool) ([]byte, error) {
 	if int64(len(body)) > SatelliteSyncBodyLimit {
 		return nil, ErrSatelliteSyncBodyTooLarge
 	}
 	var compressed bytes.Buffer
-	writer, err := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
+	var writer io.WriteCloser
+	var err error
+	if trace {
+		writer, err = tracegzip.NewWriterLevel(&compressed, tracegzip.BestSpeed)
+	} else {
+		writer, err = gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
+	}
 	if err != nil {
 		return nil, err
 	}

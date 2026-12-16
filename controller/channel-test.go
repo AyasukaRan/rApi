@@ -955,7 +955,7 @@ func testChannelModelAttempt(ctx context.Context, channel *model.Channel, testUs
 			newAPIError: respErr,
 		}
 	}
-	usage, usageErr := coerceTestUsage(usageA, isStream, info.GetEstimatePromptTokens())
+	usage, usageErr := coerceTestUsage(c, usageA, isStream, info.GetEstimatePromptTokens())
 	if usageErr != nil {
 		return testResult{
 			context:     c,
@@ -1049,37 +1049,33 @@ func settleTestQuota(info *relaycommon.RelayInfo, priceData hosttypes.PriceData,
 func buildTestLogOther(c *gin.Context, info *relaycommon.RelayInfo, priceData hosttypes.PriceData, usage *dto.Usage, tieredResult *billingexpr.TieredResult) *model.LogOther {
 	other := service.GenerateTextOtherInfo(c, info, priceData.ModelRatio, priceData.GroupRatioInfo.GroupRatio, priceData.CompletionRatio,
 		usage.PromptTokensDetails.CachedTokens, priceData.CacheRatio, priceData.ModelPrice, priceData.GroupRatioInfo.GroupSpecialRatio)
+	if info.GetChannelType() == constant.ChannelTypeDeepSeek {
+		service.AppendDeepSeekTestUsageForLog(c, info, other, usage)
+	}
 	if tieredResult != nil {
 		service.InjectTieredBillingInfo(other, info, tieredResult)
 	}
 	return other
 }
 
-func coerceTestUsage(usageAny any, isStream bool, estimatePromptTokens int) (*dto.Usage, error) {
+func coerceTestUsage(c *gin.Context, usageAny any, isStream bool, estimatePromptTokens int) (*dto.Usage, error) {
 	switch u := usageAny.(type) {
 	case *dto.Usage:
-		return u, nil
+		if u != nil {
+			return u, nil
+		}
 	case dto.Usage:
 		return &u, nil
-	case nil:
-		if !isStream {
-			return nil, errors.New("usage is nil")
-		}
-		usage := &dto.Usage{
-			PromptTokens: estimatePromptTokens,
-		}
-		usage.TotalTokens = usage.PromptTokens
-		return usage, nil
 	default:
-		if !isStream {
+		if !isStream && usageAny != nil {
 			return nil, fmt.Errorf("invalid usage type: %T", usageAny)
 		}
-		usage := &dto.Usage{
-			PromptTokens: estimatePromptTokens,
-		}
-		usage.TotalTokens = usage.PromptTokens
-		return usage, nil
 	}
+	if !isStream {
+		return nil, errors.New("usage is nil")
+	}
+	common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+	return &dto.Usage{PromptTokens: estimatePromptTokens, TotalTokens: estimatePromptTokens}, nil
 }
 
 func readTestResponseBody(body io.ReadCloser, isStream bool) ([]byte, error) {

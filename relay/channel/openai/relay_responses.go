@@ -20,6 +20,10 @@ import (
 
 func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
+	deepSeek := info.GetChannelType() == constant.ChannelTypeDeepSeek
+	if deepSeek || c.GetBool("upstream_usage_verified") {
+		c.Set("upstream_usage_verified", false)
+	}
 
 	// read response body
 	var responsesResponse dto.OpenAIResponsesResponse
@@ -27,7 +31,7 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
-	if info.GetChannelType() == constant.ChannelTypeDeepSeek && ojson.GetBytes(responseBody, "status").String() == "failed" {
+	if deepSeek && ojson.GetBytes(responseBody, "status").String() == "failed" {
 		// DeepSeek reports generation failure inside HTTP 200. Preserve that
 		// Responses envelope, while recording failure and its actual bill.
 		// Decode the outcome independently: malformed usage is not an estimate.
@@ -57,7 +61,7 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if oaiError := responsesResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
-	if info.GetChannelType() == constant.ChannelTypeDeepSeek {
+	if deepSeek {
 		info.StreamStatus = relaycommon.NewStreamStatus()
 		service.ObserveResponsesOutcome(info, &dto.ResponsesStreamResponse{Response: &responsesResponse})
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
@@ -72,6 +76,18 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	// compute usage
 	usage := &dto.Usage{}
 	service.ApplyResponsesUsage(usage, responsesResponse.Usage)
+	// Only native HTTP Responses have this evidence. Check after flushing the
+	// original body and keep the accounting DTO untouched.
+	if deepSeek && !info.IsStream && !info.UpstreamStreamBuffered && info.ClientWs == nil &&
+		info.RelayFormat == types.RelayFormatOpenAIResponses && info.GetFinalRequestRelayFormat() == types.RelayFormatOpenAIResponses &&
+		resp.StatusCode == http.StatusOK && c.Request != nil && c.Request.URL != nil &&
+		(c.Request.URL.Path == "/v1/responses" || c.Request.URL.Path == "/responses") &&
+		!common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens) {
+		upstreamStatus := c.GetInt("deepseek_upstream_http_status")
+		if (upstreamStatus == 0 || upstreamStatus == http.StatusOK) && service.DeepSeekResponsesUsageVerified(responseBody, usage) {
+			c.Set("upstream_usage_verified", true)
+		}
+	}
 	// Count actual tool invocations from Output (not tool declarations).
 	for _, output := range responsesResponse.Output {
 		switch output.Type {

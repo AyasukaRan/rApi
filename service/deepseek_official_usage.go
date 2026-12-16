@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -60,6 +62,102 @@ func DeepSeekUpstreamTokenUsageVerified(body []byte) bool {
 		return false
 	}
 	return u.Total == nil || *u.Total == *u.Prompt+*u.Completion
+}
+
+// A path lookup can read the first occurrence while a struct decoder keeps
+// the last. Reject ambiguous evidence without decoding the output payload.
+func deepSeekResponseFields(object ojson.Result, names ...string) map[string]ojson.Result {
+	if !object.IsObject() {
+		return nil
+	}
+	fields := make(map[string]ojson.Result, len(names))
+	object.ForEach(func(key, value ojson.Result) bool {
+		name := strings.ToLower(key.Str)
+		if !slices.Contains(names, name) {
+			return true
+		}
+		if name != key.Str || fields[name].Exists() {
+			fields = nil
+			return false
+		}
+		fields[name] = value
+		return true
+	})
+	return fields
+}
+
+// DeepSeekResponsesUsageVerified compares the original JSON of an already
+// decoded HTTP Responses envelope with the result of ApplyResponsesUsage.
+// Callers check transport and routing separately. Normalization can fill in
+// a missing total or discard negative counts, so check the wire values too.
+func DeepSeekResponsesUsageVerified(body []byte, normalized *dto.Usage) bool {
+	if normalized == nil || normalized.BillingUsage != nil ||
+		(normalized.UsageSemantic != "" && normalized.UsageSemantic != dto.BillingUsageSemanticOpenAI) ||
+		(normalized.UsageSource != "" && normalized.UsageSource != "upstream") {
+		return false
+	}
+	fields := deepSeekResponseFields(ojson.GetBytesNoCopy(body, "@this"), "status", "error", "incomplete_details", "usage")
+	raw, incomplete := fields["usage"], fields["incomplete_details"]
+	if fields["error"].Type != ojson.Null || !raw.IsObject() {
+		return false
+	}
+	switch fields["status"].Str {
+	case "completed":
+		if incomplete.Type != ojson.Null {
+			return false
+		}
+	case "incomplete":
+		if deepSeekResponseFields(incomplete, "reason")["reason"].Str != "max_output_tokens" {
+			return false
+		}
+	default:
+		return false
+	}
+
+	counts := deepSeekResponseFields(raw, "input_tokens", "output_tokens", "total_tokens", "input_tokens_details",
+		"output_tokens_details", "prompt_tokens", "completion_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens", "prompt_tokens_details")
+	cacheDetail := deepSeekResponseFields(counts["input_tokens_details"], "cached_tokens")
+	if counts["input_tokens"].Type != ojson.Number || counts["output_tokens"].Type != ojson.Number ||
+		counts["total_tokens"].Type != ojson.Number || cacheDetail["cached_tokens"].Type != ojson.Number {
+		return false
+	}
+	var reported dto.Usage
+	if common.UnmarshalJsonStr(raw.Raw, &reported) != nil || !observedTokenCountsValid(&reported, dto.BillingUsageSemanticOpenAI) ||
+		reported.InputTokensDetails == nil || reported.BillingUsage != nil || reported.UsageSemantic != normalized.UsageSemantic ||
+		reported.UsageSource != normalized.UsageSource || reported.ClaudeCacheCreation5mTokens != 0 || reported.ClaudeCacheCreation1hTokens != 0 ||
+		reported.InputTokensDetails.CacheCreationTokensTotal() != 0 || reported.PromptTokensDetails.CacheCreationTokensTotal() != 0 {
+		return false
+	}
+	input, output, cache := reported.InputTokens, reported.OutputTokens, reported.InputTokensDetails.CachedTokens
+	if reported.TotalTokens != input+output || normalized.TotalTokens != reported.TotalTokens ||
+		normalized.PromptTokens != input || normalized.InputTokens != input ||
+		normalized.CompletionTokens != output || normalized.OutputTokens != output ||
+		normalized.PromptTokensDetails.CachedTokens != cache || normalized.PromptCacheHitTokens != reported.PromptCacheHitTokens ||
+		(normalized.InputTokensDetails != nil && normalized.InputTokensDetails.CachedTokens != cache) {
+		return false
+	}
+	if details := reported.OutputTokensDetails; details != nil && details.ReasoningTokens != normalized.CompletionTokenDetails.ReasoningTokens {
+		return false
+	}
+	// Chat aliases cannot substitute for the four Responses counters, and
+	// must agree even when one of them is explicitly zero.
+	for _, alias := range []struct {
+		value ojson.Result
+		want  int
+	}{
+		{counts["prompt_tokens"], input}, {counts["completion_tokens"], output},
+		{counts["prompt_cache_hit_tokens"], cache}, {counts["prompt_cache_miss_tokens"], input - cache},
+		{counts["prompt_tokens_details"].Get("cached_tokens"), cache},
+	} {
+		if !alias.value.Exists() {
+			continue
+		}
+		count, err := strconv.Atoi(alias.value.Raw)
+		if err != nil || count != alias.want {
+			return false
+		}
+	}
+	return true
 }
 
 // DeepSeekOfficialLogCost is a background reference calculation for a native

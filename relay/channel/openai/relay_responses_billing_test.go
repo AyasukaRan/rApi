@@ -26,6 +26,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -230,6 +231,140 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 				default:
 					t.Fatal("upstream body was not closed")
 				}
+			}
+		})
+	}
+}
+
+func TestDeepSeekResponsesUsageProvenance(t *testing.T) {
+	const completed = `"status":"completed"`
+	const reported = `"usage":{"input_tokens":3000,"output_tokens":500,"total_tokens":3500,"input_tokens_details":{"cached_tokens":2000},"output_tokens_details":{"reasoning_tokens":20}}`
+	const expr = `tier("fixture", p * 2 + cr * 0.1 + c * 10)`
+	for _, tc := range []struct {
+		name, path, outcome string
+		httpStatus          int
+		converted, local    bool
+		otherChannel        bool
+		verified            bool
+	}{
+		{name: "completed", outcome: completed + `,"error":null,"incomplete_details":null`, verified: true},
+		{name: "bounded incomplete", path: "/responses", outcome: `"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}`, verified: true},
+		{name: "failed with a bill", outcome: `"status":"failed","error":{"type":"server_error"}`},
+		{name: "missing reason", outcome: `"status":"incomplete"`},
+		{name: "other reason", outcome: `"status":"incomplete","incomplete_details":{"reason":"content_filter"}`},
+		{name: "cancelled", outcome: `"status":"cancelled"`},
+		{name: "missing status", outcome: `"error":null`},
+		{name: "duplicate status", outcome: completed + `,"status":"failed"`},
+		{name: "duplicate reason", outcome: `"status":"incomplete","incomplete_details":{"reason":"max_output_tokens","reason":"content_filter"}`},
+		{name: "untyped error", outcome: completed + `,"error":{"message":"failed"}`},
+		{name: "non-200", outcome: completed, httpStatus: http.StatusAccepted},
+		{name: "local counts", outcome: completed, local: true},
+		{name: "converted protocol", outcome: completed, converted: true},
+		{name: "different endpoint", outcome: completed, path: "/v1/responses/compact"},
+		{name: "different channel", outcome: completed, otherChannel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"object":"response","model":"deepseek-flash",` + tc.outcome + `,"output":[],` + reported + `}`
+			c, writer, resp, info := newImageTestContext(t, body, "application/json", false)
+			c.Request.URL.Path = "/v1/responses"
+			if tc.path != "" {
+				c.Request.URL.Path = tc.path
+			}
+			info.ChannelType, info.OriginModelName = constant.ChannelTypeDeepSeek, "deepseek-flash"
+			info.RelayMode, info.RelayFormat = relayconstant.RelayModeResponses, types.RelayFormatOpenAIResponses
+			if tc.otherChannel {
+				info.ChannelType = constant.ChannelTypeOpenAI
+			}
+			if tc.converted {
+				info.RelayFormat = types.RelayFormatClaude
+				info.FinalRequestRelayFormat = types.RelayFormatOpenAIResponses
+			}
+			if tc.httpStatus != 0 {
+				resp.StatusCode = tc.httpStatus
+			}
+			c.Set("deepseek_upstream_http_status", resp.StatusCode)
+			c.Set("upstream_usage_verified", !tc.verified) // evidence from a prior attempt cannot survive
+			common.SetContextKey(c, constant.ContextKeyLocalCountTokens, tc.local)
+			usage, apiErr := OaiResponsesHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, body, writer.Body.String())
+			assert.Equal(t, resp.StatusCode, writer.Code)
+			assert.Equal(t, tc.verified, c.GetBool("upstream_usage_verified"))
+			assert.Nil(t, usage.BillingUsage)
+			assert.Equal(t, 3000, usage.PromptTokens)
+			assert.Equal(t, 500, usage.CompletionTokens)
+			assert.Equal(t, 3500, usage.TotalTokens)
+			assert.Equal(t, 2000, usage.PromptTokensDetails.CachedTokens)
+			assert.Equal(t, 20, usage.CompletionTokenDetails.ReasoningTokens)
+			info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+				BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), GroupRatio: 1, QuotaPerUnit: 1_000_000,
+			}
+			ok, quota, result := service.TryTieredSettle(info, service.BuildTieredTokenParams(usage, false, billingexpr.UsedVars(expr)))
+			require.True(t, ok)
+			require.NotNil(t, result)
+			assert.Equal(t, 7200, quota, "verification must not change customer pricing")
+			other := service.GenerateTextOtherInfo(c, info, 1, 1, 1, usage.PromptTokensDetails.CachedTokens, 1, 0, 1)
+			admin, ok := other.Snapshot()["admin_info"].(map[string]any)
+			require.True(t, ok)
+			if tc.verified {
+				assert.Equal(t, true, admin["upstream_usage_verified"])
+			} else {
+				assert.NotContains(t, admin, "upstream_usage_verified")
+			}
+		})
+	}
+	for _, body := range []string{
+		`{"status":"completed","usage":{"input_tokens":1.5}}`,
+		`{"status":"completed","error":{"type":"server_error"},` + reported + `}`,
+	} {
+		c, writer, resp, info := newImageTestContext(t, body, "application/json", false)
+		info.ChannelType, info.RelayFormat = constant.ChannelTypeDeepSeek, types.RelayFormatOpenAIResponses
+		c.Request.URL.Path = "/v1/responses"
+		c.Set("upstream_usage_verified", true)
+		usage, apiErr := OaiResponsesHandler(c, info, resp)
+		require.NotNil(t, apiErr)
+		assert.Nil(t, usage)
+		assert.Empty(t, writer.Body.String())
+		assert.False(t, c.GetBool("upstream_usage_verified"))
+	}
+}
+
+func TestDeepSeekResponsesRawCounters(t *testing.T) {
+	const counts = `"input_tokens":10,"output_tokens":2,"total_tokens":12,"input_tokens_details":{"cached_tokens":4}`
+	const zero = `"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":{"cached_tokens":0}`
+	for _, tc := range []struct {
+		name, fields string
+		verified     bool
+	}{
+		{"explicit zeros", zero, true},
+		{"matching cache aliases", counts + `,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6`, true},
+		{"missing input", strings.TrimPrefix(zero, `"input_tokens":0,`), false},
+		{"null output", strings.Replace(zero, `"output_tokens":0`, `"output_tokens":null`, 1), false},
+		{"duplicate output", counts + `,"output_tokens":null`, false},
+		{"synthesized total", strings.Replace(counts, `"total_tokens":12,`, "", 1), false},
+		{"total repaired by normalization", strings.Replace(counts, ":12", ":11", 1), false},
+		{"missing cache", strings.Replace(counts, `"cached_tokens":4`, "", 1), false},
+		{"negative cache", strings.Replace(counts, ":4", ":-1", 1), false},
+		{"cache exceeds input", strings.Replace(counts, ":4", ":11", 1), false},
+		{"conflicting cache hit", counts + `,"prompt_cache_hit_tokens":0`, false},
+		{"conflicting cache miss", counts + `,"prompt_cache_miss_tokens":7`, false},
+		{"reasoning exceeds output", counts + `,"output_tokens_details":{"reasoning_tokens":3}`, false},
+		{"unsupported cache write", strings.Replace(counts, ":4", `:4,"cache_write_tokens":1`, 1), false},
+		{"wire billing override", counts + `,"billing_usage":{"source":"oai_chat"}`, false},
+		{"negative input", `"input_tokens":-1,"output_tokens":1,"total_tokens":0,"input_tokens_details":{"cached_tokens":0}`, false},
+		{"sum overflow", `"input_tokens":2147483647,"output_tokens":1,"total_tokens":2147483648,"input_tokens_details":{"cached_tokens":0}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"status":"completed","usage":{` + tc.fields + `}}`)
+			var response dto.OpenAIResponsesResponse
+			require.NoError(t, common.Unmarshal(body, &response))
+			usage := &dto.Usage{}
+			service.ApplyResponsesUsage(usage, response.Usage)
+			assert.Equal(t, tc.verified, service.DeepSeekResponsesUsageVerified(body, usage))
+			if tc.verified {
+				usage.PromptTokensDetails.CachedTokens++
+				assert.False(t, service.DeepSeekResponsesUsageVerified(body, usage), "settled cache differs from the wire")
 			}
 		})
 	}

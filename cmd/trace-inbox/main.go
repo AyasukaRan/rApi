@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,15 +27,16 @@ import (
 )
 
 type inbox struct {
-	q       *diskQueue
-	peers   map[string]string
-	target  string
-	client  *http.Client
-	slots   chan struct{}
-	large   chan struct{}
-	sending bool
-	cache   *deltaCache
-	codec   chan struct{}
+	q            *diskQueue
+	peers        map[string]string
+	target       string
+	client       *http.Client
+	slots        chan struct{}
+	large        chan struct{}
+	sending      bool
+	cache        *deltaCache
+	codec        chan struct{}
+	deltaRetryAt atomic.Int64
 }
 
 func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -139,6 +141,7 @@ func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		plain, err = s.cache.decode(raw)
 		if errors.Is(err, errMissingChunk) {
+			w.Header().Set("X-Satellite-Delta-Miss", "reference")
 			w.WriteHeader(http.StatusPreconditionFailed)
 			return
 		}
@@ -146,7 +149,15 @@ func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		raw, err = service.EncodeSatelliteSyncBody(plain)
+		switch r.Header.Get("X-Satellite-Trace-Codec") {
+		case "":
+			raw, err = service.EncodeSatelliteSyncBody(plain)
+		case service.TraceGzipCodec:
+			raw, err = service.EncodeSatelliteTraceBody(plain)
+		default:
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -157,6 +168,7 @@ func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// A different gzip implementation may produce different bytes. The
 		// sender still has the exact signed body and can retry it unchanged.
 		if mode == "2" {
+			w.Header().Set("X-Satellite-Delta-Miss", "representation")
 			w.WriteHeader(http.StatusPreconditionFailed)
 		} else {
 			w.WriteHeader(http.StatusUnauthorized)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -25,7 +26,9 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
+	"github.com/QuantumNous/new-api/relay/channel/deepseek"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	kittypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -484,6 +487,110 @@ func TestBuildTestLogOtherInjectsTieredInfo(t *testing.T) {
 	require.Equal(t, "base", fields["matched_tier"])
 	require.Equal(t, requestRules, fields["request_rules"])
 	require.NotEmpty(t, fields["expr_b64"])
+}
+
+func TestDeepSeekChannelTestLogCost(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	const chat = `{"model":"deepseek-flash","choices":[],"usage":{"prompt_tokens":3000,"completion_tokens":500,"prompt_cache_hit_tokens":2000,"prompt_cache_miss_tokens":1000}}`
+	const stream = "data: " + chat + "\n\ndata: [DONE]\n\n"
+	const responsesUsage = `"usage":{"input_tokens":3000,"output_tokens":500,"total_tokens":3500,"input_tokens_details":{"cached_tokens":2000}}`
+	for _, tc := range []struct {
+		name, body, path string
+		format           kittypes.RelayFormat
+		stream           bool
+	}{
+		{name: "verified chat", body: chat, path: "billing-usage-openai"},
+		{name: "verified stream", stream: true, body: stream, path: "billing-usage-openai"},
+		{name: "exclusive input", format: kittypes.RelayFormatClaude, body: `{"model":"deepseek-flash","usage":{"input_tokens":1000,"output_tokens":500,"cache_read_input_tokens":2000}}`, path: "billing-usage-anthropic"},
+		{name: "verified responses", format: kittypes.RelayFormatOpenAIResponses, body: `{"status":"completed",` + responsesUsage + `}`, path: "upstream"},
+		{name: "verified responses output limit", format: kittypes.RelayFormatOpenAIResponses, body: `{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},` + responsesUsage + `}`, path: "upstream"},
+		{name: "failed responses", format: kittypes.RelayFormatOpenAIResponses, body: `{"status":"failed",` + responsesUsage + `}`},
+		{name: "missing chat usage", body: `{"choices":[]}`},
+		{name: "missing cache", stream: true, body: "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3000,\"completion_tokens\":500}}\n\ndata: [DONE]\n\n"},
+		{name: "truncated stream", stream: true, body: "data: " + chat + "\n\n"},
+		{name: "wire sidecar", format: kittypes.RelayFormatClaude, body: `{"usage":{"input_tokens":1000,"output_tokens":500,"billing_usage":{"source":"claude_messages","claude_usage":{"input_tokens":1000,"output_tokens":500}}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				IsChannelTest: true, IsStream: tc.stream, DisablePing: true, OriginModelName: "deepseek-flash",
+				RelayFormat: tc.format, RelayMode: relayconstant.RelayModeChatCompletions, ShouldIncludeUsage: true,
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek, UpstreamModelName: "deepseek-flash"},
+			}
+			switch tc.format {
+			case kittypes.RelayFormatClaude:
+				ctx.Request.URL.Path = "/v1/messages"
+			case kittypes.RelayFormatOpenAIResponses:
+				ctx.Request.URL.Path = "/v1/responses"
+				info.RelayMode = relayconstant.RelayModeResponses
+			default:
+				info.RelayFormat = kittypes.RelayFormatOpenAI
+			}
+			adaptor := &deepseek.Adaptor{}
+			adaptor.Init(info)
+			response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))}
+			raw, apiErr := adaptor.DoResponse(ctx, response, info)
+			require.Nil(t, apiErr)
+			usage, err := coerceTestUsage(ctx, raw, tc.stream, 42)
+			require.NoError(t, err)
+			require.NoError(t, validateTestResponseBody(recorder.Body.Bytes(), tc.stream))
+			other := buildTestLogOther(ctx, info, types.PriceData{}, usage, nil)
+			log := model.BuildConsumeLog(ctx, 1, model.RecordConsumeLogParams{
+				IsChannelTest: true, IsStream: tc.stream, ModelName: info.OriginModelName,
+				PromptTokens: usage.PromptTokens, CompletionTokens: usage.CompletionTokens, Other: other,
+			}, true)
+			log.CreatedAt = time.Date(2026, time.December, 3, 2, 0, 0, 0, time.UTC).Unix()
+			require.Equal(t, model.LogTypeTestConsume, log.Type)
+			cost, _, err := service.DeepSeekOfficialLogCost(log, "CNY")
+			if tc.path == "" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "0.00608", cost.String())
+			fields := other.Snapshot()
+			assert.Equal(t, 2000, fields["cache_tokens"])
+			assert.Equal(t, 3000, fields["input_tokens_total"])
+			admin, ok := fields["admin_info"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, tc.path, admin["usage_billing_path"])
+		})
+	}
+}
+
+func TestDeepSeekChannelTestLogEstimates(t *testing.T) {
+	estimated := dto.NewOpenAIChatBillingUsage(&dto.Usage{PromptTokens: 42})
+	estimated.Estimated = true
+	for _, tc := range []struct {
+		name, path string
+		raw        any
+	}{
+		{name: "missing", raw: nil, path: "local"},
+		{name: "typed nil", raw: (*dto.Usage)(nil), path: "local"},
+		{name: "estimated", raw: &dto.Usage{PromptTokens: 42, BillingUsage: estimated}, path: "billing-usage-openai-estimated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			info := &relaycommon.RelayInfo{IsChannelTest: true, IsStream: true, StreamStatus: relaycommon.NewStreamStatus(),
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}}
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+			usage, err := coerceTestUsage(ctx, tc.raw, true, 42)
+			require.NoError(t, err)
+			require.Equal(t, 42, usage.PromptTokens)
+			other := buildTestLogOther(ctx, info, types.PriceData{}, usage, nil)
+			admin, ok := other.Snapshot()["admin_info"].(map[string]any)
+			require.True(t, ok)
+			assert.NotContains(t, admin, "upstream_usage_verified")
+			assert.Equal(t, tc.path, admin["usage_billing_path"])
+			if tc.path == "local" {
+				assert.Equal(t, true, admin["local_count_tokens"])
+			}
+		})
+	}
 }
 
 func TestResolveChannelTestUserIDUsesRequestUser(t *testing.T) {

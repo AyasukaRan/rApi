@@ -22,7 +22,8 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 	defer cancel()
 	node, stamp, nonce := r.Header.Get("X-Satellite-Node"), r.Header.Get("X-Satellite-Time"), r.Header.Get("X-Satellite-Nonce")
 	var plain, encoded []byte
-	if len(raw) >= 4096 {
+	codec := r.Header.Get("X-Satellite-Trace-Codec")
+	if len(raw) >= 4096 && (codec == "" || codec == service.TraceGzipCodec) && time.Now().Unix() >= s.deltaRetryAt.Load() {
 		select {
 		case s.codec <- struct{}{}:
 		case <-ctx.Done():
@@ -61,6 +62,9 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 		req.Header.Set("Accept-Encoding", "identity")
 		if encoded != nil {
 			req.Header.Set("X-Satellite-Inbox", "2")
+			if codec != "" {
+				req.Header.Set("X-Satellite-Trace-Codec", codec)
+			}
 			req.Header.Set("Content-Type", "application/octet-stream")
 			req.Header.Set("X-Satellite-Delta-Signature", service.SatelliteSyncSignature(secret, "trace-delta-v1", node, stamp, nonce, encoded))
 		} else {
@@ -80,10 +84,16 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 		if encoded != nil && (resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusUnsupportedMediaType || resp.StatusCode == http.StatusUnauthorized) {
 			// Missing reference, codec version mismatch or primary rollback. The
 			// original request is retried at most once and uses the same nonce.
-			if resp.StatusCode == http.StatusPreconditionFailed {
+			// One missing reference can be repaired by a cold cache. A peer
+			// running an incompatible encoder cannot be fixed by clearing it.
+			reason := "incompatible"
+			if resp.StatusCode == http.StatusPreconditionFailed && resp.Header.Get("X-Satellite-Delta-Miss") == "reference" {
+				reason = "reference"
 				s.cache.reset()
+			} else {
+				s.deltaRetryAt.Store(time.Now().Add(time.Minute).Unix())
 			}
-			log.Printf("retrying original gzip status=%d", resp.StatusCode)
+			log.Printf("retrying original gzip status=%d reason=%s", resp.StatusCode, reason)
 			encoded = nil
 			continue
 		}

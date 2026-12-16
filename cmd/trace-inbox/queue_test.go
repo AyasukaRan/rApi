@@ -593,6 +593,58 @@ func TestTraceDeltaRequiresOriginalDurableReceipt(t *testing.T) {
 	}
 }
 
+func TestTraceDeltaAcrossGzipVersions(t *testing.T) {
+	q, err := newDiskQueue(t.TempDir(), 4<<20, 8)
+	require.NoError(t, err)
+	peers := map[string]string{"node": testInboxSecret}
+	receiver := &inbox{q: q, peers: peers, cache: newDeltaCache(2 << 20), slots: make(chan struct{}, 2), codec: make(chan struct{}, 1)}
+	transfers := make(chan string, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		transfers <- r.Header.Get("X-Satellite-Inbox")
+		if r.Header.Get("X-Satellite-Inbox") == "2" {
+			assert.Equal(t, service.TraceGzipCodec, r.Header.Get("X-Satellite-Trace-Codec"))
+		}
+		receiver.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	sender := &inbox{sending: true, peers: peers, target: server.URL + service.SatelliteSyncPath, client: server.Client(),
+		cache: newDeltaCache(1 << 20), slots: make(chan struct{}, 2), codec: make(chan struct{}, 1)}
+	// The standard library produced different bytes for this history on
+	// Go 1.26 and 1.27. Both ends of this codec must match the wire fixture.
+	var history bytes.Buffer
+	for i := range 2048 {
+		fmt.Fprintf(&history, `{"role":"user","content":"Turn %d: compare the preceding records %x and give statistics."}`, i, sha256.Sum256([]byte(strconv.Itoa(i%150))))
+	}
+	raw, err := service.EncodeSatelliteTraceBody(history.Bytes())
+	require.NoError(t, err)
+	require.Equal(t, "644e6a320a135cdadefc600732d9fb8c6d85f06e34b66131fe44437df3909e26", fmt.Sprintf("%x", sha256.Sum256(raw)))
+	for i, modes := range [][]string{{"2"}, {"2", "1"}, {"2"}, {"2", "1"}, {"1"}} {
+		if i == 1 {
+			receiver.cache.reset() // Cache miss, then immediately resume deltas.
+		}
+		if i == 3 {
+			// A different modification time gives a valid gzip with identical
+			// contents but a different signed representation.
+			raw[4] ^= 1
+		}
+		r := testInboxRequest(raw, fmt.Sprintf("%048x", i+1), time.Now().Unix())
+		r.Header.Set("X-Satellite-Trace-Codec", service.TraceGzipCodec)
+		w := httptest.NewRecorder()
+		sender.ServeHTTP(w, r)
+		require.Equal(t, http.StatusOK, w.Code)
+		for _, mode := range modes {
+			require.NotEmpty(t, transfers)
+			assert.Equal(t, mode, <-transfers)
+		}
+		require.Empty(t, transfers)
+		batch, err := q.next(t.Context())
+		require.NoError(t, err)
+		require.NotNil(t, batch)
+		assert.True(t, bytes.Equal(raw, batch.Raw))
+		require.NoError(t, q.complete(t.Context(), batch.ID))
+	}
+}
+
 func TestTraceEgressCanReduceLargeGzipBeforeAdmission(t *testing.T) {
 	// File-like payload above the legacy receiver's large upload threshold.
 	var content bytes.Buffer
