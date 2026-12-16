@@ -37,6 +37,7 @@ type SatelliteSyncRequest struct {
 	Instance                    *SystemInstanceInfo              `json:"instance,omitempty"`
 	Accounting                  []model.SatelliteAccountingDelta `json:"accounting,omitempty"`
 	Events                      []model.SatelliteLogEvent        `json:"events,omitempty"`
+	KeyRoutingRequested         bool                             `json:"key_routing_requested,omitempty"`
 	DailyQuota                  []model.DailyQuotaOperation      `json:"daily_quota,omitempty"`
 	DailyQuotaReadyDay          int64                            `json:"daily_quota_ready_day,omitempty"`
 	DailyQuotaVersion           int64                            `json:"daily_quota_version,omitempty"`
@@ -50,6 +51,7 @@ type SatelliteSyncResponse struct {
 	Config                   *model.SatelliteConfigSnapshot `json:"config"`
 	DailyQuota               []model.DailyQuotaResult       `json:"daily_quota,omitempty"`
 	TraceEncoding            string                         `json:"trace_encoding,omitempty"`
+	KeyRouting               *keyusage.RoutingSnapshot      `json:"key_routing,omitempty"`
 	DailyQuotaLocalAdmission bool                           `json:"daily_quota_local_admission,omitempty"`
 	DailyQuotaSnapshot       *model.DailyQuotaSnapshot      `json:"daily_quota_snapshot,omitempty"`
 }
@@ -141,6 +143,13 @@ func syncSatelliteMode(ctx context.Context, mode string, reload bool, traceBatch
 		})
 		return count, err
 	}
+	if mode == SatelliteSyncModeKeyUsage {
+		err = model.WithKeyUsageSyncLock(ctx, func() error {
+			count, err = syncSatelliteExchange(ctx, mode, reload, false)
+			return err
+		})
+		return count, err
+	}
 	// Give every eighth trace attempt a FIFO turn. Failed attempts also yield
 	// their turn, so neither stalled normal traces nor errors block the other.
 	traceFIFO := mode == SatelliteSyncModeTraces && traceBatches != nil && *traceBatches == 7
@@ -199,6 +208,12 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 		return 0, err
 	}
 	if mode == SatelliteSyncModeKeyUsage {
+		// Only request a baseline from an empty outbox. A lost response may
+		// already be in the primary's sums but still be in local counters.
+		if len(request.Events) == 0 && keyUsageArchiveEnabled() && common.RedisEnabled &&
+			time.Now().Unix() >= nextKeyRoutingRefresh.Load() {
+			request.KeyRoutingRequested = true
+		}
 		retained := request.Events[:0]
 		for _, event := range request.Events {
 			payload, decodeErr := model.DecodeKeyUsageArchiveEvent(event)
@@ -217,7 +232,7 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 		}
 		request.Events = retained
 	}
-	if (mode == SatelliteSyncModeLogs || mode == SatelliteSyncModeTraces || mode == SatelliteSyncModeKeyUsage) && len(request.Events) == 0 {
+	if (mode == SatelliteSyncModeLogs || mode == SatelliteSyncModeTraces || mode == SatelliteSyncModeKeyUsage) && len(request.Events) == 0 && !request.KeyRoutingRequested {
 		return 0, nil
 	}
 	if len(request.Events) > 0 {
@@ -244,6 +259,25 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 	}
 	if result.Version != 1 {
 		return 0, errors.New("unsupported satellite primary response")
+	}
+	if request.KeyRoutingRequested {
+		if result.Config != nil || len(result.Acknowledged) != 0 || len(result.DailyQuota) != 0 {
+			return 0, errors.New("unexpected key routing snapshot response")
+		}
+		// A legacy receiver omits this field. Keep the old 24-hour archive
+		// threshold until a signed, fresh primary baseline has been installed.
+		if snapshot := result.KeyRouting; snapshot != nil {
+			if snapshot.AsOf < time.Now().Add(-2*time.Minute).UnixMilli() {
+				return 0, errors.New("stale key routing snapshot")
+			}
+			for channelID, totals := range snapshot.Channels {
+				if err := keyusage.ReplaceRoutingTotals(ctx, channelID, snapshot.AsOf, totals); err != nil {
+					return 0, err
+				}
+			}
+		}
+		nextKeyRoutingRefresh.Store(time.Now().Add(20 * time.Second).Unix())
+		return 0, nil
 	}
 	if !inboxEnabled {
 		model.SetSatelliteTraceWireCapability(result.TraceEncoding)

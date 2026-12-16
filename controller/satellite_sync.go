@@ -102,6 +102,10 @@ func SatelliteSync(c *gin.Context) {
 		c.Status(http.StatusBadRequest)
 		return
 	}
+	if request.KeyRoutingRequested && (request.Mode != service.SatelliteSyncModeKeyUsage || len(request.Events) != 0) {
+		c.Status(http.StatusBadRequest)
+		return
+	}
 	if common.AppComponent == common.ComponentTrace && request.Mode != "traces" ||
 		common.AppComponent == common.ComponentSync && (request.Mode == "traces" || request.Mode == "" ||
 			(os.Getenv("SYNC_LANE") != "" && os.Getenv("SYNC_LANE") != request.Mode)) {
@@ -242,6 +246,13 @@ func SatelliteSync(c *gin.Context) {
 			response.Acknowledged = append(response.Acknowledged, event.ID)
 		}
 	} else if request.Mode == "key_usage" {
+		if request.KeyRoutingRequested {
+			response.KeyRouting, err = service.ExportKeyRoutingSnapshot(c.Request.Context())
+			if err != nil {
+				c.Status(http.StatusServiceUnavailable)
+				return
+			}
+		}
 		for _, event := range request.Events {
 			if err := model.ImportSatelliteLogEvent(c.Request.Context(), nodeID, event); err != nil {
 				if errors.Is(err, keyusage.ErrUnavailable) {

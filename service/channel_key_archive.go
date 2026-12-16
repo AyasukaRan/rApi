@@ -5,12 +5,47 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/keyusage"
 )
+
+var nextKeyRoutingRefresh atomic.Int64
+
+// The primary uses its live counters plus confirmed satellite history. Every
+// satellite gets the combined view. No model request waits for this exchange.
+func ExportKeyRoutingSnapshot(ctx context.Context) (*keyusage.RoutingSnapshot, error) {
+	if !keyUsageArchiveEnabled() || !common.RedisEnabled || common.RDB == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	snapshot, err := model.SatelliteRoutingTotals(ctx, time.Now().UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	for channelID, totals := range snapshot.Channels {
+		local, err := keyusage.LocalRoutingTotals(ctx, channelID)
+		if err != nil {
+			return nil, err
+		}
+		if err := keyusage.ReplaceRoutingTotals(ctx, channelID, snapshot.AsOf, totals); err != nil {
+			return nil, err
+		}
+		for identity, current := range local {
+			t := totals[identity]
+			t.Tokens += current.Tokens
+			t.CostUSD += current.CostUSD
+			t.Unknown += current.Unknown
+			t.Attempts += current.Attempts
+			totals[identity] = t
+		}
+	}
+	return snapshot, nil
+}
 
 // Activation follows deployment of compatible readers and natural retirement
 // of old writers. The existing option stream distributes the switch to satellites.
@@ -111,7 +146,9 @@ func runKeyUsageArchiveWorker(ctx context.Context) {
 			delay = 5 * time.Second
 		} else if len(channels) == 0 && scan == 0 {
 			delay = 30 * time.Second
-			if !common.IsSatellite() {
+			if common.IsSatellite() {
+				delay = 2 * time.Second
+			} else {
 				cleanupCtx, stopCleanup := context.WithTimeout(ctx, 2*time.Second)
 				deleted, cleanupErr := model.PruneKeyUsageArchive(cleanupCtx, 256)
 				stopCleanup()

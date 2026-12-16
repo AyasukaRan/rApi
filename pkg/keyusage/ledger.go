@@ -44,17 +44,18 @@ func historyStore() HistoryStore {
 }
 
 type ledgerReply struct {
-	Again            bool         `json:"again"`
-	Error            string       `json:"error"`
-	Event            *Event       `json:"event"`
-	WindowStart      int64        `json:"window_start"`
-	WindowEnd        int64        `json:"window_end"`
-	ObservedSince    int64        `json:"observed_since"`
-	Items            []string     `json:"items"`
-	Next             Cursor       `json:"next"`
-	Done             bool         `json:"done"`
-	Cutoff           int64        `json:"cutoff"`
-	Acknowledgements []ArchiveAck `json:"acknowledgements"`
+	Again            bool                    `json:"again"`
+	Error            string                  `json:"error"`
+	Event            *Event                  `json:"event"`
+	WindowStart      int64                   `json:"window_start"`
+	WindowEnd        int64                   `json:"window_end"`
+	ObservedSince    int64                   `json:"observed_since"`
+	Items            []string                `json:"items"`
+	Next             Cursor                  `json:"next"`
+	Done             bool                    `json:"done"`
+	Cutoff           int64                   `json:"cutoff"`
+	Acknowledgements []ArchiveAck            `json:"acknowledgements"`
+	Routing          map[string]RoutingTotal `json:"routing"`
 }
 
 // Reserve selects and reserves one attempt atomically across gateway nodes.
@@ -143,6 +144,23 @@ func Renew(ctx context.Context, res *Reservation) error {
 // reconciled during pagination can appear in the same report. Admission uses
 // the atomic rolling totals, never this eventually consistent reporting view.
 func Query(ctx context.Context, channelID, hours int) (Report, error) {
+	return QueryCluster(ctx, channelID, hours, nil)
+}
+
+// SatelliteBucket contains only confirmed, source-scoped satellite history.
+// First is the earliest attempt in this bucket, in milliseconds.
+type SatelliteBucket struct {
+	First int64
+	KeyStats
+}
+
+type SatelliteReports interface {
+	SatelliteUsageBuckets(ctx context.Context, channelID int, fromMS, toMS, bucketSeconds int64) ([]SatelliteBucket, error)
+}
+
+// QueryCluster explicitly adds satellite history to the primary's local
+// view. Do not read the routing baseline here: it overlaps the archived rows.
+func QueryCluster(ctx context.Context, channelID, hours int, remote SatelliteReports) (Report, error) {
 	report := Report{Keys: []KeyStats{}, Series: []SeriesPoint{}}
 	if hours < 1 || hours > 30*24 {
 		return report, errors.New("key usage window must be between 1 and 720 hours")
@@ -239,6 +257,40 @@ func Query(ctx context.Context, channelID, hours int) (Report, error) {
 			}
 		}
 	}
+	if remote != nil {
+		rows, err := remote.SatelliteUsageBuckets(ctx, channelID, start, end, state.bucketSeconds)
+		if err != nil {
+			return report, err
+		}
+		for _, row := range rows {
+			if !validIdentity(row.KeyIdentity) || row.First <= start || row.First > end || row.RequestCount < 1 ||
+				row.InputTokens < 0 || row.OutputTokens < 0 || row.UnknownCostRequests+row.EstimatedCostRequests+row.ActualCostRequests != row.RequestCount {
+				return report, ErrConflict
+			}
+			if report.ObservedSince == 0 || row.First/1000 < report.ObservedSince {
+				report.ObservedSince = row.First / 1000
+			}
+			total, bucket, err := state.targets(row.KeyIdentity, row.First)
+			if err != nil {
+				return report, err
+			}
+			for _, dst := range []*KeyStats{total, bucket} {
+				dst.InputTokens += row.InputTokens
+				dst.OutputTokens += row.OutputTokens
+				dst.RequestCount += row.RequestCount
+				dst.ActualCostRequests += row.ActualCostRequests
+				dst.EstimatedCostRequests += row.EstimatedCostRequests
+				dst.UnknownCostRequests += row.UnknownCostRequests
+				dst.TokensEstimatedRequests += row.TokensEstimatedRequests
+				if row.CostUSD != nil {
+					if dst.CostUSD == nil {
+						dst.CostUSD = new(float64)
+					}
+					*dst.CostUSD += *row.CostUSD
+				}
+			}
+		}
+	}
 	for _, stats := range state.keys {
 		report.Keys = append(report.Keys, *stats)
 	}
@@ -273,28 +325,36 @@ func (state *reportAccumulator) add(event Event) error {
 	if state.count > maxQueryEvents {
 		return ErrLimit
 	}
-	if state.keys[event.KeyIdentity] == nil {
-		if len(state.keys) >= maxCandidates {
-			return ErrLimit
-		}
-		state.bytes += 256 + len(event.KeyIdentity)
-		state.keys[event.KeyIdentity] = &KeyStats{KeyIdentity: event.KeyIdentity}
+	total, bucket, err := state.targets(event.KeyIdentity, event.StartedAt)
+	if err != nil {
+		return err
 	}
-	bucket := event.StartedAt / (state.bucketSeconds * 1000) * state.bucketSeconds
+	addEventStats(total, event)
+	addEventStats(bucket, event)
+	return nil
+}
+
+func (state *reportAccumulator) targets(identity string, startedAt int64) (*KeyStats, *KeyStats, error) {
+	if state.keys[identity] == nil {
+		if len(state.keys) >= maxCandidates {
+			return nil, nil, ErrLimit
+		}
+		state.bytes += 256 + len(identity)
+		state.keys[identity] = &KeyStats{KeyIdentity: identity}
+	}
+	bucket := startedAt / (state.bucketSeconds * 1000) * state.bucketSeconds
 	if state.buckets[bucket] == nil {
 		state.bytes += 128
 		state.buckets[bucket] = make(map[string]*KeyStats)
 	}
-	if state.buckets[bucket][event.KeyIdentity] == nil {
+	if state.buckets[bucket][identity] == nil {
 		state.bytes += 256
-		state.buckets[bucket][event.KeyIdentity] = &KeyStats{KeyIdentity: state.keys[event.KeyIdentity].KeyIdentity}
+		state.buckets[bucket][identity] = &KeyStats{KeyIdentity: state.keys[identity].KeyIdentity}
 	}
 	if state.bytes > maxReportBytes {
-		return ErrLimit
+		return nil, nil, ErrLimit
 	}
-	addEventStats(state.keys[event.KeyIdentity], event)
-	addEventStats(state.buckets[bucket][event.KeyIdentity], event)
-	return nil
+	return state.keys[identity], state.buckets[bucket][identity], nil
 }
 
 func compareCursor(a, b Cursor) int {
@@ -373,7 +433,7 @@ func validReservation(res *Reservation) bool {
 
 func redisKeys(channelID int) []string {
 	prefix := "new-api:key_usage:v1:{" + strconv.Itoa(channelID) + "}:"
-	return []string{prefix + "events", prefix + "records", prefix + "window", prefix + "leases", prefix + "totals"}
+	return []string{prefix + "events", prefix + "records", prefix + "window", prefix + "leases", prefix + "totals", prefix + "routing", prefix + "revisions"}
 }
 
 func run(ctx context.Context, channelID int, operation string, arguments any) (ledgerReply, error) {
@@ -390,8 +450,12 @@ func run(ctx context.Context, channelID int, operation string, arguments any) (l
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	role := "primary"
+	if common.IsSatellite() {
+		role = "satellite"
+	}
 	for {
-		result, err := ledgerScript.Run(ctx, common.RDB, redisKeys(channelID), operation, string(encoded)).Text()
+		result, err := ledgerScript.Run(ctx, common.RDB, redisKeys(channelID), operation, string(encoded), role).Text()
 		if err != nil {
 			return reply, fmt.Errorf("%w: %w", ErrUnavailable, err)
 		}

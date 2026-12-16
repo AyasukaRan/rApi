@@ -111,6 +111,38 @@ func TestKeyUsageArchiveDatabaseMatrix(t *testing.T) {
 				assert.Empty(t, page.Events, "primary report must not silently mix satellite cold history with local Redis")
 			})
 
+			t.Run("mixed replay across insert batches and recent reporting", func(t *testing.T) {
+				now := time.Now().UnixMilli()
+				events := make([]keyusage.ArchiveSnapshot, 52)
+				for i := range events {
+					event := base
+					event.ID = fmt.Sprintf("new-archive-%02d", i)
+					event.StartedAt = now - int64(i)*1000
+					event.CostUSD = common.GetPointer(0.25)
+					events[i] = archiveSnapshot(t, event)
+				}
+				page := KeyUsageArchivePayload{Operation: "archive", ChannelID: 8, Snapshots: events}
+				partial := page
+				partial.Snapshots = events[16:22]
+				require.NoError(t, ImportKeyUsageArchive(ctx, "archive-us", partial))
+				require.NoError(t, ImportKeyUsageArchive(ctx, "archive-us", page))
+				require.NoError(t, ImportKeyUsageArchive(ctx, "archive-us", page))
+				buckets, err := store.SatelliteUsageBuckets(ctx, 8, now-51_000, now, 3600)
+				require.NoError(t, err)
+				var count, tokens, estimates int64
+				for _, b := range buckets {
+					count += b.RequestCount
+					tokens += b.InputTokens + b.OutputTokens
+					estimates += b.EstimatedCostRequests
+					require.NotNil(t, b.CostUSD)
+					assert.Equal(t, float64(b.RequestCount)/4, *b.CostUSD)
+				}
+				assert.EqualValues(t, 51, count, "exclusive start, inclusive end, retries counted once")
+				assert.EqualValues(t, 5100, tokens)
+				assert.Equal(t, count, estimates)
+				assert.ErrorIs(t, ImportKeyUsageArchive(ctx, "wrong-node", page), keyusage.ErrConflict)
+			})
+
 			t.Run("released late finish and stable tuple pagination", func(t *testing.T) {
 				for _, id := range []string{"z", "A", "a"} {
 					event := base

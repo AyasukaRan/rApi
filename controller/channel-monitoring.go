@@ -68,7 +68,7 @@ func GetChannelMonitoring(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
-	report, reportErr := keyusage.Query(ctx, id, hours)
+	report, reportErr := keyusage.QueryCluster(ctx, id, hours, model.KeyUsageHistoryStore{})
 	keyReport := channelKeyUsageReport{WindowStart: report.WindowStart, WindowEnd: report.WindowEnd, ObservedSince: report.ObservedSince, Keys: []channelKeyUsageView{}, Series: report.Series}
 	if keyReport.Series == nil {
 		keyReport.Series = []keyusage.SeriesPoint{}

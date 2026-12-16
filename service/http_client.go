@@ -319,6 +319,25 @@ func configureProxyTransport(transport *http.Transport, proxyURL *url.URL) error
 	}
 }
 
+// Restrict only direct connections to the official HTTPS origin. Keep the
+// hostname for DNS rotation, SNI, certificate verification and pool reuse.
+func configureDeepSeekDialer(transport *http.Transport) {
+	if !common.GetEnvOrDefaultBool("RELAY_DEEPSEEK_IPV4_ONLY", false) {
+		return
+	}
+	dial := transport.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err == nil && network == "tcp" && port == "443" && strings.EqualFold(strings.TrimSuffix(host, "."), "api.deepseek.com") {
+			network = "tcp4"
+		}
+		return dial(ctx, network, address)
+	}
+}
+
 func newTransportFactory(proxyURL *url.URL, tlsConfig *tls.Config) (func() *http.Transport, error) {
 	// Validate proxy configuration once before creating shard transports.
 	if proxyURL != nil {
@@ -333,6 +352,7 @@ func newTransportFactory(proxyURL *url.URL, tlsConfig *tls.Config) (func() *http
 			_ = configureProxyTransport(transport, proxyURL)
 		} else {
 			transport.Proxy = http.ProxyFromEnvironment
+			configureDeepSeekDialer(transport)
 		}
 		if tlsConfig != nil {
 			transport.TLSClientConfig = tlsConfig.Clone()

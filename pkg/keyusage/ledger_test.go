@@ -100,7 +100,8 @@ func (*afterUsagePageHook) BeforeProcess(ctx context.Context, _ redis.Cmder) (co
 
 func (hook *afterUsagePageHook) AfterProcess(_ context.Context, command redis.Cmder) error {
 	args := command.Args()
-	if command.Err() == nil && (command.Name() == "eval" || command.Name() == "evalsha") && len(args) > 8 && args[8] == "query" && hook.done.CompareAndSwap(false, true) {
+	op := 3 + len(redisKeys(1))
+	if command.Err() == nil && (command.Name() == "eval" || command.Name() == "evalsha") && len(args) > op && args[op] == "query" && hook.done.CompareAndSwap(false, true) {
 		hook.after()
 	}
 	return nil
@@ -476,6 +477,66 @@ func TestArchiveOnlyAcknowledgesUnchangedCompletedAttempts(t *testing.T) {
 	require.Error(t, err)
 	_, err = AckArchive(ctx, fixture.channel, []ArchiveSnapshot{refreshed.Items[0], refreshed.Items[0]})
 	assert.ErrorIs(t, err, ErrConflict)
+}
+
+func TestSatelliteArchiveShiftsLiveUsageOnlyOnMatchingACK(t *testing.T) {
+	f := useLedger(t, false)
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	ctx := t.Context()
+	now, err := common.RDB.Time(ctx).Result()
+	require.NoError(t, err)
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	candidates := []Candidate{{Identity: a, Weight: 1, InputTokens: 10}, {Identity: b, Weight: 1, InputTokens: 10}}
+	done, err := Reserve(ctx, f.channel, "done", candidates, a)
+	require.NoError(t, err)
+	require.NoError(t, Finish(ctx, done, &Observation{InputTokens: 80, OutputTokens: 10}))
+	pending, err := Reserve(ctx, f.channel, "pending", candidates, b)
+	require.NoError(t, err)
+	before, err := ReadArchivePage(ctx, f.channel, Cursor{}, 16)
+	require.NoError(t, err)
+	assert.Empty(t, before.Items, "legacy primary cannot confirm a fresh event")
+	require.NoError(t, ReplaceRoutingTotals(ctx, f.channel, now.Add(-time.Second).UnixMilli(), map[string]RoutingTotal{
+		b: {Tokens: 60, Attempts: 1, Unknown: 1},
+	}))
+	first, err := ReadArchivePage(ctx, f.channel, Cursor{}, 16)
+	require.NoError(t, err)
+	require.Len(t, first.Items, 1)
+	assert.Equal(t, done.ID, first.Items[0].Event.ID)
+	require.NoError(t, CorrectCost(ctx, f.channel, done.ID, 0.01))
+	acks, err := AckArchive(ctx, f.channel, first.Items)
+	require.NoError(t, err)
+	require.Equal(t, []ArchiveAck{{ID: done.ID, Status: "changed"}}, acks)
+	// A partially copied old version must not enter a replacement baseline.
+	require.NoError(t, ReplaceRoutingTotals(ctx, f.channel, now.UnixMilli(), map[string]RoutingTotal{b: {Tokens: 500, Attempts: 1}}))
+	page, err := ReadArchivePage(ctx, f.channel, Cursor{}, 16)
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	require.Equal(t, 0.01, *page.Items[0].Event.CostUSD)
+	for _, status := range []string{"deleted", "missing"} {
+		acks, err = AckArchive(ctx, f.channel, page.Items)
+		require.NoError(t, err)
+		require.Equal(t, []ArchiveAck{{ID: done.ID, Status: status}}, acks)
+	}
+	local, err := LocalRoutingTotals(ctx, f.channel)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]RoutingTotal{b: {Tokens: 10, Attempts: 1, Unknown: 1}}, local)
+	report, err := Query(ctx, f.channel, 24)
+	require.NoError(t, err)
+	require.Len(t, report.Keys, 1)
+	assert.EqualValues(t, 1, report.Keys[0].PendingRequests)
+	require.NoError(t, Renew(ctx, pending))
+	// Offline after the ACK, the last confirmed base plus the just-shifted
+	// contribution still steers admission towards the less used credential.
+	next, err := Reserve(ctx, f.channel, "offline", candidates, "")
+	require.NoError(t, err)
+	assert.Equal(t, b, next.KeyIdentity)
+	require.NoError(t, ReplaceRoutingTotals(ctx, f.channel, now.Add(time.Millisecond).UnixMilli(), map[string]RoutingTotal{
+		a: {Tokens: 90, Attempts: 1, CostUSD: 0.01}, b: {Tokens: 120, Attempts: 2},
+	}))
+	require.NoError(t, ReplaceRoutingTotals(ctx, f.channel, now.UnixMilli(), map[string]RoutingTotal{a: {Tokens: 999, Attempts: 1}}))
+	rebalanced, err := Reserve(ctx, f.channel, "after-refresh", candidates, "")
+	require.NoError(t, err)
+	assert.Equal(t, a, rebalanced.KeyIdentity, "new baseline includes the ACK once and supersedes older responses")
 }
 
 func TestReportMergesMovedTimestampTiesExactlyOnce(t *testing.T) {

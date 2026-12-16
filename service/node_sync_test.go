@@ -811,6 +811,110 @@ func TestSatelliteInstanceHeartbeatPreservesIdentityAndNewestProcess(t *testing.
 	assert.Equal(t, "new", received.Runtime.Version)
 }
 
+func TestKeyUsageRoutingSnapshotAcrossNodes(t *testing.T) {
+	db := useNodeSync(t)
+	t.Setenv("SATELLITE_ROLE", "")
+	t.Setenv("SATELLITE_NODE_ID", "routing-test")
+	t.Setenv("SATELLITE_TRACE_SYNC_URL", "")
+	t.Setenv("SATELLITE_SYNC_SECRET", strings.Repeat("s", 32))
+	ctx := t.Context()
+	require.NoError(t, model.MigrateKeyUsageArchive(db))
+	require.NoError(t, db.AutoMigrate(&model.SatelliteLogReceipt{}, &model.SatelliteLogOutbox{}))
+	previousClient, previousEnabled := common.RDB, common.RedisEnabled
+	previousRefresh := nextKeyRoutingRefresh.Swap(0)
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{"KeyUsageArchiveEnabled": "true"}
+	common.OptionMapRWMutex.Unlock()
+	primary := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	satellite := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	common.RDB, common.RedisEnabled = primary, true
+	t.Cleanup(func() {
+		common.RDB, common.RedisEnabled = previousClient, previousEnabled
+		nextKeyRoutingRefresh.Store(previousRefresh)
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+		assert.NoError(t, primary.Close())
+		assert.NoError(t, satellite.Close())
+		assert.NoError(t, db.Migrator().DropTable(&model.KeyUsageArchive{}, &model.SatelliteLogReceipt{}, &model.SatelliteLogOutbox{}))
+	})
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	channel := model.Channel{Type: 1, Name: "routing", Key: "fixture"}
+	require.NoError(t, db.Create(&channel).Error)
+	require.NoError(t, db.Create(&model.Channel{Type: 1, Name: "idle", Key: "unused"}).Error)
+	candidates := []keyusage.Candidate{{Identity: a, Weight: 1, InputTokens: 25}, {Identity: b, Weight: 1, InputTokens: 25}}
+	_, err := keyusage.Reserve(ctx, channel.Id, "primary-active", candidates, b)
+	require.NoError(t, err)
+	start := time.Now().Add(-time.Minute).UnixMilli()
+	for _, node := range []string{"a-node", "b-node"} {
+		event := keyusage.Event{ID: node, KeyIdentity: a, Status: "finished", StartedAt: start, InputTokens: 120, OutputTokens: 30, Revision: 1}
+		raw, err := common.Marshal(event)
+		require.NoError(t, err)
+		payload := model.KeyUsageArchivePayload{ChannelID: channel.Id, Operation: "archive", Snapshots: []keyusage.ArchiveSnapshot{{Raw: string(raw), Event: event}}}
+		require.NoError(t, model.ImportKeyUsageArchive(ctx, node, payload))
+		require.NoError(t, model.ImportKeyUsageArchive(ctx, node, payload))
+	}
+	snap, err := ExportKeyRoutingSnapshot(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.Equal(t, keyusage.RoutingTotal{Tokens: 300, Attempts: 2, Unknown: 2}, snap.Channels[channel.Id][a])
+	require.Equal(t, keyusage.RoutingTotal{Tokens: 25, Attempts: 1, Unknown: 1}, snap.Channels[channel.Id][b])
+	again, err := ExportKeyRoutingSnapshot(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, snap.Channels, again.Channels, "no feedback from the previous published totals")
+	require.NoError(t, (model.KeyUsageHistoryStore{}).CorrectCost(ctx, channel.Id, "a-node", 0.125))
+	report, err := keyusage.QueryCluster(ctx, channel.Id, 24, model.KeyUsageHistoryStore{})
+	require.NoError(t, err)
+	require.Len(t, report.Keys, 2)
+	assert.EqualValues(t, 2, report.Keys[0].RequestCount)
+	assert.EqualValues(t, 240, report.Keys[0].InputTokens)
+	assert.EqualValues(t, 60, report.Keys[0].OutputTokens)
+	assert.EqualValues(t, 1, report.Keys[0].ActualCostRequests)
+	assert.EqualValues(t, 1, report.Keys[0].UnknownCostRequests)
+	require.NotNil(t, report.Keys[0].CostUSD)
+	assert.Equal(t, 0.125, *report.Keys[0].CostUSD)
+	assert.EqualValues(t, 1, report.Keys[1].PendingRequests)
+	require.NotEmpty(t, report.Series)
+	assert.EqualValues(t, 2, report.Series[0].Keys[0].RequestCount)
+	local, err := keyusage.Reserve(ctx, channel.Id, "primary-next", candidates, "")
+	require.NoError(t, err)
+	assert.Equal(t, b, local.KeyIdentity)
+
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	common.RDB = satellite
+	answer, err := common.Marshal(SatelliteSyncResponse{Version: 1, KeyRouting: snap})
+	require.NoError(t, err)
+	var sign atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wire, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		plain, err := DecodeSatelliteSyncBody(wire, r.Header.Get("Content-Encoding"))
+		assert.NoError(t, err)
+		var req SatelliteSyncRequest
+		assert.NoError(t, common.Unmarshal(plain, &req))
+		assert.True(t, req.KeyRoutingRequested)
+		assert.Equal(t, SatelliteSyncModeKeyUsage, req.Mode)
+		assert.Empty(t, req.Events)
+		if sign.Load() {
+			w.Header().Set("X-Satellite-Signature", SatelliteSyncSignature(strings.Repeat("s", 32), "response", "routing-test", r.Header.Get("X-Satellite-Time"), r.Header.Get("X-Satellite-Nonce"), answer))
+		}
+		_, _ = w.Write(answer)
+	}))
+	defer server.Close()
+	t.Setenv("SATELLITE_SYNC_URL", server.URL)
+	_, err = syncSatelliteMode(ctx, SatelliteSyncModeKeyUsage, false, nil)
+	require.Error(t, err)
+	require.Zero(t, satellite.DBSize(ctx).Val())
+	sign.Store(true)
+	_, err = syncSatelliteMode(ctx, SatelliteSyncModeKeyUsage, false, nil)
+	require.NoError(t, err)
+	server.Close()
+	selection, err := keyusage.Reserve(ctx, channel.Id, "offline", candidates, "")
+	require.NoError(t, err)
+	assert.Equal(t, b, selection.KeyIdentity, "the satellite selects locally from the signed cross-node totals")
+}
+
 func TestKeyUsageArchiveRequiresDurableAuthenticatedAcknowledgement(t *testing.T) {
 	database := useNodeSync(t)
 	tables := []any{&model.SatelliteLogOutbox{}, &model.SatelliteLogReceipt{}}

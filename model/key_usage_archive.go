@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,6 +52,50 @@ type KeyUsageArchivePayload struct {
 
 type KeyUsageHistoryStore struct{}
 
+// Keep fresh archive ACKs and snapshot replacements ordered across overlapping
+// gateways, without serializing the configuration or accounting lanes.
+func WithKeyUsageSyncLock(ctx context.Context, operation func() error) error {
+	return withDatabaseOperationLock(DB, ctx, "sat-key-usage", common.SatelliteNodeID(), operation)
+}
+
+// SatelliteRoutingTotals reads the authoritative remote attempts for the
+// 24-hour routing window. Primary attempts remain in its own live Redis totals.
+// Only the background snapshot exchange calls this query.
+func SatelliteRoutingTotals(ctx context.Context, now int64) (*keyusage.RoutingSnapshot, error) {
+	if DB == nil || common.IsSatellite() {
+		return nil, keyusage.ErrUnavailable
+	}
+	snapshot := &keyusage.RoutingSnapshot{AsOf: now, Channels: make(map[int]map[string]keyusage.RoutingTotal)}
+	var channels []int
+	if err := DB.WithContext(ctx).Model(&Channel{}).Pluck("id", &channels).Error; err != nil {
+		return nil, err
+	}
+	for _, channel := range channels {
+		snapshot.Channels[channel] = make(map[string]keyusage.RoutingTotal)
+	}
+	var rows []struct {
+		ChannelID   int
+		KeyIdentity string
+		Tokens      int64
+		Cost        float64
+		Unknown     int64
+		Attempts    int64
+	}
+	err := DB.WithContext(ctx).Model(&KeyUsageArchive{}).
+		Select("channel_id, key_identity, SUM(input_tokens) + SUM(output_tokens) AS tokens, COALESCE(SUM(cost_usd), 0) AS cost, COUNT(*) - COUNT(cost_usd) AS unknown, COUNT(*) AS attempts").
+		Where("started_at > ? AND started_at <= ? AND source_node <> ?", now-(24*time.Hour).Milliseconds(), now+90_000, "primary").
+		Group("channel_id, key_identity").Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if keys := snapshot.Channels[row.ChannelID]; keys != nil {
+			keys[row.KeyIdentity] = keyusage.RoutingTotal{Tokens: row.Tokens, CostUSD: row.Cost, Unknown: row.Unknown, Attempts: row.Attempts}
+		}
+	}
+	return snapshot, nil
+}
+
 func MigrateKeyUsageArchive(db *gorm.DB) error {
 	if common.IsSatellite() {
 		return nil
@@ -84,7 +129,7 @@ func validateKeyUsageArchivePayload(payload KeyUsageArchivePayload) error {
 			if err := keyusage.ValidateArchiveSnapshot(snapshot); err != nil {
 				return err
 			}
-			if snapshot.Event.Status == "pending" || snapshot.Event.StartedAt > time.Now().Add(-24*time.Hour+90*time.Second).UnixMilli() || seen[snapshot.Event.ID] {
+			if snapshot.Event.Status == "pending" || snapshot.Event.StartedAt > time.Now().Add(90*time.Second).UnixMilli() || seen[snapshot.Event.ID] {
 				return errors.New("invalid key usage archive age or identity")
 			}
 			seen[snapshot.Event.ID] = true
@@ -131,8 +176,12 @@ func ImportKeyUsageArchive(ctx context.Context, sourceNode string, payload KeyUs
 		if payload.Operation != "archive" {
 			return settleArchivedKeyUsage(tx, sourceNode, payload)
 		}
+		rows := make([]KeyUsageArchive, 0, len(payload.Snapshots))
 		for _, snapshot := range payload.Snapshots {
 			event := snapshot.Event
+			if sourceNode == "primary" && event.StartedAt > time.Now().Add(-24*time.Hour+90*time.Second).UnixMilli() {
+				return keyusage.ErrConflict
+			}
 			encoded, err := common.Marshal(event)
 			if err != nil {
 				return err
@@ -143,14 +192,32 @@ func ImportKeyUsageArchive(ctx context.Context, sourceNode string, payload KeyUs
 				Status: event.Status, InputTokens: event.InputTokens, OutputTokens: event.OutputTokens,
 				CostUSD: event.CostUSD, CostActual: event.CostActual, TokensEstimated: event.TokensEstimated,
 				Revision: event.Revision, SnapshotHash: hex.EncodeToString(digest[:])}
-			created := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
-			if created.Error != nil {
-				return created.Error
+			rows = append(rows, row)
+		}
+		// Overlapping retries acquire the same unique keys in the same order.
+		// A multi-row insert can return only a subset of IDs on conflict, so
+		// always check the persisted identity, source and revision under lock.
+		slices.SortFunc(rows, func(a, b KeyUsageArchive) int { return strings.Compare(a.Identity, b.Identity) })
+		ids := make([]string, len(rows))
+		for i := range rows {
+			ids[i] = rows[i].Identity
+		}
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(&rows, 48).Error; err != nil {
+			return err
+		}
+		var stored []KeyUsageArchive
+		if err := lockForUpdate(tx).Where("identity IN ?", ids).Order("identity").Find(&stored).Error; err != nil {
+			return err
+		}
+		if len(stored) != len(rows) {
+			return keyusage.ErrConflict
+		}
+		for i, current := range stored {
+			row := rows[i]
+			if current.Identity != row.Identity {
+				return keyusage.ErrConflict
 			}
-			var current KeyUsageArchive
-			if err := lockForUpdate(tx).Where("identity = ?", row.Identity).Take(&current).Error; err != nil {
-				return err
-			}
+			event := row.event()
 			if current.SourceNode != sourceNode || current.ChannelID != payload.ChannelID || current.ReservationID != event.ID || current.KeyIdentity != event.KeyIdentity || current.StartedAt != event.StartedAt {
 				return keyusage.ErrConflict
 			}
@@ -258,15 +325,49 @@ func (KeyUsageHistoryStore) Query(ctx context.Context, channelID int, fromMS, to
 	return page, nil
 }
 
+// The local history cursor intentionally excludes satellite rows. Aggregate
+// them separately at chart resolution, so a month of traffic never crosses
+// the database connection as millions of individual reservation records.
+func (KeyUsageHistoryStore) SatelliteUsageBuckets(ctx context.Context, channelID int, fromMS, toMS, bucketSeconds int64) ([]keyusage.SatelliteBucket, error) {
+	if DB == nil || common.IsSatellite() || channelID <= 0 || fromMS < 0 || toMS <= fromMS {
+		return nil, keyusage.ErrUnavailable
+	}
+	var bucket string
+	switch bucketSeconds {
+	case 300:
+		bucket = "started_at - (started_at % 300000)"
+	case 3600:
+		bucket = "started_at - (started_at % 3600000)"
+	default:
+		return nil, errors.New("invalid key usage report interval")
+	}
+	const maxBuckets = 100000
+	var rows []keyusage.SatelliteBucket
+	err := DB.WithContext(ctx).Model(&KeyUsageArchive{}).
+		Select("MIN(started_at) AS first, key_identity, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, "+
+			"COUNT(*) AS request_count, SUM(cost_usd) AS cost_usd, COUNT(*) - COUNT(cost_usd) AS unknown_cost_requests, "+
+			"SUM(CASE WHEN cost_actual THEN 1 ELSE 0 END) AS actual_cost_requests, "+
+			"SUM(CASE WHEN cost_usd IS NOT NULL AND NOT cost_actual THEN 1 ELSE 0 END) AS estimated_cost_requests, "+
+			"SUM(CASE WHEN tokens_estimated THEN 1 ELSE 0 END) AS tokens_estimated_requests").
+		Where("channel_id = ? AND source_node <> ? AND started_at > ? AND started_at <= ?", channelID, "primary", fromMS, toMS).
+		Group("key_identity, " + bucket).Limit(maxBuckets + 1).Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) > maxBuckets {
+		return nil, keyusage.ErrLimit
+	}
+	return rows, nil
+}
+
 func (KeyUsageHistoryStore) Finish(ctx context.Context, res *keyusage.Reservation, observation *keyusage.Observation) error {
 	if res == nil {
 		return keyusage.ErrConflict
 	}
 	payload := KeyUsageArchivePayload{Operation: "finish", ChannelID: res.ChannelID, Reservation: res, Observation: observation}
 	if common.IsSatellite() {
-		if res.StartedAt > time.Now().Add(-24*time.Hour).Unix() {
-			return keyusage.ErrNotFound
-		}
+		// A lease can expire and be archived before a slow attempt finishes.
+		// The primary still checks source, key, timestamp and reservation ID.
 		return queueKeyUsageArchivePayload(ctx, payload)
 	}
 	return ImportKeyUsageArchive(ctx, "primary", payload)

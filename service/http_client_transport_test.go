@@ -55,6 +55,33 @@ func initDefaultHTTPClientFixture(t *testing.T) *http.Client {
 	return httpClient
 }
 
+func TestDeepSeekIPv4OnlyDirectDial(t *testing.T) {
+	for _, tc := range []struct {
+		enabled, network, address, want string
+	}{
+		{"", "tcp", "api.deepseek.com:443", "tcp"},
+		{"true", "tcp", "api.deepseek.com:443", "tcp4"},
+		{"true", "tcp", "API.DeepSeek.Com.:443", "tcp4"},
+		{"true", "tcp", "api.deepseek.com.example.org:443", "tcp"},
+		{"true", "tcp", "api.deepseek.com:8443", "tcp"},
+		{"true", "tcp", "proxy.example.org:443", "tcp"},
+		{"true", "tcp", "[::1]:443", "tcp"},
+		{"true", "udp", "api.deepseek.com:443", "udp"},
+	} {
+		t.Setenv("RELAY_DEEPSEEK_IPV4_ONLY", tc.enabled)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		transport := &http.Transport{DialContext: func(got context.Context, network, address string) (net.Conn, error) {
+			assert.Equal(t, tc.want, network, tc.address)
+			assert.Equal(t, tc.address, address)
+			return nil, got.Err()
+		}}
+		configureDeepSeekDialer(transport)
+		_, err := transport.DialContext(ctx, tc.network, tc.address)
+		require.ErrorIs(t, err, context.Canceled)
+	}
+}
+
 func TestShardedRoundTripperPerOriginRotation(t *testing.T) {
 	s := &shardedRoundTripper{n: 4}
 	originA := "https://a.example:443"

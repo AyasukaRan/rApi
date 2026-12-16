@@ -6,10 +6,12 @@ package keyusage
 const ledgerLua = `
 local op = ARGV[1]
 local args = cjson.decode(ARGV[2])
+local satellite = ARGV[3] == 'satellite'
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
 local window_start = now - 86400000
-local history_start = now - 2592000000
+-- An offline satellite must not age out unacknowledged delivery data.
+local history_start = satellite and 0 or now - 2592000000
 local lease_duration = 900000
 local fields = {'i', 'o', 'c', 'r', 'a', 'e', 'u', 'p', 'pi', 'po', 'pc', 'pk'}
 
@@ -22,8 +24,8 @@ local function read_event(id)
   if raw then return cjson.decode(raw) end
 end
 
-local function read_total(identity)
-  local raw = redis.call('HGET', KEYS[5], identity)
+local function read_total(identity, key)
+  local raw = redis.call('HGET', key or KEYS[5], identity)
   local total = raw and cjson.decode(raw) or {}
   for _, field in ipairs(fields) do total[field] = tonumber(total[field]) or 0 end
   return total
@@ -46,9 +48,10 @@ local function contribution(event)
   return value
 end
 
-local function change_total(before, after)
+local function change_total(before, after, key)
+  key = key or KEYS[5]
   local identity = after and after.key_identity or before.key_identity
-  local total = read_total(identity)
+  local total = read_total(identity, key)
   local old = before and contribution(before)
   local new = after and contribution(after)
   for _, field in ipairs(fields) do
@@ -57,14 +60,14 @@ local function change_total(before, after)
     total[field] = math.max(0, value)
   end
   if total.r == 0 then
-    redis.call('HDEL', KEYS[5], identity)
+    redis.call('HDEL', key, identity)
   else
     -- String values preserve integer precision beyond cjson's 14-digit encoder.
     for _, field in ipairs(fields) do
       local format = (field == 'c' or field == 'pc') and '%.17g' or '%.0f'
       total[field] = string.format(format, total[field])
     end
-    redis.call('HSET', KEYS[5], identity, cjson.encode(total))
+    redis.call('HSET', key, identity, cjson.encode(total))
   end
   return true
 end
@@ -80,7 +83,10 @@ local function release(event)
 end
 
 local function touch()
-  for _, key in ipairs(KEYS) do redis.call('EXPIRE', key, 2678400) end
+  for i = 1, 5 do
+    if satellite then redis.call('PERSIST', KEYS[i])
+    else redis.call('EXPIRE', KEYS[i], 2678400) end
+  end
 end
 
 local expired = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', window_start, 'LIMIT', 0, 256)
@@ -159,22 +165,55 @@ local function event_page(from, ending, cursor, limit)
   return items, next_cursor, first + #rows / 2 >= count
 end
 
+if op == 'routing_local' then
+  local totals = {}
+  for _, identity in ipairs(redis.call('HKEYS', KEYS[5])) do
+    if identity ~= '@cursor' then
+      local v = read_total(identity)
+      totals[identity] = {i=string.format('%.0f', v.i+v.o+v.pi+v.po), c=string.format('%.17g', v.c+v.pc),
+                          u=string.format('%.0f', v.u+v.p-v.pk), r=string.format('%.0f', v.r)}
+    end
+  end
+  if next(totals) == nil then return result({ok=true}) end
+  return result({routing=totals})
+end
+
+if op == 'routing_replace' then
+  local previous = tonumber(redis.call('HGET', KEYS[6], '@at') or '0')
+  if args.as_of <= previous then return result({ok=true}) end
+  -- A correction raced the previous ACK. Until its replacement is stored
+  -- the SQL row and the unconfirmed local version describe the same attempt.
+  if redis.call('SCARD', KEYS[7]) > 0 then return result({ok=true}) end
+  redis.call('DEL', KEYS[6])
+  redis.call('HSET', KEYS[6], '@at', args.as_of)
+  for identity, value in pairs(args.totals) do
+    redis.call('HSET', KEYS[6], identity, cjson.encode(value))
+  end
+  redis.call('EXPIRE', KEYS[6], 86400)
+  return result({ok=true})
+end
+
 if op == 'query' or op == 'archive_read' then
   if op == 'archive_read' then
-    local raws, next_cursor, done = event_page(0, window_start - 1, args.cursor, args.limit)
+    -- A signed baseline is also proof that the primary accepts fresh events.
+    -- Pause fresh pages when overdue to let the outbox drain for a new one.
+    local recent = satellite and (tonumber(redis.call('HGET', KEYS[6], '@at') or '0') > now - 120000
+                                  or redis.call('SCARD', KEYS[7]) > 0)
+    local cutoff = recent and now+1 or window_start
+    local raws, next_cursor, done = event_page(0, cutoff - 1, args.cursor, args.limit)
     if not raws then return result({error='invalid_retained_event'}) end
     local items = {}
     for _, raw in ipairs(raws) do
       local event = cjson.decode(raw)
       local lease = redis.call('ZSCORE', KEYS[4], event.id)
       if (event.status == 'finished' or event.status == 'released') and
-         event.started_at < window_start and
-         not redis.call('ZSCORE', KEYS[3], event.id) and
+         event.started_at < cutoff and
+         (recent or not redis.call('ZSCORE', KEYS[3], event.id)) and
          (not lease or tonumber(lease) <= now) then
         table.insert(items, raw)
       end
     end
-    local reply = {next=next_cursor, done=done, cutoff=window_start}
+    local reply = {next=next_cursor, done=done, cutoff=cutoff}
     if #items > 0 then reply.items = items end
     return result(reply)
   end
@@ -202,15 +241,28 @@ if op == 'archive_ack' then
         local event = cjson.decode(raw)
         local lease = redis.call('ZSCORE', KEYS[4], id)
         status = 'ineligible'
-        if event.started_at < window_start and
+        local live = redis.call('ZSCORE', KEYS[3], id)
+        if (satellite or (event.started_at < window_start and not live)) and
            (event.status == 'finished' or event.status == 'released') and
-           not redis.call('ZSCORE', KEYS[3], id) and
            (not lease or tonumber(lease) <= now) then
+          if live then
+            -- Fold this ACK into the last baseline until the next complete
+            -- snapshot. Shift the contribution exactly once, never on replay.
+            if not change_total(nil, event, KEYS[6]) then return result({error='limit'}) end
+            if redis.call('TTL', KEYS[6]) < 0 then redis.call('EXPIRE', KEYS[6], 86400) end
+            change_total(event, nil)
+            redis.call('ZREM', KEYS[3], id)
+          end
+          redis.call('ZREM', KEYS[4], id)
           redis.call('HDEL', KEYS[2], id)
           redis.call('ZREM', KEYS[1], id)
           status = 'deleted'
         end
       end
+    end
+    if satellite then
+      if status == 'changed' and snapshot.event.started_at >= window_start then redis.call('SADD', KEYS[7], id)
+      elseif status == 'missing' or status == 'deleted' then redis.call('SREM', KEYS[7], id) end
     end
     table.insert(acknowledgements, {id=id, status=status})
   end
@@ -230,15 +282,25 @@ if op == 'reserve' then
   if redis.call('ZCARD', KEYS[1]) >= 5000000 or redis.call('ZCARD', KEYS[4]) >= 100000 then
     return result({error='limit'})
   end
+  -- Preserve room for configuration fences, accounting, and completion of
+  -- existing reservations if the archive link is down for an extended period.
+  -- This is an advisory routing limit, never a customer quota decision.
+  local mem = redis.pcall('INFO', 'memory')
+  if type(mem) == 'string' then
+    local used = tonumber(string.match(mem, 'used_memory:(%d+)'))
+    local cap = tonumber(string.match(mem, 'maxmemory:(%d+)'))
+    if used and cap and cap > 0 and used >= cap * 0.8 then return result({error='limit'}) end
+  end
   local totals, token_sum, cost_sum, weight_sum = {}, 0, 0, 0
   local comparable_cost = true
   for index, candidate in ipairs(args.candidates) do
     local total = read_total(candidate.identity)
-    local tokens = total.i + total.o + total.pi + total.po
-    local cost = total.c + total.pc
+    local base = read_total(candidate.identity, KEYS[6])
+    local tokens = total.i + total.o + total.pi + total.po + base.i + base.o
+    local cost = total.c + total.pc + base.c
     totals[index] = {tokens=tokens, cost=cost}
     token_sum, cost_sum, weight_sum = token_sum + tokens, cost_sum + cost, weight_sum + candidate.weight
-    if type(candidate.cost_usd) ~= 'number' or total.u > 0 or total.pk < total.p then comparable_cost = false end
+    if type(candidate.cost_usd) ~= 'number' or total.u > 0 or base.u > 0 or total.pk < total.p then comparable_cost = false end
   end
   local token_square, cost_square = 0, 0
   for index, candidate in ipairs(args.candidates) do
