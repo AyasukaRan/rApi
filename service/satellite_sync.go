@@ -471,6 +471,25 @@ func (b traceUpload) confirm(ctx context.Context, uploadErr error) (int, error) 
 	return len(b.ids), nil
 }
 
+// All uploads already in flight when a tunnel fails share one retry deadline.
+// A late failure (or success) from that group cannot reschedule a newer retry.
+type traceUploadBackoff struct {
+	until time.Time
+	delay time.Duration
+}
+
+func (b *traceUploadBackoff) record(started, finished time.Time, err error) {
+	if started.Before(b.until) {
+		return
+	}
+	if err == nil {
+		b.delay = 0
+		return
+	}
+	b.delay = min(30*time.Second, max(time.Second, b.delay*2))
+	b.until = finished.Add(b.delay)
+}
+
 // The database remains the sole outbox. On cancellation or process death all
 // unconfirmed IDs become eligible again, including batches already on the wire.
 func runTraceUploads(ctx context.Context) {
@@ -481,12 +500,12 @@ func runTraceUploads(ctx context.Context) {
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	pending, bytesInFlight, turn := 0, 0, 0
-	backoff := time.Second
+	var backoff traceUploadBackoff
 	var next time.Time
 	for ctx.Err() == nil {
 		var ready <-chan time.Time
 		if pending < parallel && bytesInFlight < 32<<20 {
-			ready = time.After(time.Until(next))
+			ready = time.After(max(time.Until(next), time.Until(backoff.until)))
 		}
 		select {
 		case <-ctx.Done():
@@ -504,12 +523,9 @@ func runTraceUploads(ctx context.Context) {
 			if pending > 0 {
 				recordSatelliteSyncProgress(mode, true, time.Now(), 0, nil)
 			}
+			backoff.record(batch.started, time.Now(), err)
 			if err != nil && ctx.Err() == nil {
 				common.SysError("satellite traces synchronization failed: " + err.Error())
-				next = time.Now().Add(backoff)
-				backoff = min(30*time.Second, backoff*2)
-			} else {
-				backoff = time.Second
 			}
 		case <-ready:
 			prepareCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -519,8 +535,7 @@ func runTraceUploads(ctx context.Context) {
 				recordSatelliteSyncProgress(mode, false, batch.started, 0, err)
 				common.SysError("satellite trace preparation failed: " + err.Error())
 				turn = (turn + 1) % 8
-				next = time.Now().Add(backoff)
-				backoff = min(30*time.Second, backoff*2)
+				backoff.record(batch.started, time.Now(), err)
 				continue
 			}
 			if len(batch.ids) == 0 {

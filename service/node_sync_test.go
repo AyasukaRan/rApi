@@ -1492,6 +1492,36 @@ func TestSatelliteTraceInboxRequiresDurableReceipt(t *testing.T) {
 	}
 }
 
+func TestSatelliteTraceConcurrentFailuresShareOneRetry(t *testing.T) {
+	var backoff traceUploadBackoff
+	lost := errors.New("tunnel disconnected")
+	start := time.Unix(100, 0)
+	drop := start.Add(3 * time.Second)
+	for i := range 6 {
+		backoff.record(start.Add(time.Duration(i)*250*time.Millisecond), drop.Add(time.Duration(i)*time.Millisecond), lost)
+	}
+	retry := drop.Add(time.Second)
+	require.Equal(t, retry, backoff.until)
+
+	// The first genuine retry fails. A delayed response from before the
+	// disconnect cannot shorten the cooldown or multiply it again.
+	backoff.record(retry, retry.Add(time.Second), lost)
+	backoff.record(start, retry.Add(2*time.Second), nil)
+	backoff.record(start, retry.Add(2*time.Second), lost)
+	require.Equal(t, retry.Add(3*time.Second), backoff.until)
+	for _, delay := range []time.Duration{4, 8, 16, 30, 30} {
+		at := backoff.until
+		backoff.record(at, at, lost)
+		require.Equal(t, at.Add(delay*time.Second), backoff.until)
+	}
+	recovered := backoff.until
+	backoff.record(recovered, recovered, nil)
+	backoff.record(start, recovered, lost)
+	require.Equal(t, recovered, backoff.until)
+	backoff.record(recovered.Add(time.Second), recovered.Add(time.Second), lost)
+	assert.Equal(t, recovered.Add(2*time.Second), backoff.until)
+}
+
 // A late WAN receipt must neither hold up the next request nor acknowledge it.
 // Cancel with one outstanding batch, as happens on a drained node replacement.
 func TestSatelliteTraceUploadsContinueWhileAwaitingReceipt(t *testing.T) {
