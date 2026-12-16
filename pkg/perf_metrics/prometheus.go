@@ -50,6 +50,7 @@ type prometheusMetrics struct {
 	refunded          *prometheus.CounterVec
 	upstreamHTTP      *prometheus.HistogramVec
 	upstreamEnd       *prometheus.CounterVec
+	connections       *deepSeekConnections
 }
 
 var exportedMetrics *prometheusMetrics
@@ -101,6 +102,7 @@ func newPrometheusMetrics(secret string) *prometheusMetrics {
 			}
 			return rate
 		}))
+	p.connections = newDeepSeekConnections(p.registry)
 	p.handler = promhttp.HandlerFor(p.registry, promhttp.HandlerOpts{MaxRequestsInFlight: 2})
 	return p
 }

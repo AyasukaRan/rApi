@@ -14,6 +14,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
@@ -322,19 +323,23 @@ func configureProxyTransport(transport *http.Transport, proxyURL *url.URL) error
 // Restrict only direct connections to the official HTTPS origin. Keep the
 // hostname for DNS rotation, SNI, certificate verification and pool reuse.
 func configureDeepSeekDialer(transport *http.Transport) {
-	if !common.GetEnvOrDefaultBool("RELAY_DEEPSEEK_IPV4_ONLY", false) {
-		return
-	}
+	ipv4Only := common.GetEnvOrDefaultBool("RELAY_DEEPSEEK_IPV4_ONLY", false)
 	dial := transport.DialContext
 	if dial == nil {
 		dial = (&net.Dialer{}).DialContext
 	}
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err == nil && network == "tcp" && port == "443" && strings.EqualFold(strings.TrimSuffix(host, "."), "api.deepseek.com") {
-			network = "tcp4"
+		if ipv4Only && network == "tcp" {
+			host, port, err := net.SplitHostPort(address)
+			if err == nil && port == "443" && strings.EqualFold(strings.TrimSuffix(host, "."), "api.deepseek.com") {
+				network = "tcp4"
+			}
 		}
-		return dial(ctx, network, address)
+		conn, err := dial(ctx, network, address)
+		if err != nil {
+			return conn, err
+		}
+		return perfmetrics.ObserveDeepSeekDial(ctx, address, conn), nil
 	}
 }
 

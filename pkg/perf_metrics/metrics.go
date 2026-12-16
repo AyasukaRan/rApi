@@ -44,10 +44,12 @@ func Init() {
 // InitContext keeps collectors alive through HTTP drain and joins their writes before SQL closes.
 func InitContext(ctx context.Context) func() {
 	stopCacheHits := func() {}
+	var connections *deepSeekConnections
 	if secret := os.Getenv("METRICS_TOKEN"); len(secret) >= 32 {
 		exportedMetrics = newPrometheusMetrics(secret)
 		if !common.SatelliteReceiverOnly && common.ComponentEnabled(common.ComponentGateway) {
 			stopCacheHits = exportedMetrics.startCacheHitCollector(ctx)
+			connections = exportedMetrics.connections
 		}
 	}
 	if common.SatelliteReceiverOnly {
@@ -59,6 +61,9 @@ func InitContext(ctx context.Context) func() {
 	}
 	stopObservations := StartDashboardObservations(ctx)
 	ctx, cancel := context.WithCancel(ctx)
+	if connections != nil {
+		go connections.run(ctx)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

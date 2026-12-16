@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -1551,8 +1552,25 @@ func TestDeepSeekHTTPTrace(t *testing.T) {
 		server.StartTLS()
 		defer server.Close()
 		client := server.Client()
+		transport := client.Transport.(*http.Transport)
+		transport.ForceAttemptHTTP2 = true
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			assert.Same(t, conn, ObserveDeepSeekDial(ctx, "proxy.test:443", conn))
+			assert.Same(t, conn, ObserveDeepSeekDial(t.Context(), addr, conn))
+			return ObserveDeepSeekDial(ctx, addr, conn), nil
+		}
+		var messages []string
+		log := func(line string) { messages = append(messages, line) }
+		var bodies []io.ReadCloser
+		var cancels []context.CancelFunc
 		for range 2 {
 			ctx, cancel := context.WithCancel(t.Context())
+			cancels = append(cancels, cancel)
+			t.Cleanup(cancel)
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, strings.NewReader(payload))
 			require.NoError(t, err)
 			req, trace := TraceUpstreamRequest(req, info, ctx)
@@ -1560,21 +1578,36 @@ func TestDeepSeekHTTPTrace(t *testing.T) {
 			trace.Response(response, err)
 			require.NoError(t, err)
 			require.Equal(t, 2, response.ProtoMajor)
-			body, err := io.ReadAll(response.Body)
-			require.NoError(t, err)
-			assert.Equal(t, "response-body-must-remain-unchanged", string(body))
 			assert.Equal(t, "unchanged", response.Header.Get("X-Test"))
-			cancel()
-			require.NoError(t, response.Body.Close())
+			bodies = append(bodies, response.Body)
 			// Late callbacks and repeated completion cannot create another sample.
 			hooks := httptrace.ContextClientTrace(req.Context())
 			hooks.DNSStart(httptrace.DNSStartInfo{Host: "private-host"})
 			hooks.DNSDone(httptrace.DNSDoneInfo{})
 			trace.Response(response, context.Canceled)
 		}
+		p.connections.collect(time.Now(), log)
+		require.Len(t, messages, 1)
+		assert.Contains(t, messages[0], "requests=2 active=2 peak=2")
+		assert.NotContains(t, messages[0], payload)
+		assert.Contains(t, exported(p), "new_api_deepseek_connection_busiest_requests 2\n")
+		for i, stream := range bodies {
+			body, err := io.ReadAll(stream)
+			require.NoError(t, err)
+			assert.Equal(t, "response-body-must-remain-unchanged", string(body))
+			cancels[i]()
+			require.NoError(t, stream.Close())
+		}
+		p.connections.collect(time.Now(), log)
+		require.Len(t, messages, 1)
 		assert.Equal(t, 2.0, count(p, "body", "success", "active", "http2"))
 		assert.Zero(t, count(p, "body", "closed", "canceled", "http2"))
 		text := exported(p)
+		assert.Contains(t, text, "new_api_deepseek_connection_active_requests 0\n")
+		assert.Contains(t, text, "new_api_deepseek_connection_untracked_total 0\n")
+		assert.Regexp(t, `new_api_deepseek_connection_received_bytes_total [1-9]`, text)
+		assert.Regexp(t, `new_api_deepseek_connection_sent_bytes_total [1-9]`, text)
+		assert.NotContains(t, text, server.Listener.Addr().String())
 		for _, phase := range []string{"connection_acquire", "request_write", "response_headers", "body"} {
 			assert.Contains(t, text, `new_api_deepseek_http_phase_seconds_count{connection="reused",phase="`+phase+`"} 1`)
 		}
@@ -1583,6 +1616,80 @@ func TestDeepSeekHTTPTrace(t *testing.T) {
 		assert.NotContains(t, text, `phase="dns"`, "an IP literal/reused connection has no observed DNS phase")
 		assert.NotContains(t, text, payload)
 		assert.NotContains(t, text, "private-host")
+	})
+	t.Run("a shared reset counts one socket and separates canceled and failed requests", func(t *testing.T) {
+		p := newPrometheusMetrics("test-only-shared-socket")
+		exportedMetrics = p
+		m := p.connections
+		// Simulate the same HTTP/2 socket for a canceled request, a failed
+		// body and a request that has not received headers yet.
+		s := &deepSeekConnection{monitor: m, id: 42, opened: time.Now()}
+		m.slots[0].Store(s)
+		wire := &deepSeekWireConn{stats: s}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		start := func(client context.Context) *UpstreamHTTPTrace {
+			req, trace := TraceUpstreamRequest(request, &relaycommon.RelayInfo{
+				ChannelMeta: info.ChannelMeta, RequestId: "private-request",
+			}, client)
+			httptrace.ContextClientTrace(req.Context()).GotConn(httptrace.GotConnInfo{Conn: wire})
+			return trace
+		}
+		canceled, body, headers := start(ctx), start(t.Context()), start(t.Context())
+		response := &http.Response{ProtoMajor: 2, Body: io.NopCloser(iotest.ErrReader(syscall.ECONNRESET))}
+		body.Response(response, nil)
+		cancel()
+		canceled.Response(nil, context.Canceled)
+		s.observeEnd("read", syscall.ECONNRESET)
+		s.observeEnd("close", nil)
+		s.closed.Store(true)
+		var messages []string
+		log := func(line string) { messages = append(messages, line) }
+		m.collect(time.Now(), log)
+		assert.Empty(t, messages)
+		headers.Response(nil, errors.New("http2: server sent GOAWAY and closed the connection; debug=private-data"))
+		_, err := io.ReadAll(response.Body)
+		require.ErrorIs(t, err, syscall.ECONNRESET)
+		require.NoError(t, response.Body.Close())
+		m.collect(time.Now(), log)
+		m.collect(time.Now(), log)
+		require.Len(t, messages, 3)
+		lines := strings.Join(messages, "\n")
+		assert.Contains(t, lines, "requests=3 active=0 peak=3")
+		assert.Contains(t, lines, "op=read cause=connection_reset inflight_at_end=2 request_errors=2 goaway_seen=true")
+		assert.Contains(t, lines, "stage=body cause=connection_reset")
+		assert.Contains(t, lines, "stage=headers cause=goaway")
+		assert.NotContains(t, lines, "private")
+		metrics := exported(p)
+		assert.Contains(t, metrics, `new_api_deepseek_connection_closed_total{cause="connection_reset"} 1`)
+		assert.Contains(t, metrics, `new_api_deepseek_connection_inflight_at_close_total{cause="connection_reset"} 2`)
+		assert.NotContains(t, metrics, "private")
+	})
+	t.Run("transport retry and a full diagnostic queue preserve the body error", func(t *testing.T) {
+		p := newPrometheusMetrics("test-only-busy-observer")
+		exportedMetrics = p
+		m := p.connections
+		m.errors = make(chan deepSeekFailure, 1)
+		m.errors <- deepSeekFailure{id: 1, stage: "headers", cause: "timeout"}
+		req, trace := TraceUpstreamRequest(request, info, t.Context())
+		hooks := httptrace.ContextClientTrace(req.Context())
+		for i := range 2 {
+			s := &deepSeekConnection{monitor: m, id: uint64(i + 1), opened: time.Now()}
+			m.slots[i].Store(s)
+			hooks.GotConn(httptrace.GotConnInfo{Conn: &deepSeekWireConn{stats: s}})
+		}
+		response := &http.Response{ProtoMajor: 2, Body: io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF))}
+		trace.Response(response, nil)
+		_, err := io.ReadAll(response.Body)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.NoError(t, response.Body.Close())
+		m.collect(time.Now(), func(string) {})
+		text := exported(p)
+		assert.Contains(t, text, "new_api_deepseek_connection_active_requests 0\n")
+		assert.Contains(t, text, "new_api_deepseek_connection_requests_total 2\n")
+		assert.Contains(t, text, "new_api_deepseek_connection_request_errors_total 1\n")
+		assert.Contains(t, text, "new_api_deepseek_connection_dropped_errors_total 1\n")
+		assert.Equal(t, 1.0, count(p, "body", "unexpected_eof", "active", "http2"))
 	})
 	for _, stage := range []string{"headers", "body"} {
 		t.Run("actual cancellation during "+stage, func(t *testing.T) {

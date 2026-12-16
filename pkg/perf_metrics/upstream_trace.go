@@ -26,13 +26,15 @@ const (
 	httpPhaseCount
 )
 
-// UpstreamHTTPTrace only retains times and fixed labels. Callbacks may outlive
+// UpstreamHTTPTrace retains no payloads or headers. Callbacks may outlive
 // Client.Do, so they never access Gin, log, export metrics, or perform I/O.
 type UpstreamHTTPTrace struct {
 	mu         sync.Mutex
 	sealed     bool
 	spans      [httpPhaseCount]struct{ start, end time.Time }
 	connection string
+	socket     *deepSeekConnection
+	requestID  string
 	metrics    *prometheusMetrics
 	client     context.Context
 }
@@ -44,7 +46,11 @@ func TraceUpstreamRequest(req *http.Request, info *relaycommon.RelayInfo, client
 	if p == nil || req == nil || info == nil || info.ChannelMeta == nil || info.ChannelType != constant.ChannelTypeDeepSeek || info.IsChannelTest {
 		return req, nil
 	}
-	trace := &UpstreamHTTPTrace{connection: "unknown", metrics: p, client: client}
+	trace := &UpstreamHTTPTrace{connection: "unknown", metrics: p, client: client, requestID: info.RequestId}
+	ctx := req.Context()
+	if req.URL != nil && req.URL.Scheme == "https" {
+		ctx = context.WithValue(ctx, deepSeekDialKey{}, deepSeekDial{p.connections, req.URL.Host})
+	}
 	hooks := &httptrace.ClientTrace{
 		GetConn: func(string) { trace.mark(httpAcquire, false) },
 		GotConn: func(info httptrace.GotConnInfo) {
@@ -53,6 +59,11 @@ func TraceUpstreamRequest(req *http.Request, info *relaycommon.RelayInfo, client
 			if trace.sealed {
 				return
 			}
+			// A transport retry can acquire a second connection before Do returns.
+			if trace.socket != nil {
+				trace.socket.active.Add(-1)
+			}
+			trace.socket = trace.metrics.connections.acquire(info.Conn)
 			trace.spans[httpAcquire].end = time.Now()
 			if trace.spans[httpWrite].start.IsZero() {
 				trace.spans[httpWrite].start = trace.spans[httpAcquire].end
@@ -76,7 +87,7 @@ func TraceUpstreamRequest(req *http.Request, info *relaycommon.RelayInfo, client
 		},
 		GotFirstResponseByte: func() { trace.mark(httpHeaders, true) },
 	}
-	return req.WithContext(httptrace.WithClientTrace(req.Context(), hooks)), trace
+	return req.WithContext(httptrace.WithClientTrace(ctx, hooks)), trace
 }
 
 func (trace *UpstreamHTTPTrace) mark(phase int, end bool) {
@@ -107,7 +118,7 @@ func (trace *UpstreamHTTPTrace) Response(resp *http.Response, err error) {
 		return
 	}
 	trace.sealed = true
-	spans, connection := trace.spans, trace.connection
+	spans, connection, socket := trace.spans, trace.connection, trace.socket
 	trace.mu.Unlock()
 	for phase, name := range [...]string{"connection_acquire", "dns", "connect", "tls", "request_write", "response_headers"} {
 		span := spans[phase]
@@ -134,9 +145,15 @@ func (trace *UpstreamHTTPTrace) Response(resp *http.Response, err error) {
 	if resp == nil && err == nil {
 		cause = "other"
 	}
-	trace.metrics.upstreamEnd.WithLabelValues("headers", cause, upstreamHTTPClientState(trace.client), protocol).Inc()
+	state := upstreamHTTPClientState(trace.client)
+	trace.metrics.upstreamEnd.WithLabelValues("headers", cause, state, protocol).Inc()
 	if err == nil && resp != nil && resp.Body != nil {
-		resp.Body = &upstreamHTTPBody{source: resp.Body, metrics: trace.metrics, client: trace.client, started: now, connection: connection, protocol: protocol}
+		resp.Body = &upstreamHTTPBody{
+			source: resp.Body, metrics: trace.metrics, client: trace.client, started: now,
+			connection: connection, protocol: protocol, socket: socket, requestID: trace.requestID,
+		}
+	} else {
+		socket.finish(trace.requestID, "headers", cause, state, err)
 	}
 }
 
@@ -192,6 +209,8 @@ type upstreamHTTPBody struct {
 	started    time.Time
 	connection string
 	protocol   string
+	socket     *deepSeekConnection
+	requestID  string
 	mu         sync.Mutex
 	reading    int
 	closed     bool
@@ -210,9 +229,9 @@ func (body *upstreamHTTPBody) Read(p []byte) (int, error) {
 		if errors.Is(err, io.EOF) {
 			cause = "success"
 		}
-		body.finish(cause)
+		body.finish(cause, err)
 	} else if body.closed && body.reading == 0 {
-		body.finish("closed")
+		body.finish("closed", nil)
 	}
 	body.mu.Unlock()
 	return n, err
@@ -222,7 +241,7 @@ func (body *upstreamHTTPBody) Close() error {
 	body.mu.Lock()
 	body.closed = true
 	if body.reading == 0 {
-		body.finish("closed")
+		body.finish("closed", nil)
 	}
 	body.mu.Unlock()
 	return body.source.Close()
@@ -230,11 +249,13 @@ func (body *upstreamHTTPBody) Close() error {
 
 // Caller holds body.mu. EOF wins over later Close/cancellation; when Close
 // interrupts a read, that read retains its actual error and completes once.
-func (body *upstreamHTTPBody) finish(cause string) {
+func (body *upstreamHTTPBody) finish(cause string, err error) {
 	if body.finished {
 		return
 	}
 	body.finished = true
 	body.metrics.upstreamHTTP.WithLabelValues("body", body.connection).Observe(time.Since(body.started).Seconds())
-	body.metrics.upstreamEnd.WithLabelValues("body", cause, upstreamHTTPClientState(body.client), body.protocol).Inc()
+	state := upstreamHTTPClientState(body.client)
+	body.metrics.upstreamEnd.WithLabelValues("body", cause, state, body.protocol).Inc()
+	body.socket.finish(body.requestID, "body", cause, state, err)
 }
