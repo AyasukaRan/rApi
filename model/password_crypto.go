@@ -34,6 +34,9 @@ func InitPasswordEncryption() error {
 	if !errors.Is(queryErr, gorm.ErrRecordNotFound) {
 		return fmt.Errorf("read password encryption key: %w", queryErr)
 	}
+	if !common.ComponentEnabled(common.ComponentMigrate) {
+		return errors.New("login encryption key is not initialized; run APP_COMPONENT=migrate before starting components")
+	}
 
 	privateKeyPEM, err := common.GeneratePasswordEncryptionPrivateKey()
 	if err != nil {

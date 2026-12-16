@@ -24,6 +24,8 @@ export const monitoringMetricNames = [
   "monitor_output_tokens",
   "monitor_billed_cny",
   "monitor_input_tps",
+  "monitor_net_input_tps",
+  "monitor_net_output_tps",
   "monitor_billing_cny_per_minute",
   "monitor_upstream_attempts_rate",
   "monitor_collector_up",
@@ -35,6 +37,8 @@ export const monitoringMetricNames = [
   "monitor_cache_read_tps",
   "monitor_cache_write_tps",
   "monitor_cache_hit_percent",
+  "monitor_cache_hit_p95_percent",
+  "monitor_cache_hit_p99_percent",
   "monitor_tasks_rate",
   "monitor_network_receive_bytes_per_second",
   "monitor_network_transmit_bytes_per_second",
@@ -154,6 +158,8 @@ export const metricLabels: Record<MetricName, string> = {
   monitor_output_tokens: "Output tokens",
   monitor_billed_cny: "Billing",
   monitor_input_tps: "Input throughput",
+  monitor_net_input_tps: "Net input throughput",
+  monitor_net_output_tps: "Net output throughput",
   monitor_billing_cny_per_minute: "Billing per minute",
   monitor_upstream_attempts_rate: "Upstream attempts per second",
   monitor_collector_up: "Collector status",
@@ -164,7 +170,9 @@ export const metricLabels: Record<MetricName, string> = {
   monitor_container_memory_working_set_bytes: "Container memory working set",
   monitor_cache_read_tps: "Cache read throughput",
   monitor_cache_write_tps: "Cache write throughput",
-  monitor_cache_hit_percent: "Cache hit rate",
+  monitor_cache_hit_percent: "Token-weighted cache hit rate",
+  monitor_cache_hit_p95_percent: "P95 cache hit rate per request",
+  monitor_cache_hit_p99_percent: "P99 cache hit rate per request",
   monitor_tasks_rate: "Async tasks per second",
   monitor_network_receive_bytes_per_second: "Network receive rate",
   monitor_network_transmit_bytes_per_second: "Network transmit rate",
@@ -260,6 +268,136 @@ export interface DashboardEnvelope {
   dashboard: DashboardConfig | null;
 }
 
+function dashboardFilterScope(filters?: MetricFilters): string {
+  return JSON.stringify(
+    Object.entries(filters ?? {})
+      .filter(([, values]) => values?.length)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([dimension, values]) => [dimension, [...new Set(values?.map(String))].sort()]),
+  );
+}
+
+function monitoringTotalScope(target: MetricTarget): string {
+  return JSON.stringify([
+    target.metric,
+    Boolean(target.instant),
+    dashboardFilterScope(target.filters),
+  ]);
+}
+
+// Extend saved cache-hit panels without replacing their layout or user query choices.
+export function withCacheHitPercentiles(dashboard: DashboardConfig): DashboardConfig {
+  let changed = false;
+  const panels = dashboard.panels.map((panel) => {
+    if (panel.type !== "timeseries") return panel;
+    const scopes = new Set(
+      panel.targets.map((target) => `${monitoringTotalScope(target)}|${target.groupBy ?? ""}`),
+    );
+    const refIds = new Set(panel.targets.map((target) => target.refId));
+    const additions: MetricTarget[] = [];
+    let nextRef = 1;
+    for (const target of panel.targets) {
+      if (target.metric !== "monitor_cache_hit_percent" || target.hide) continue;
+      const missing = (["monitor_cache_hit_p95_percent", "monitor_cache_hit_p99_percent"] as const)
+        .map((metric) => ({ ...target, metric }))
+        .filter(
+          (candidate) =>
+            !scopes.has(`${monitoringTotalScope(candidate)}|${candidate.groupBy ?? ""}`),
+        );
+      if (panel.targets.length + additions.length + missing.length > 16) continue;
+      for (const candidate of missing) {
+        while (refIds.has(`CACHE${nextRef}`)) nextRef++;
+        const refId = `CACHE${nextRef++}`;
+        additions.push({ ...candidate, refId });
+        scopes.add(`${monitoringTotalScope(candidate)}|${candidate.groupBy ?? ""}`);
+        refIds.add(refId);
+      }
+    }
+    if (!additions.length) return panel;
+    changed = true;
+    return {
+      ...panel,
+      targets: [...panel.targets, ...additions],
+      fieldConfig: {
+        ...panel.fieldConfig,
+        overrides: [
+          ...(panel.fieldConfig?.overrides ?? []),
+          ...additions.map((target) => ({
+            matcher: { id: "byFrameRefID", options: target.refId },
+            properties: [{ id: "custom.stacking", value: { mode: "none", group: "A" } }],
+          })),
+        ],
+      },
+    };
+  });
+  return changed ? { ...dashboard, panels } : dashboard;
+}
+
+// Request the aggregate from the metrics service: summing displayed node peaks
+// or averaging their percentiles/percentages would change the metric's meaning.
+export function withMonitoringTotals(dashboard: DashboardConfig): DashboardConfig {
+  let changed = false;
+  // Match the server's saved-layout limits; existing custom dashboards must
+  // remain queryable and saveable when there is no room for another scope.
+  const combinations = new Set(
+    dashboard.panels.flatMap((panel) =>
+      panel.targets.map(
+        (target) => `${dashboardFilterScope(target.filters)}|${target.groupBy ?? ""}`,
+      ),
+    ),
+  );
+  const panels = dashboard.panels.map((panel) => {
+    if (panel.type !== "timeseries" && panel.type !== "stat") return panel;
+    const scopes = new Set(
+      panel.targets.filter((target) => !target.groupBy).map(monitoringTotalScope),
+    );
+    const refIds = new Set(panel.targets.map((target) => target.refId));
+    const totals: MetricTarget[] = [];
+    let nextRef = 1;
+    for (const target of panel.targets) {
+      if (panel.targets.length + totals.length >= 16) break;
+      if (
+        target.hide ||
+        !["node", "model", "container"].includes(target.groupBy ?? "") ||
+        !isMonitoringMetric(target.metric) ||
+        target.metric === "monitor_collector_up"
+      )
+        continue;
+      const scope = monitoringTotalScope(target);
+      if (scopes.has(scope)) continue;
+      const combination = `${dashboardFilterScope(target.filters)}|`;
+      if (combinations.size >= 32 && !combinations.has(combination)) continue;
+      while (refIds.has(`TOTAL${nextRef}`)) nextRef++;
+      const refId = `TOTAL${nextRef++}`;
+      totals.push({ ...target, refId, groupBy: undefined });
+      scopes.add(scope);
+      combinations.add(combination);
+      refIds.add(refId);
+    }
+    if (!totals.length) return panel;
+    changed = true;
+    return {
+      ...panel,
+      targets: [...panel.targets, ...totals],
+      ...(panel.type === "timeseries"
+        ? {
+            fieldConfig: {
+              ...panel.fieldConfig,
+              overrides: [
+                ...(panel.fieldConfig?.overrides ?? []),
+                ...totals.map((target) => ({
+                  matcher: { id: "byFrameRefID", options: target.refId },
+                  properties: [{ id: "custom.stacking", value: { mode: "none", group: "A" } }],
+                })),
+              ],
+            },
+          }
+        : {}),
+    };
+  });
+  return changed ? { ...dashboard, panels } : dashboard;
+}
+
 export function createPanel(id: number, type: PanelType, title: string): DashboardPanel {
   return {
     id,
@@ -279,6 +417,77 @@ export function createPanel(id: number, type: PanelType, title: string): Dashboa
         : {},
     fieldConfig: { defaults: {}, overrides: [] },
   };
+}
+
+// Keep existing panels intact on saved dashboards. New dashboards reserve a
+// row below the original charts, keeping their IDs and summary cards stable.
+export function withNetThroughputPanels(
+  dashboard: DashboardConfig,
+  position: "append" | "below-throughput" = "append",
+): DashboardConfig {
+  const existing = dashboard.panels.flatMap((panel) => panel.targets);
+  const nodeScopes = new Set(
+    existing
+      .filter((target) => target.groupBy === "node" && !target.hide)
+      .map((target) => dashboardFilterScope(target.filters)),
+  );
+  const ids = new Set(dashboard.panels.map((panel) => panel.id));
+  const additions: DashboardPanel[] = [];
+  const y =
+    position === "append"
+      ? Math.max(0, ...dashboard.panels.map(({ gridPos }) => gridPos.y + gridPos.h))
+      : 40;
+  if (y > 100_000) return dashboard;
+  let nextId = 1;
+  for (const direction of ["output", "input"] as const) {
+    if (dashboard.panels.length + additions.length >= 48) break;
+    const metric = `monitor_net_${direction}_tps` as const;
+    if (existing.some((target) => target.metric === metric)) continue;
+    const matches = (target: MetricTarget) =>
+      target.metric === `monitor_${direction}_tps` && !target.hide && !target.instant;
+    const source = dashboard.panels.find(
+      (panel) => panel.type === "timeseries" && panel.targets.some(matches),
+    );
+    if (!source) continue;
+    const targets: MetricTarget[] = source.targets
+      .filter(matches)
+      .map((target) => ({ ...target, metric }));
+    // Reuse a permitted node scope, avoiding new permissions or extra filter
+    // combinations on dashboards already at the query limit.
+    const total = targets.find((target) => !target.groupBy);
+    if (
+      total &&
+      targets.length < 16 &&
+      nodeScopes.has(dashboardFilterScope(total.filters)) &&
+      !targets.some((target) => target.groupBy === "node")
+    ) {
+      let ref = 1;
+      while (targets.some((target) => target.refId === `NODE${ref}`)) ref++;
+      targets.push({ ...total, refId: `NODE${ref}`, groupBy: "node" });
+    }
+    while (ids.has(nextId)) nextId++;
+    additions.push({
+      ...createPanel(nextId++, "timeseries", i18n.t(metricLabels[metric])),
+      description:
+        direction === "input"
+          ? i18n.t("Input tokens per second excluding cache reads and writes.")
+          : i18n.t("Generated tokens per second. Output tokens already exclude the input cache."),
+      gridPos: { x: additions.length * 12, y, w: 12, h: 8 },
+      targets,
+      options: { legend: { displayMode: "table", placement: "bottom", calcs: ["lastNotNull"] } },
+      fieldConfig: {
+        defaults: { min: 0, noValue: "—", custom: { spanNulls: false } },
+        overrides: [],
+      },
+    });
+  }
+  if (!additions.length) return dashboard;
+  const panels = dashboard.panels.map((panel) =>
+    position === "below-throughput" && panel.gridPos.y >= y
+      ? { ...panel, gridPos: { ...panel.gridPos, y: panel.gridPos.y + 8 } }
+      : panel,
+  );
+  return { ...dashboard, panels: [...panels, ...additions] };
 }
 
 // Shared by new dashboards and the explicit, revision-checked append migration.
@@ -509,7 +718,16 @@ export function createDashboard(
       description:
         "Aggregate and per-model cache read and write tokens per second. Cache writes are split by cache duration; cached tokens are already included in input. Legend values show the last available sample in the selected range.",
     },
-    { title: "Cache hit rate", metrics: ["monitor_cache_hit_percent"] },
+    {
+      title: "Cache hit rate",
+      metrics: [
+        "monitor_cache_hit_percent",
+        "monitor_cache_hit_p95_percent",
+        "monitor_cache_hit_p99_percent",
+      ],
+      description:
+        "Token-weighted hit rate and per-request P95/P99. Percentiles use merged request distributions; missing usage is excluded and earlier history cannot be reconstructed.",
+    },
     { title: "Async tasks per second", metrics: ["monitor_tasks_rate"] },
     {
       title: "Network transfer rate",
@@ -646,7 +864,7 @@ export function createDashboard(
       });
     }
   }
-  return {
+  const dashboard = withMonitoringTotals({
     schemaVersion: 1,
     title,
     time: { from: "now-6h", to: "now" },
@@ -675,5 +893,6 @@ export function createDashboard(
         Math.max(...panels.map((panel) => panel.gridPos.y + panel.gridPos.h)),
       ),
     ],
-  };
+  });
+  return withNetThroughputPanels(dashboard, "below-throughput");
 }

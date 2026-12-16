@@ -429,8 +429,178 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 	return "openai"
 }
 
+// verifiedObservedTokenUsage identifies explicit provider-owned token facts
+// for the immutable V2 marker. Locally estimated charges retain V1 provenance;
+// both versions settle through their existing ordinary durable parent.
+func verifiedObservedTokenUsage(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) bool {
+	if info == nil || usage == nil || usage.BillingUsage == nil || !usage.BillingUsage.IsLocallyConstructed() || usage.BillingUsage.Estimated || info.IsChannelTest || info.IsPlayground || info.TaskRelayInfo != nil || info.ImageRequestCount > 0 || info.ClientWs != nil || info.RelayFormat == types.RelayFormatOpenAIRealtime {
+		return false
+	}
+	session, ok := info.Billing.(*BillingSession)
+	if !ok || !session.durable || session.realtimeDurable || common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens) || ctx.GetBool(keyRoutingEstimatedTokensContext) {
+		return false
+	}
+	if info.UsePrice || info.PriceData.UsePrice || info.BillingImageCount != nil || info.BillingMeteredUsage != nil {
+		return false
+	}
+	if input := info.BillingRequestInput; input != nil && (input.ImageCount != nil || input.MeteredUsage != nil || len(input.Usage) > 0) {
+		return false
+	}
+	if snap := info.TieredBillingSnapshot; snap != nil && (snap.EstimatedImageCount != nil || snap.EstimatedMeteredUsage != nil) {
+		return false
+	}
+	bill := usage.BillingUsage
+	if info.ChannelMeta != nil && info.ChannelType == constant.ChannelTypeOpenRouter && bill.Semantic == dto.BillingUsageSemanticAnthropic {
+		return false
+	}
+	var counts []int
+	switch bill.Source {
+	case dto.BillingUsageSourceOAIChat, dto.BillingUsageSourceOAIResponses:
+		if bill.Semantic != dto.BillingUsageSemanticOpenAI || bill.OpenAIUsage == nil || bill.ClaudeUsage != nil || bill.GeminiUsageMetadata != nil || !observedTokenCountsValid(bill.OpenAIUsage, dto.BillingUsageSemanticOpenAI) {
+			return false
+		}
+	case dto.BillingUsageSourceClaudeMessages:
+		if bill.Semantic != dto.BillingUsageSemanticAnthropic || bill.ClaudeUsage == nil || bill.OpenAIUsage != nil || bill.GeminiUsageMetadata != nil {
+			return false
+		}
+		raw := bill.ClaudeUsage
+		counts = []int{raw.InputTokens, raw.OutputTokens, raw.CacheCreationInputTokens, raw.CacheReadInputTokens, raw.ClaudeCacheCreation5mTokens, raw.ClaudeCacheCreation1hTokens}
+		cache5m, cache1h := raw.ClaudeCacheCreation5mTokens, raw.ClaudeCacheCreation1hTokens
+		if raw.CacheCreation != nil {
+			counts = append(counts, raw.CacheCreation.Ephemeral5mInputTokens, raw.CacheCreation.Ephemeral1hInputTokens)
+			cache5m, cache1h = raw.CacheCreation.Ephemeral5mInputTokens, raw.CacheCreation.Ephemeral1hInputTokens
+		}
+		if cache5m >= 0 && cache1h >= 0 && (cache5m > raw.CacheCreationInputTokens || cache1h > raw.CacheCreationInputTokens-cache5m) {
+			return false
+		}
+		if raw.OutputTokensDetails != nil {
+			counts = append(counts, raw.OutputTokensDetails.ThinkingTokens)
+			if raw.OutputTokensDetails.ThinkingTokens > raw.OutputTokens {
+				return false
+			}
+		}
+	case dto.BillingUsageSourceGeminiChat:
+		if bill.Semantic != dto.BillingUsageSemanticGemini || bill.GeminiUsageMetadata == nil || bill.OpenAIUsage != nil || bill.ClaudeUsage != nil {
+			return false
+		}
+		raw := bill.GeminiUsageMetadata
+		counts = []int{raw.PromptTokenCount, raw.ToolUsePromptTokenCount, raw.CandidatesTokenCount, raw.TotalTokenCount, raw.ThoughtsTokenCount, raw.CachedContentTokenCount}
+		for _, details := range [][]dto.GeminiPromptTokensDetails{raw.PromptTokensDetails, raw.ToolUsePromptTokensDetails, raw.CandidatesTokensDetails} {
+			for _, detail := range details {
+				if detail.TokenCount < 0 || detail.TokenCount > common.MaxQuota {
+					return false
+				}
+			}
+		}
+	default:
+		return false
+	}
+	for _, count := range counts {
+		if count < 0 || count > common.MaxQuota {
+			return false
+		}
+	}
+	canonical, ok := bill.CanonicalUsage()
+	return ok && observedTokenCountsValid(canonical, bill.Semantic)
+}
+
+// Both raw OpenAI counts and the canonical result must be bounded before
+// observed settlement can bypass a second allowance admission check.
+func observedTokenCountsValid(usage *dto.Usage, semantic string) bool {
+	if usage == nil {
+		return false
+	}
+	counts := []int{usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens, usage.PromptCacheHitTokens, usage.InputTokens, usage.OutputTokens, usage.ClaudeCacheCreation5mTokens, usage.ClaudeCacheCreation1hTokens}
+	for _, details := range []*dto.InputTokenDetails{&usage.PromptTokensDetails, usage.InputTokensDetails} {
+		if details == nil {
+			continue
+		}
+		counts = append(counts, details.CachedTokens, details.CachedCreationTokens, details.CacheWriteTokens, details.TextTokens, details.AudioTokens, details.ImageTokens, details.CacheCreationInputTokens)
+		if split := details.CacheWriteTokensDetails; split != nil {
+			counts = append(counts, split.TTL30mTokens, split.TTL12hTokens)
+		}
+		if cached := details.CachedTokensDetails; cached != nil {
+			for _, count := range []*int{cached.TextTokens, cached.ImageTokens, cached.AudioTokens} {
+				if count != nil {
+					counts = append(counts, *count)
+				}
+			}
+		}
+	}
+	for _, details := range []*dto.OutputTokenDetails{&usage.CompletionTokenDetails, usage.OutputTokensDetails} {
+		if details == nil {
+			continue
+		}
+		counts = append(counts, details.TextTokens, details.AudioTokens, details.ImageTokens, details.ReasoningTokens)
+		if details.SafetyTokens != nil {
+			counts = append(counts, *details.SafetyTokens)
+		}
+	}
+	for _, count := range counts {
+		if count < 0 || count > common.MaxQuota {
+			return false
+		}
+	}
+	prompt, completion := usage.PromptTokens, usage.CompletionTokens
+	inclusive := semantic != dto.BillingUsageSemanticAnthropic
+	if inclusive {
+		if prompt != 0 && usage.InputTokens != 0 && prompt != usage.InputTokens {
+			return false
+		}
+		if prompt == 0 {
+			prompt = usage.InputTokens
+		}
+	}
+	if completion != 0 && usage.OutputTokens != 0 && completion != usage.OutputTokens {
+		return false
+	}
+	if completion == 0 {
+		completion = usage.OutputTokens
+	}
+	if prompt > common.MaxQuota-completion || usage.TotalTokens != 0 && usage.TotalTokens != prompt+completion {
+		return false
+	}
+	if inclusive && usage.PromptCacheHitTokens > prompt {
+		return false
+	}
+	for _, details := range []*dto.InputTokenDetails{&usage.PromptTokensDetails, usage.InputTokensDetails} {
+		if details == nil {
+			continue
+		}
+		cache := max(details.CachedTokens, usage.PromptCacheHitTokens)
+		write := details.CacheCreationTokensTotal()
+		if inclusive && (cache > prompt || write > prompt || int64(details.TextTokens)+int64(details.AudioTokens)+int64(details.ImageTokens) > int64(prompt)) {
+			return false
+		}
+		if split := details.CacheWriteTokensDetails; split != nil && int64(split.TTL30mTokens)+int64(split.TTL12hTokens) > int64(write) {
+			return false
+		}
+		if cached := details.CachedTokensDetails; cached != nil {
+			var known int64
+			for _, count := range []*int{cached.TextTokens, cached.ImageTokens, cached.AudioTokens} {
+				if count != nil {
+					known += int64(*count)
+				}
+			}
+			if known > int64(cache) {
+				return false
+			}
+		}
+	}
+	for _, details := range []*dto.OutputTokenDetails{&usage.CompletionTokenDetails, usage.OutputTokensDetails} {
+		if details == nil {
+			continue
+		}
+		if details.ReasoningTokens > completion || int64(details.TextTokens)+int64(details.AudioTokens)+int64(details.ImageTokens) > int64(completion) || details.SafetyTokens != nil && *details.SafetyTokens > completion {
+			return false
+		}
+	}
+	return true
+}
+
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message, measuredUsage ...*dto.Usage) {
 	originUsage := usage
+	actualObserved := len(measuredUsage) == 0 && verifiedObservedTokenUsage(ctx, relayInfo, originUsage)
 	billingUsage := effectiveBillingUsage(usage)
 	if usage == nil {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage"))
@@ -489,17 +659,31 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, common.NewMessage("Audio input cost {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaFromDecimal(q))}))
 	}
 
+	session, _ := relayInfo.Billing.(*BillingSession)
+	if session == nil && relayInfo.Billing == nil && ordinaryRequestSettlementEnabled(relayInfo) {
+		// A free channel has no admission reservation. Its zero baseline is
+		// still explicit before the terminal usage/log intent is committed.
+		session = &BillingSession{relayInfo: relayInfo, funding: &WalletFunding{userId: relayInfo.UserId}, durable: true, reservationModelName: relayInfo.GetBillingModelName()}
+		if err := session.reserveDurableRequest(0, false); err != nil {
+			logger.LogError(ctx, "request reservation could not be persisted: "+err.Error())
+		}
+		relayInfo.Billing = session
+	}
+	durable := session != nil && session.durable
 	if !summary.hasBillableUsage() {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
-	} else {
+	} else if !durable {
 		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, summary.Quota)
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
 	}
 
-	settleErr := SettleBilling(ctx, relayInfo, summary.Quota)
-	if settleErr != nil {
-		logger.LogError(ctx, common.LogText("error settling billing: %s", settleErr.Error()))
+	var settleErr error
+	if !durable {
+		settleErr = SettleBilling(ctx, relayInfo, summary.Quota)
+		if settleErr != nil {
+			logger.LogError(ctx, common.LogText("error settling billing: %s", settleErr.Error()))
+		}
 	}
 
 	logModel := summary.ModelName
@@ -639,7 +823,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	attachQuotaSaturation(ctx, relayInfo, other)
 
-	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
+	logParams := model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     summary.PromptTokens,
 		CompletionTokens: summary.CompletionTokens,
@@ -652,7 +836,16 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		IsStream:         relayInfo.IsStream,
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
-	})
+	}
+	if durable {
+		actualObserved = actualObserved && logParams.PromptTokens >= 0 && logParams.PromptTokens <= common.MaxQuota && logParams.CompletionTokens >= 0 && logParams.CompletionTokens <= common.MaxQuota && len(summary.ToolSurchargeItems) == 0 && !summary.FixedPriceBilling &&
+			(snap == nil || snap.BillingMode != "tiered_expr" || tieredBillingApplied && tieredResult != nil && tieredResult.BillingUnit == billingexpr.BillingUnitToken && tieredResult.ImageCount == nil && tieredResult.MeteredUsage == nil)
+		if err := session.settleConsumption(ctx, logParams, summary.hasBillableUsage(), actualObserved); err != nil {
+			logger.LogError(ctx, "request financial settlement remains pending: "+err.Error())
+		}
+	} else {
+		model.RecordConsumeLog(ctx, relayInfo.UserId, logParams)
+	}
 	perfmetrics.RecordChannelUsage(relayInfo, int64(summary.PromptTokens), int64(summary.CompletionTokens), int64(summary.Quota))
 	perfmetrics.RecordCacheUsage(relayInfo, summary.CacheTokens, summary.CacheCreationTokens,
 		summary.CacheCreationTokens5m, summary.CacheCreationTokens1h, summary.CacheCreationTokens12h,

@@ -24,7 +24,7 @@ import {
   ServerCog,
   Trash2,
 } from 'lucide-react'
-import { useState, type ReactNode } from 'react'
+import { Fragment, useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -65,6 +65,7 @@ import { cn } from '@/lib/utils'
 import {
   deleteStaleSystemInstance,
   deleteStaleSystemInstances,
+  getWebRelease,
   listSystemInstances,
 } from '../api'
 import { useNodeSync } from '../hooks/use-node-sync'
@@ -75,6 +76,13 @@ import {
   type NodeSyncState,
 } from '../lib/node-sync'
 import type { NodeSync, SystemInstance, SystemInstanceStatus } from '../types'
+import {
+  ComponentIdentity,
+  ComponentLifecycle,
+  ComponentRequestCount,
+  SatelliteComponents,
+  WebReleaseInfo,
+} from './component-release-status'
 import { SatelliteSyncDialog } from './satellite-sync-dialog'
 
 const INSTANCE_POLL_INTERVAL_MS = 30_000
@@ -329,6 +337,7 @@ function SyncCell(props: SyncCellProps) {
 
 type SystemInstancesTableProps = {
   instances: SystemInstance[]
+  hasComponents: boolean
   sync?: NodeSync
   deletingNodeName: string | null
   isDeletingInstance: boolean
@@ -337,6 +346,21 @@ type SystemInstancesTableProps = {
 
 function SystemInstancesList(props: SystemInstancesTableProps) {
   const { t, i18n } = useTranslation()
+  const ordered = useMemo(() => {
+    if (!props.hasComponents) return props.instances
+    return [...props.instances].sort(
+      (a, b) =>
+        getNodeName(a).localeCompare(getNodeName(b)) ||
+        (a.info?.component?.name ?? '').localeCompare(
+          b.info?.component?.name ?? ''
+        ) ||
+        (a.info?.component?.lane ?? '').localeCompare(
+          b.info?.component?.lane ?? ''
+        ) ||
+        b.started_at - a.started_at ||
+        a.node_name.localeCompare(b.node_name)
+    )
+  }, [props.hasComponents, props.instances])
 
   return (
     <div className='overflow-x-auto rounded-md border'>
@@ -346,9 +370,20 @@ function SystemInstancesList(props: SystemInstancesTableProps) {
             <TableHead className='h-9 min-w-[240px] px-4 text-xs'>
               {t('Instances')}
             </TableHead>
+            {props.hasComponents && (
+              <TableHead className='h-9 text-xs'>{t('Component')}</TableHead>
+            )}
+            <TableHead className='h-9 w-[100px] text-xs'>
+              {t('Version')}
+            </TableHead>
             <TableHead className='h-9 w-[110px] text-xs'>
               {t('Status')}
             </TableHead>
+            {props.hasComponents && (
+              <TableHead className='h-9 text-right text-xs'>
+                {t('Active requests')}
+              </TableHead>
+            )}
             <TableHead className='h-9 w-[100px] text-xs'>{t('Role')}</TableHead>
             <TableHead className='h-9 w-[150px] text-xs'>
               {t('Sync status')}
@@ -359,9 +394,6 @@ function SystemInstancesList(props: SystemInstancesTableProps) {
             </TableHead>
             <TableHead className='h-9 w-[96px] text-xs'>
               {t('Storage')}
-            </TableHead>
-            <TableHead className='h-9 w-[100px] text-xs'>
-              {t('Version')}
             </TableHead>
             <TableHead className='h-9 w-[140px] text-xs'>
               {t('Runtime')}
@@ -378,7 +410,8 @@ function SystemInstancesList(props: SystemInstancesTableProps) {
           </TableRow>
         </TableHeader>
         <TableBody>
-          {props.instances.map((instance) => {
+          {ordered.map((instance) => {
+            const component = instance.info?.component
             const shouldConfigure =
               instance.info?.node?.should_configure_manually === true
             const resources = instance.info?.resources
@@ -387,219 +420,273 @@ function SystemInstancesList(props: SystemInstancesTableProps) {
               props.isDeletingInstance &&
               props.deletingNodeName === instance.node_name
             return (
-              <TableRow key={instance.node_name} className='hover:bg-muted/30'>
-                <TableCell className='px-4 py-2.5 align-middle'>
-                  <div className='flex min-w-0 items-center gap-2'>
-                    <span
-                      className={cn(
-                        'size-2 shrink-0 rounded-full',
-                        STATUS_DOT_CLASS_NAME[instance.status]
+              <Fragment key={instance.node_name}>
+                <TableRow className='hover:bg-muted/30'>
+                  <TableCell className='px-4 py-2.5 align-middle'>
+                    <div className='flex min-w-0 items-center gap-2'>
+                      {!component && (
+                        <span
+                          className={cn(
+                            'size-2 shrink-0 rounded-full',
+                            STATUS_DOT_CLASS_NAME[instance.status]
+                          )}
+                          aria-hidden='true'
+                        />
                       )}
-                      aria-hidden='true'
-                    />
-                    <div className='min-w-0'>
-                      <div className='flex min-w-0 items-center gap-1.5'>
-                        <span className='truncate text-sm font-medium'>
-                          {getNodeName(instance)}
-                        </span>
-                        {shouldConfigure && (
-                          <Popover>
-                            <PopoverTrigger
-                              className='inline-flex shrink-0 rounded-full focus-visible:ring-2 focus-visible:outline-none'
-                              aria-label={t('Configure NODE_NAME')}
-                            >
-                              <Badge
-                                variant='outline'
-                                className='border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300'
+                      <div className='min-w-0'>
+                        <div className='flex min-w-0 items-center gap-1.5'>
+                          <span className='truncate text-sm font-medium'>
+                            {getNodeName(instance)}
+                          </span>
+                          {shouldConfigure && (
+                            <Popover>
+                              <PopoverTrigger
+                                className='inline-flex shrink-0 rounded-full focus-visible:ring-2 focus-visible:outline-none'
+                                aria-label={t('Configure NODE_NAME')}
                               >
-                                <AlertTriangle
-                                  className='size-3'
-                                  aria-hidden='true'
-                                />
-                              </Badge>
-                            </PopoverTrigger>
-                            <PopoverContent align='start' className='w-80'>
-                              <PopoverHeader>
-                                <PopoverTitle>
-                                  {t('Configure NODE_NAME')}
-                                </PopoverTitle>
-                                <PopoverDescription>
-                                  {t(
-                                    'This instance is using an automatic hostname. Set NODE_NAME to a stable unique value for multi-instance management.'
-                                  )}
-                                </PopoverDescription>
-                              </PopoverHeader>
-                              <div className='space-y-2 text-xs'>
-                                <div>
-                                  <div className='mb-1 font-medium'>
-                                    {t('Example')}
+                                <Badge
+                                  variant='outline'
+                                  className='border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300'
+                                >
+                                  <AlertTriangle
+                                    className='size-3'
+                                    aria-hidden='true'
+                                  />
+                                </Badge>
+                              </PopoverTrigger>
+                              <PopoverContent align='start' className='w-80'>
+                                <PopoverHeader>
+                                  <PopoverTitle>
+                                    {t('Configure NODE_NAME')}
+                                  </PopoverTitle>
+                                  <PopoverDescription>
+                                    {t(
+                                      'This instance is using an automatic hostname. Set NODE_NAME to a stable unique value for multi-instance management.'
+                                    )}
+                                  </PopoverDescription>
+                                </PopoverHeader>
+                                <div className='space-y-2 text-xs'>
+                                  <div>
+                                    <div className='mb-1 font-medium'>
+                                      {t('Example')}
+                                    </div>
+                                    <code className='bg-muted block rounded-md px-2 py-1.5 font-mono text-[11px] break-all'>
+                                      NODE_NAME=new-api-master-1
+                                    </code>
                                   </div>
-                                  <code className='bg-muted block rounded-md px-2 py-1.5 font-mono text-[11px] break-all'>
-                                    NODE_NAME=new-api-master-1
-                                  </code>
+                                  <p className='text-muted-foreground'>
+                                    {t(
+                                      'Use a different stable value for each instance, then restart the service.'
+                                    )}
+                                  </p>
                                 </div>
-                                <p className='text-muted-foreground'>
-                                  {t(
-                                    'Use a different stable value for each instance, then restart the service.'
-                                  )}
-                                </p>
-                              </div>
-                            </PopoverContent>
-                          </Popover>
-                        )}
-                      </div>
-                      <div className='text-muted-foreground truncate font-mono text-[11px]'>
-                        {instance.info?.host?.hostname || '-'}
+                              </PopoverContent>
+                            </Popover>
+                          )}
+                        </div>
+                        <div className='text-muted-foreground truncate font-mono text-[11px]'>
+                          {instance.info?.host?.hostname || '-'}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                </TableCell>
-                <TableCell className='py-2.5 align-middle'>
-                  <Badge
-                    variant='secondary'
-                    className={cn(
-                      'gap-1.5',
-                      STATUS_CLASS_NAME[instance.status]
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        'size-1.5 rounded-full',
-                        STATUS_DOT_CLASS_NAME[instance.status]
+                  </TableCell>
+                  {props.hasComponents && (
+                    <TableCell className='py-2.5 align-middle'>
+                      {component ? (
+                        <ComponentIdentity component={component} />
+                      ) : (
+                        <span className='text-muted-foreground'>
+                          {instance.info?.components?.length
+                            ? t('Node summary')
+                            : t('Not reported')}
+                        </span>
                       )}
-                      aria-hidden='true'
-                    />
-                    {t(instance.status)}
-                  </Badge>
-                </TableCell>
-                <TableCell className='py-2.5 align-middle'>
-                  <TooltipProvider delay={100}>
-                    <Tooltip>
-                      <TooltipTrigger
-                        className='inline-flex shrink-0 rounded-full focus-visible:ring-2 focus-visible:outline-none'
-                        aria-label={t('Node role')}
-                      >
-                        <Badge variant='outline'>
-                          {instance.info?.role?.is_satellite
-                            ? t('Satellite')
-                            : roleLabel(instance)}
-                        </Badge>
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        {t(roleDescriptionKey(instance))}
-                      </TooltipContent>
-                    </Tooltip>
-                  </TooltipProvider>
-                </TableCell>
-                <TableCell className='py-2.5 align-middle'>
-                  <SyncCell instance={instance} sync={props.sync} />
-                </TableCell>
-                <TableCell className='py-2.5 align-middle'>
-                  <ResourceCell value={resources?.cpu?.usage_percent} />
-                </TableCell>
-                <TableCell className='py-2.5 align-middle'>
-                  <ResourceCell value={resources?.memory?.usage_percent} />
-                </TableCell>
-                <TableCell className='py-2.5 align-middle'>
-                  <ResourceCell
-                    value={storage?.used_percent}
-                    tooltip={
-                      storage ? (
-                        <div className='space-y-1 text-xs'>
-                          <div className='grid grid-cols-[auto_1fr] gap-x-3 gap-y-1'>
-                            <span className='text-muted-foreground'>
-                              {t('Used')}
-                            </span>
-                            <span className='font-mono'>
-                              {formatBytes(storage.used_bytes)}
-                            </span>
-                            <span className='text-muted-foreground'>
-                              {t('Free')}
-                            </span>
-                            <span className='font-mono'>
-                              {formatBytes(storage.free_bytes)}
-                            </span>
-                            <span className='text-muted-foreground'>
-                              {t('Total')}
-                            </span>
-                            <span className='font-mono'>
-                              {formatBytes(storage.total_bytes)}
-                            </span>
-                          </div>
-                        </div>
-                      ) : undefined
-                    }
-                  />
-                </TableCell>
-                <TableCell className='py-2.5 align-middle'>
-                  <div className='truncate font-mono text-xs'>
-                    {instance.info?.runtime?.version || '-'}
-                  </div>
-                </TableCell>
-                <TableCell className='py-2.5 align-middle'>
-                  <div className='truncate font-mono text-xs'>
-                    {runtimeLabel(instance)}
-                  </div>
-                </TableCell>
-                <TableCell className='text-muted-foreground py-2.5 align-middle text-xs whitespace-nowrap'>
-                  {formatTimestampToDate(instance.started_at)}
-                </TableCell>
-                <TableCell
-                  className='text-muted-foreground py-2.5 align-middle text-xs whitespace-nowrap'
-                  title={formatTimestampToDate(instance.last_seen_at)}
-                >
-                  {formatTimestampRelative(
-                    instance.last_seen_at,
-                    'seconds',
-                    toIntlLocale(i18n.language)
+                    </TableCell>
                   )}
-                </TableCell>
-                <TableCell className='py-2.5 pr-4 text-right align-middle'>
-                  {instance.status === 'stale' ? (
+                  <TableCell className='py-2.5 align-middle'>
+                    <div className='truncate font-mono text-xs'>
+                      {instance.info?.components?.length
+                        ? '—'
+                        : instance.info?.runtime?.version || '-'}
+                    </div>
+                  </TableCell>
+                  <TableCell className='py-2.5 align-middle'>
+                    {component ? (
+                      <ComponentLifecycle
+                        component={component}
+                        stale={instance.status === 'stale'}
+                      />
+                    ) : (
+                      <Badge
+                        variant='secondary'
+                        className={cn(
+                          'gap-1.5',
+                          STATUS_CLASS_NAME[instance.status]
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            'size-1.5 rounded-full',
+                            STATUS_DOT_CLASS_NAME[instance.status]
+                          )}
+                          aria-hidden='true'
+                        />
+                        {t(instance.status)}
+                      </Badge>
+                    )}
+                  </TableCell>
+                  {props.hasComponents && (
+                    <TableCell className='py-2.5 text-right font-mono text-xs'>
+                      <ComponentRequestCount
+                        component={component}
+                        stale={instance.status === 'stale'}
+                      />
+                    </TableCell>
+                  )}
+                  <TableCell className='py-2.5 align-middle'>
                     <TooltipProvider delay={100}>
                       <Tooltip>
                         <TooltipTrigger
-                          render={
-                            <Button
-                              type='button'
-                              variant='destructive'
-                              size='icon-xs'
-                              onClick={() =>
-                                props.onDeleteStaleInstance(instance)
-                              }
-                              disabled={
-                                props.isDeletingInstance ||
-                                isDeletingThisInstance
-                              }
-                              aria-label={t('Delete stale instance')}
-                            >
-                              {isDeletingThisInstance ? (
-                                <Loader2
-                                  className='size-3 animate-spin'
-                                  aria-hidden='true'
-                                />
-                              ) : (
-                                <Trash2 className='size-3' aria-hidden='true' />
-                              )}
-                            </Button>
-                          }
-                        />
+                          className='inline-flex shrink-0 rounded-full focus-visible:ring-2 focus-visible:outline-none'
+                          aria-label={t('Node role')}
+                        >
+                          <Badge variant='outline'>
+                            {instance.info?.role?.is_satellite
+                              ? t('Satellite')
+                              : roleLabel(instance)}
+                          </Badge>
+                        </TooltipTrigger>
                         <TooltipContent>
-                          {t('Delete stale instance')}
+                          {t(roleDescriptionKey(instance))}
                         </TooltipContent>
                       </Tooltip>
                     </TooltipProvider>
-                  ) : (
-                    <span className='text-muted-foreground text-xs'>-</span>
-                  )}
-                </TableCell>
-              </TableRow>
+                  </TableCell>
+                  <TableCell className='py-2.5 align-middle'>
+                    <SyncCell instance={instance} sync={props.sync} />
+                  </TableCell>
+                  <TableCell className='py-2.5 align-middle'>
+                    <ResourceCell value={resources?.cpu?.usage_percent} />
+                  </TableCell>
+                  <TableCell className='py-2.5 align-middle'>
+                    <ResourceCell value={resources?.memory?.usage_percent} />
+                  </TableCell>
+                  <TableCell className='py-2.5 align-middle'>
+                    <ResourceCell
+                      value={storage?.used_percent}
+                      tooltip={
+                        storage ? (
+                          <div className='space-y-1 text-xs'>
+                            <div className='grid grid-cols-[auto_1fr] gap-x-3 gap-y-1'>
+                              <span className='text-muted-foreground'>
+                                {t('Used')}
+                              </span>
+                              <span className='font-mono'>
+                                {formatBytes(storage.used_bytes)}
+                              </span>
+                              <span className='text-muted-foreground'>
+                                {t('Free')}
+                              </span>
+                              <span className='font-mono'>
+                                {formatBytes(storage.free_bytes)}
+                              </span>
+                              <span className='text-muted-foreground'>
+                                {t('Total')}
+                              </span>
+                              <span className='font-mono'>
+                                {formatBytes(storage.total_bytes)}
+                              </span>
+                            </div>
+                          </div>
+                        ) : undefined
+                      }
+                    />
+                  </TableCell>
+                  <TableCell className='py-2.5 align-middle'>
+                    <div className='truncate font-mono text-xs'>
+                      {runtimeLabel(instance)}
+                    </div>
+                  </TableCell>
+                  <TableCell className='text-muted-foreground py-2.5 align-middle text-xs whitespace-nowrap'>
+                    {formatTimestampToDate(instance.started_at)}
+                  </TableCell>
+                  <TableCell
+                    className='text-muted-foreground py-2.5 align-middle text-xs whitespace-nowrap'
+                    title={formatTimestampToDate(instance.last_seen_at)}
+                  >
+                    {formatTimestampRelative(
+                      instance.last_seen_at,
+                      'seconds',
+                      toIntlLocale(i18n.language)
+                    )}
+                  </TableCell>
+                  <TableCell className='py-2.5 pr-4 text-right align-middle'>
+                    {instance.status === 'stale' ? (
+                      <TooltipProvider delay={100}>
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Button
+                                type='button'
+                                variant='destructive'
+                                size='icon-xs'
+                                onClick={() =>
+                                  props.onDeleteStaleInstance(instance)
+                                }
+                                disabled={
+                                  props.isDeletingInstance ||
+                                  isDeletingThisInstance
+                                }
+                                aria-label={t('Delete stale instance')}
+                              >
+                                {isDeletingThisInstance ? (
+                                  <Loader2
+                                    className='size-3 animate-spin'
+                                    aria-hidden='true'
+                                  />
+                                ) : (
+                                  <Trash2
+                                    className='size-3'
+                                    aria-hidden='true'
+                                  />
+                                )}
+                              </Button>
+                            }
+                          />
+                          <TooltipContent>
+                            {t('Delete stale instance')}
+                          </TooltipContent>
+                        </Tooltip>
+                      </TooltipProvider>
+                    ) : (
+                      <span className='text-muted-foreground text-xs'>-</span>
+                    )}
+                  </TableCell>
+                </TableRow>
+                {!!instance.info?.components?.length && (
+                  <TableRow>
+                    <TableCell
+                      colSpan={14}
+                      className='bg-muted/20 px-4 pb-3 pl-8'
+                    >
+                      <SatelliteComponents instance={instance} />
+                    </TableCell>
+                  </TableRow>
+                )}
+              </Fragment>
             )
           })}
         </TableBody>
       </Table>
     </div>
   )
+}
+
+function instancePollInterval(instances?: SystemInstance[]) {
+  const hasComponents = instances?.some((instance) =>
+    Boolean(instance.info?.component || instance.info?.components?.length)
+  )
+  return hasComponents ? 5_000 : INSTANCE_POLL_INTERVAL_MS
 }
 
 export function SystemInstancesPanel() {
@@ -619,11 +706,23 @@ export function SystemInstancesPanel() {
     },
     staleTime: 30 * 1000,
     retry: false,
+    refetchInterval: (query) => instancePollInterval(query.state.data),
+  })
+  const webQuery = useQuery({
+    queryKey: ['system-info', 'web-release'],
+    queryFn: ({ signal }) => getWebRelease(signal),
+    retry: false,
+    meta: { errorToast: false },
+    staleTime: INSTANCE_POLL_INTERVAL_MS,
     refetchInterval: INSTANCE_POLL_INTERVAL_MS,
   })
   const syncQuery = useNodeSync()
 
   const instances = instancesQuery.data ?? []
+  const hasComponents = instances.some(
+    (instance) =>
+      !!instance.info?.component || !!instance.info?.components?.length
+  )
   const staleInstances = instances.filter(
     (instance) => instance.status === 'stale'
   )
@@ -730,6 +829,7 @@ export function SystemInstancesPanel() {
       <div className='p-4 sm:p-5'>
         <SystemInstancesList
           instances={instances}
+          hasComponents={hasComponents}
           sync={syncQuery.data}
           deletingNodeName={deletingNodeName}
           isDeletingInstance={
@@ -763,7 +863,7 @@ export function SystemInstancesPanel() {
           <div className='flex shrink-0 flex-wrap items-center gap-2 sm:justify-end'>
             <span className='text-muted-foreground text-xs' aria-live='polite'>
               {t('Auto-refreshing every {{seconds}}s', {
-                seconds: INSTANCE_POLL_INTERVAL_MS / 1000,
+                seconds: instancePollInterval(instances) / 1000,
               })}
             </span>
             {hasStaleInstances ? (
@@ -799,6 +899,7 @@ export function SystemInstancesPanel() {
               onClick={() => {
                 void instancesQuery.refetch()
                 void syncQuery.refetch()
+                void webQuery.refetch()
               }}
               disabled={instancesQuery.isFetching}
               aria-label={t('Refresh')}
@@ -813,6 +914,12 @@ export function SystemInstancesPanel() {
           </div>
         </div>
 
+        {(webQuery.data || hasComponents) && (
+          <WebReleaseInfo
+            release={webQuery.isError ? null : webQuery.data}
+            loading={webQuery.isPending}
+          />
+        )}
         <div aria-busy={instancesQuery.isFetching}>{instancesContent}</div>
       </section>
 

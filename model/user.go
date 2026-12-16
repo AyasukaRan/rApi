@@ -1243,6 +1243,17 @@ func GetUserQuota(id int, fromDB bool) (quota int, err error) {
 	return quota, nil
 }
 
+// GetUserQuotaForAdmission keeps the cache fast path, but confirms a low balance
+// against SQL when every writer on this node reserves money in SQL. Legacy
+// primary batch writers must keep Redis authoritative for unflushed reservations.
+func GetUserQuotaForAdmission(id int, required int) (int, error) {
+	quota, err := GetUserQuota(id, false)
+	if err == nil && common.RedisEnabled && RequestQuotaSQLAuthoritative() && quota < max(required, 1) {
+		return GetUserQuota(id, true)
+	}
+	return quota, err
+}
+
 func GetUserUsedQuota(id int) (quota int, err error) {
 	err = DB.Model(&User{}).Where("id = ?", id).Select("used_quota").Find(&quota).Error
 	return quota, err

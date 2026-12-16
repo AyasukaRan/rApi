@@ -202,7 +202,12 @@ describe("native dashboard authenticated lifecycle", () => {
       expect(transport).toHaveBeenCalledWith(
         "/api/dashboard/stream",
         { ...request, point_deltas: true },
-        expect.objectContaining({ signal, adapter: "fetch", responseType: "stream" }),
+        expect.objectContaining({
+          signal,
+          adapter: "fetch",
+          responseType: "stream",
+          headers: { Accept: "text/event-stream", "X-Dashboard-Progressive": "1" },
+        }),
       );
       expect(request).not.toHaveProperty("point_deltas");
       expect(onEvent).toHaveBeenCalledWith(

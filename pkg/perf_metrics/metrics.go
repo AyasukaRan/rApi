@@ -38,13 +38,38 @@ const recentSuccessSampleLimit = 24
 const recentSuccessHistoryHours = 7 * 24
 
 func Init() {
+	InitContext(context.Background())
+}
+
+// InitContext keeps collectors alive through HTTP drain and joins their writes before SQL closes.
+func InitContext(ctx context.Context) func() {
+	stopCacheHits := func() {}
 	if secret := os.Getenv("METRICS_TOKEN"); len(secret) >= 32 {
 		exportedMetrics = newPrometheusMetrics(secret)
+		if !common.SatelliteReceiverOnly && common.ComponentEnabled(common.ComponentGateway) {
+			stopCacheHits = exportedMetrics.startCacheHitCollector(ctx)
+		}
 	}
-	gatewayLoad.start()
-	StartDashboardObservations(context.Background())
-	liveMetrics.start()
-	go flushLoop()
+	if common.SatelliteReceiverOnly {
+		return func() {}
+	}
+	if common.ComponentEnabled(common.ComponentGateway) {
+		gatewayLoad.start()
+		liveMetrics.start()
+	}
+	stopObservations := StartDashboardObservations(ctx)
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		flushLoop(ctx)
+	}()
+	return sync.OnceFunc(func() {
+		cancel()
+		stopObservations()
+		stopCacheHits()
+		<-done
+	})
 }
 
 // RecordRelayResult samples one finished relay exactly once at the request
@@ -372,19 +397,48 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 }
 
 func QueryAdminSummary(hours int, groups []string, includeDiagnostics bool, recentModels ...string) (SummaryAllResult, error) {
-	if len(recentModels) > MaxRecentModels {
+	start, end := queryWindow(time.Now(), hours)
+	result, buckets, err := querySummaryRange(start, end, groups, includeDiagnostics, recentModels)
+	if err != nil {
+		return SummaryAllResult{}, err
+	}
+	if err := attachSummaryAvailability(&result, hours, groups, buckets, start); err != nil {
+		return SummaryAllResult{}, err
+	}
+	return result, nil
+}
+
+// Seven local calendar days can include a one-hour clock rollback.
+const MaxDashboardRangeSeconds = (7*24 + 1) * 3600
+
+// QueryDashboardSummaryRange reads the requested hour buckets without mixing
+// in current channel availability when viewing a historical day.
+func QueryDashboardSummaryRange(start, end int64, groups []string) (SummaryAllResult, error) {
+	if start <= 0 || end < start || end-start >= MaxDashboardRangeSeconds || start > math.MaxInt64-3599 {
 		return SummaryAllResult{}, common.NewMessage("Invalid parameters")
 	}
-	now := time.Now()
-	startTs, endTs := queryWindow(now, hours)
-	recentStartTs, _ := queryWindow(now, recentSuccessHistoryHours)
+	// Local observations are stored by UTC hour, as are the finance rows.
+	firstHour := (start + 3599) / 3600 * 3600
+	if firstHour > end {
+		return SummaryAllResult{WindowStart: start, WindowEnd: end, Models: []ModelSummary{}, Diagnostics: &GatewayDiagnostics{Hours: []HourDiagnostics{}, Models: []ModelDiagnostics{}}}, nil
+	}
+	result, _, err := querySummaryRange(firstHour, end, groups, true, nil)
+	result.WindowStart = start
+	return result, err
+}
+
+func querySummaryRange(startTs, endTs int64, groups []string, includeDiagnostics bool, recentModels []string) (SummaryAllResult, map[string]map[int64]counters, error) {
+	if len(recentModels) > MaxRecentModels {
+		return SummaryAllResult{}, nil, common.NewMessage("Invalid parameters")
+	}
+	recentStartTs, _ := queryWindow(time.Unix(endTs, 0), recentSuccessHistoryHours)
 	allowedGroups := allowedGroupSet(groups)
 
 	metricsFlushMu.RLock()
 	rows, err := model.GetPerfMetricsSummaryBucketsAll(startTs, endTs, groups)
 	if err != nil {
 		metricsFlushMu.RUnlock()
-		return SummaryAllResult{}, err
+		return SummaryAllResult{}, nil, err
 	}
 
 	recentBuckets := make(map[string]map[int64]counters, len(recentModels))
@@ -399,7 +453,7 @@ func QueryAdminSummary(hours int, groups []string, includeDiagnostics bool, rece
 		buckets, err := model.GetRecentPerfMetricSuccessBuckets(name, recentStartTs, endTs, groups, recentSuccessSampleLimit)
 		if err != nil {
 			metricsFlushMu.RUnlock()
-			return SummaryAllResult{}, err
+			return SummaryAllResult{}, nil, err
 		}
 		for _, bucket := range buckets {
 			mergeModelBucket(recentBuckets, name, bucket.BucketTs, counters{
@@ -476,13 +530,10 @@ func QueryAdminSummary(hours int, groups []string, includeDiagnostics bool, rece
 	if includeDiagnostics {
 		result.Diagnostics = gatewayDiagnostics(modelBuckets, models, all, startTs, endTs)
 		if err := gatewayLoad.fillDiagnostics(result.Diagnostics, startTs, endTs); err != nil {
-			return SummaryAllResult{}, err
+			return SummaryAllResult{}, nil, err
 		}
 	}
-	if err := attachSummaryAvailability(&result, hours, groups, modelBuckets, startTs); err != nil {
-		return SummaryAllResult{}, err
-	}
-	return result, nil
+	return result, modelBuckets, nil
 }
 
 func requestDiagnostics(total counters) RequestDiagnostics {

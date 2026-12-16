@@ -39,7 +39,10 @@ import {
 import { cn } from '@/lib/utils'
 
 import type { RequestOriginSyncPulse } from '../../hooks/use-request-origins'
-import { createRequestOriginRoute } from '../../lib/request-origin-layout'
+import {
+  createRequestOriginRoute,
+  findRequestOriginTopologyPath,
+} from '../../lib/request-origin-layout'
 import type { RequestOriginTopology } from '../../lib/request-origin-topology'
 import type {
   RequestOriginSyncKind,
@@ -59,7 +62,13 @@ export function RequestOriginSyncLayer(props: {
   const primary = props.topology.nodes.filter(
     (node) => node.nodeId === props.primaryNodeId
   )
-  if (!props.primaryNodeId || primary.length !== 1) return null
+  if (
+    !props.primaryNodeId ||
+    primary.length !== 1 ||
+    primary[0].kind !== 'processor'
+  ) {
+    return null
+  }
 
   return (
     <g aria-hidden='true'>
@@ -85,32 +94,38 @@ export function RequestOriginSyncLayer(props: {
         const peers = props.topology.nodes.filter(
           (node) => node.nodeId === pulse.node_id
         )
-        if (peers.length !== 1) return null
+        if (peers.length !== 1 || peers[0].kind !== 'processor') return null
         const config = pulse.kind === 'config'
         const source = config ? primary[0] : peers[0]
         const target = config ? peers[0] : primary[0]
-        // Telemetry identifies processors, not an inferred host or transit path.
-        // Only animate an explicitly configured edge in its real direction.
-        if (
-          source.locationMode === 'logical' ||
-          target.locationMode === 'logical' ||
-          !source.location ||
-          !target.location ||
-          !props.topology.edges.some(
-            (edge) =>
-              edge.source === source.id &&
-              edge.target === target.id &&
-              edge.kind === (config ? 'config_sync' : 'usage_sync')
-          )
-        ) {
-          return null
-        }
-        const path = createRequestOriginRoute(
-          source.location,
-          target.location,
-          config ? 'above' : 'below',
-          pulse.kind === 'traces' ? 24 * props.scale : 0
+        const route = findRequestOriginTopologyPath(
+          props.topology,
+          source.id,
+          target.id,
+          config ? 'config_sync' : 'usage_sync'
         )
+        if (!route) return null
+        let path = ''
+        for (let index = 1; index < route.length; index++) {
+          const from = route[index - 1]
+          const to = route[index]
+          if (
+            from.locationMode === 'logical' ||
+            to.locationMode === 'logical' ||
+            !from.location ||
+            !to.location
+          ) {
+            return null
+          }
+          const segment = createRequestOriginRoute(
+            from.location,
+            to.location,
+            config ? 'above' : 'below',
+            pulse.kind === 'traces' ? 24 * props.scale : 0
+          )
+          if (!segment) continue
+          path += path ? segment.slice(segment.indexOf(' Q ')) : segment
+        }
         if (!path) return null
         return (
           <g

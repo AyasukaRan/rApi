@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -149,12 +151,19 @@ func syncSatelliteMode(ctx context.Context, mode string, reload bool, traceBatch
 	return count, err
 }
 
+func dedicatedTraceEndpoint() bool {
+	traceURL := strings.TrimSuffix(os.Getenv("SATELLITE_TRACE_SYNC_URL"), "/")
+	return traceURL != "" && !strings.EqualFold(traceURL, strings.TrimSuffix(os.Getenv("SATELLITE_SYNC_URL"), "/"))
+}
+
 func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceFIFO bool) (int, error) {
+	inboxEnabled := common.GetEnvOrDefaultBool("SATELLITE_TRACE_INBOX_ENABLED", false)
+	traceInbox := mode == SatelliteSyncModeTraces && inboxEnabled
 	request := SatelliteSyncRequest{Version: 1, Mode: mode}
 	var err error
 	switch mode {
 	case SatelliteSyncModeHeartbeat:
-		request.Instance, err = currentSystemInstanceInfo()
+		request.Instance, err = currentSatelliteNodeInfo(ctx)
 		if err == nil && request.Instance.Node.Name != common.SatelliteNodeID() {
 			return 0, ErrInvalidSatelliteInstance
 		}
@@ -170,6 +179,14 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 	case SatelliteSyncModeKeyUsage:
 		request.Events, err = model.PendingSatelliteLogEvents(ctx, 20, 1<<20, "key_usage")
 	case SatelliteSyncModeTraces:
+		if traceInbox {
+			batch, err := prepareTraceUpload(ctx, traceFIFO, nil)
+			if err != nil || len(batch.ids) == 0 {
+				return 0, err
+			}
+			recordSatelliteSyncProgress(mode, true, batch.started, 0, nil)
+			return batch.confirm(ctx, batch.send(ctx))
+		}
 		if traceFIFO {
 			request.Events, err = model.PendingSatelliteTraceEventsFIFO(ctx, 128, 2<<20)
 		} else {
@@ -213,64 +230,13 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 	if int64(len(body)) > SatelliteSyncBodyLimit {
 		return 0, errors.New("satellite sync batch exceeds the transfer limit")
 	}
-	nonceBytes := make([]byte, 24)
-	if _, err := rand.Read(nonceBytes); err != nil {
-		return 0, err
-	}
-	nonce := hex.EncodeToString(nonceBytes)
-	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
-	nodeID, secret := common.SatelliteNodeID(), os.Getenv("SATELLITE_SYNC_SECRET")
-	baseURL := os.Getenv("SATELLITE_SYNC_URL")
-	if mode == SatelliteSyncModeTraces {
-		if traceURL := os.Getenv("SATELLITE_TRACE_SYNC_URL"); traceURL != "" {
-			baseURL = traceURL
-		}
-	}
-	endpoint := strings.TrimSuffix(baseURL, "/") + SatelliteSyncPath
 	encodedBody, err := EncodeSatelliteSyncBody(body)
 	if err != nil {
 		return 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encodedBody))
+	responseBody, err := postSatelliteBatch(ctx, mode, body, encodedBody, false)
 	if err != nil {
 		return 0, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Content-Encoding", "gzip")
-	req.Header.Set("Accept-Encoding", "gzip")
-	req.Header.Set("X-Satellite-Node", nodeID)
-	req.Header.Set("X-Satellite-Time", timestamp)
-	req.Header.Set("X-Satellite-Nonce", nonce)
-	req.Header.Set("X-Satellite-Authorization", SatelliteSyncSignature(secret, "admission", nodeID, timestamp, nonce, nil))
-	req.Header.Set("X-Satellite-Signature", SatelliteSyncSignature(secret, "request", nodeID, timestamp, nonce, body))
-	client := &http.Client{Timeout: 50 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, errors.New("satellite primary connection failed")
-	}
-	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, SatelliteSyncBodyLimit+1))
-	if err != nil {
-		return 0, errors.New("satellite primary response could not be read")
-	}
-	if resp.StatusCode != http.StatusOK {
-		if mode == SatelliteSyncModeTraces && resp.StatusCode == http.StatusConflict {
-			// The primary may have rolled back or expired a previously confirmed
-			// chunk. Retain the queue and retry with complete inline bodies.
-			model.ResetSatelliteTraceWireCache()
-		}
-		return 0, fmt.Errorf("satellite primary returned HTTP %d", resp.StatusCode)
-	}
-	if int64(len(responseBody)) > SatelliteSyncBodyLimit {
-		return 0, errors.New("satellite primary response exceeds limit")
-	}
-	responseBody, err = DecodeSatelliteSyncBody(responseBody, resp.Header.Get("Content-Encoding"))
-	if err != nil {
-		return 0, err
-	}
-	expected := SatelliteSyncSignature(secret, "response", nodeID, timestamp, nonce, responseBody)
-	if !hmac.Equal([]byte(expected), []byte(resp.Header.Get("X-Satellite-Signature"))) {
-		return 0, errors.New("satellite primary response authentication failed")
 	}
 	var result SatelliteSyncResponse
 	if err := common.Unmarshal(responseBody, &result); err != nil {
@@ -279,7 +245,9 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 	if result.Version != 1 {
 		return 0, errors.New("unsupported satellite primary response")
 	}
-	model.SetSatelliteTraceWireCapability(result.TraceEncoding)
+	if !inboxEnabled {
+		model.SetSatelliteTraceWireCapability(result.TraceEncoding)
+	}
 	if mode == SatelliteSyncModeHeartbeat {
 		if result.Config != nil || len(result.Acknowledged) != 0 || len(result.DailyQuota) != 0 {
 			return 0, errors.New("unexpected satellite heartbeat response")
@@ -349,13 +317,15 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 		if err := model.LoadOptionsFromDatabase(); err != nil {
 			return 0, err
 		}
-		model.InitChannelCache()
-		model.RefreshPricing()
-		if err := model.PurgeSubscriptionPlanCache(); err != nil {
-			return 0, err
-		}
-		if err := authz.ReloadPolicy(); err != nil {
-			return 0, err
+		if common.AppComponent != common.ComponentSync {
+			model.InitChannelCache()
+			model.RefreshPricing()
+			if err := model.PurgeSubscriptionPlanCache(); err != nil {
+				return 0, err
+			}
+			if err := authz.ReloadPolicy(); err != nil {
+				return 0, err
+			}
 		}
 		satelliteLoadedConfigDigest = result.Config.Digest
 	}
@@ -366,14 +336,232 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 	return 0, nil
 }
 
+func postSatelliteBatch(ctx context.Context, mode string, body, encodedBody []byte, traceInbox bool) ([]byte, error) {
+	nonceBytes := make([]byte, 24)
+	if _, err := rand.Read(nonceBytes); err != nil {
+		return nil, err
+	}
+	nonce := hex.EncodeToString(nonceBytes)
+	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
+	nodeID, secret := common.SatelliteNodeID(), os.Getenv("SATELLITE_SYNC_SECRET")
+	baseURL := os.Getenv("SATELLITE_SYNC_URL")
+	if mode == SatelliteSyncModeTraces {
+		if traceURL := os.Getenv("SATELLITE_TRACE_SYNC_URL"); traceURL != "" {
+			baseURL = traceURL
+		}
+	}
+	endpoint := strings.TrimSuffix(baseURL, "/") + SatelliteSyncPath
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encodedBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("X-Satellite-Node", nodeID)
+	req.Header.Set("X-Satellite-Time", timestamp)
+	req.Header.Set("X-Satellite-Nonce", nonce)
+	admission, signature, response := "admission", "request", "response"
+	signedBody := body
+	responseLimit := SatelliteSyncBodyLimit
+	if traceInbox {
+		req.Header.Set("X-Satellite-Inbox", "1")
+		req.Header.Set("Accept-Encoding", "identity")
+		admission, signature, response = "trace-admission", "trace-gzip", "trace-receipt"
+		signedBody = encodedBody
+		responseLimit = 1024
+	}
+	req.Header.Set("X-Satellite-Authorization", SatelliteSyncSignature(secret, admission, nodeID, timestamp, nonce, nil))
+	req.Header.Set("X-Satellite-Signature", SatelliteSyncSignature(secret, signature, nodeID, timestamp, nonce, signedBody))
+	client := &http.Client{Timeout: 50 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, errors.New("satellite primary connection failed")
+	}
+	defer resp.Body.Close()
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
+	if err != nil {
+		return nil, errors.New("satellite primary response could not be read")
+	}
+	if resp.StatusCode != http.StatusOK {
+		if mode == SatelliteSyncModeTraces && !traceInbox && resp.StatusCode == http.StatusConflict {
+			// The primary may have rolled back or expired a previously confirmed
+			// chunk. Retain the queue and retry with complete inline bodies.
+			model.ResetSatelliteTraceWireCache()
+		}
+		return nil, fmt.Errorf("satellite primary returned HTTP %d", resp.StatusCode)
+	}
+	if int64(len(responseBody)) > responseLimit {
+		return nil, errors.New("satellite primary response exceeds limit")
+	}
+	if !traceInbox {
+		responseBody, err = DecodeSatelliteSyncBody(responseBody, resp.Header.Get("Content-Encoding"))
+		if err != nil {
+			return nil, err
+		}
+	}
+	expected := SatelliteSyncSignature(secret, response, nodeID, timestamp, nonce, responseBody)
+	if !hmac.Equal([]byte(expected), []byte(resp.Header.Get("X-Satellite-Signature"))) {
+		return nil, errors.New("satellite primary response authentication failed")
+	}
+	return responseBody, nil
+}
+
+type traceUpload struct {
+	started    time.Time
+	ids        []int64
+	compressed []byte
+	err        error
+}
+
+// Only one producer reads and compresses payloads. Uploads hold just the
+// compressed bytes and IDs while waiting for the remote disk receipt.
+func prepareTraceUpload(ctx context.Context, fifo bool, inFlight []int64) (traceUpload, error) {
+	batch := traceUpload{started: time.Now()}
+	if err := ValidateSatelliteSyncConfiguration(); err != nil {
+		return batch, err
+	}
+	if !dedicatedTraceEndpoint() {
+		return batch, errors.New("satellite trace inbox requires a dedicated trace endpoint")
+	}
+	model.SetSatelliteTraceWireCapability("")
+	events, err := model.PendingSatelliteTraceBatch(ctx, 8<<20, fifo, inFlight)
+	if err != nil || len(events) == 0 {
+		return batch, err
+	}
+	body, err := common.Marshal(SatelliteSyncRequest{Version: 1, Mode: SatelliteSyncModeTraces, Events: events})
+	if err != nil {
+		return batch, err
+	}
+	batch.compressed, err = EncodeSatelliteSyncBody(body)
+	if err != nil {
+		return batch, err
+	}
+	for i := range events {
+		batch.ids = append(batch.ids, events[i].ID)
+	}
+	return batch, nil
+}
+
+func (b traceUpload) send(ctx context.Context) error {
+	response, err := postSatelliteBatch(ctx, SatelliteSyncModeTraces, nil, b.compressed, true)
+	if err != nil {
+		return err
+	}
+	var receipt struct {
+		Version      int    `json:"version"`
+		StoredSHA256 string `json:"stored_sha256"`
+	}
+	if common.Unmarshal(response, &receipt) != nil || receipt.Version != 1 || receipt.StoredSHA256 != fmt.Sprintf("%x", sha256.Sum256(b.compressed)) {
+		return errors.New("invalid satellite trace inbox receipt")
+	}
+	return nil
+}
+
+// Serialize local commits with selection, even when receipts arrive out of order.
+func (b traceUpload) confirm(ctx context.Context, uploadErr error) (int, error) {
+	if uploadErr != nil {
+		return 0, uploadErr
+	}
+	if err := model.AcknowledgeSatelliteLogEvents(ctx, b.ids); err != nil {
+		return 0, err
+	}
+	recordSatelliteSyncTransfer(SatelliteSyncModeTraces, len(b.ids), int64(len(b.compressed)))
+	return len(b.ids), nil
+}
+
+// The database remains the sole outbox. On cancellation or process death all
+// unconfirmed IDs become eligible again, including batches already on the wire.
+func runTraceUploads(ctx context.Context) {
+	const parallel = 6
+	const mode = SatelliteSyncModeTraces
+	results := make(chan traceUpload, parallel)
+	reserved := make(map[int64]struct{})
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	pending, bytesInFlight, turn := 0, 0, 0
+	backoff := time.Second
+	var next time.Time
+	for ctx.Err() == nil {
+		var ready <-chan time.Time
+		if pending < parallel && bytesInFlight < 32<<20 {
+			ready = time.After(time.Until(next))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case batch := <-results:
+			pending--
+			bytesInFlight -= len(batch.compressed)
+			ackCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			count, err := batch.confirm(ackCtx, batch.err)
+			cancel()
+			for _, id := range batch.ids {
+				delete(reserved, id)
+			}
+			recordSatelliteSyncProgress(mode, false, batch.started, count, err)
+			if pending > 0 {
+				recordSatelliteSyncProgress(mode, true, time.Now(), 0, nil)
+			}
+			if err != nil && ctx.Err() == nil {
+				common.SysError("satellite traces synchronization failed: " + err.Error())
+				next = time.Now().Add(backoff)
+				backoff = min(30*time.Second, backoff*2)
+			} else {
+				backoff = time.Second
+			}
+		case <-ready:
+			prepareCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			batch, err := prepareTraceUpload(prepareCtx, turn == 7, slices.Collect(maps.Keys(reserved)))
+			cancel()
+			if err != nil {
+				recordSatelliteSyncProgress(mode, false, batch.started, 0, err)
+				common.SysError("satellite trace preparation failed: " + err.Error())
+				turn = (turn + 1) % 8
+				next = time.Now().Add(backoff)
+				backoff = min(30*time.Second, backoff*2)
+				continue
+			}
+			if len(batch.ids) == 0 {
+				next = time.Now().Add(time.Second)
+				if pending == 0 {
+					recordSatelliteSyncProgress(mode, false, batch.started, 0, nil)
+				}
+				continue
+			}
+			for _, id := range batch.ids {
+				reserved[id] = struct{}{}
+			}
+			pending++
+			bytesInFlight += len(batch.compressed)
+			turn = (turn + 1) % 8
+			next = batch.started.Add(250 * time.Millisecond)
+			recordSatelliteSyncProgress(mode, true, batch.started, 0, nil)
+			workers.Go(func() {
+				batch.err = batch.send(ctx)
+				results <- batch
+			})
+		}
+	}
+}
+
 func StartSatelliteSync(ctx context.Context) {
 	if !common.IsSatellite() {
 		return
 	}
 	for _, mode := range []string{SatelliteSyncModeConfig, SatelliteSyncModeLogs, SatelliteSyncModeTraces, SatelliteSyncModeHeartbeat, SatelliteSyncModeKeyUsage} {
-		go runSatelliteSyncWorker(ctx, mode)
+		if mode == SatelliteSyncModeTraces {
+			if !common.ComponentEnabled(common.ComponentTrace) {
+				continue
+			}
+		} else if !componentSyncLaneEnabled(mode) {
+			continue
+		}
+		startComponentWorker(func() { runSatelliteSyncWorker(ctx, mode) })
 	}
-	go runSatelliteCleanupWorker(ctx)
+	if componentSyncLaneEnabled(SatelliteSyncModeLogs) || common.ComponentEnabled(common.ComponentTrace) {
+		startComponentWorker(func() { runSatelliteCleanupWorker(ctx) })
+	}
 }
 
 // Delivery confirmation and local retention have separate workers. A locked
@@ -382,34 +570,43 @@ func runSatelliteCleanupWorker(ctx context.Context) {
 	cursor := ""
 	spoolCursor := ""
 	for ctx.Err() == nil {
-		batchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		next, _, err := model.CleanupAcknowledgedSatelliteLogs(batchCtx, cursor)
-		cancel()
-		if err != nil {
-			common.SysError("satellite acknowledged log cleanup deferred: " + err.Error())
-		} else {
-			cursor = next
-		}
-		bufferCtx, cancelBuffer := context.WithTimeout(ctx, 2*time.Second)
-		expired, bufferErr := model.CleanupExpiredSatelliteTraceBuffer(bufferCtx)
-		cancelBuffer()
-		if bufferErr != nil {
-			common.SysError("satellite request trace cleanup deferred: " + bufferErr.Error())
-		}
-		spoolCtx, cancelSpool := context.WithTimeout(ctx, 2*time.Second)
-		nextSpool, reclaimed, spoolErr := model.CleanupSatelliteTraceSpool(spoolCtx, spoolCursor)
-		cancelSpool()
-		if spoolErr != nil {
-			common.SysError("satellite trace spool cleanup deferred: " + spoolErr.Error())
-		} else {
-			spoolCursor = nextSpool
-		}
 		delay := 30 * time.Second
-		if err == nil && cursor != "" || bufferErr == nil && expired >= 256 || spoolErr == nil && (spoolCursor != "" || reclaimed >= 64) {
-			delay = 5 * time.Second
+		if componentSyncLaneEnabled(SatelliteSyncModeLogs) {
+			batchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			next, _, err := model.CleanupAcknowledgedSatelliteLogs(batchCtx, cursor)
+			cancel()
+			if err != nil {
+				common.SysError("satellite acknowledged log cleanup deferred: " + err.Error())
+			} else {
+				cursor = next
+				if cursor != "" {
+					delay = 5 * time.Second
+				}
+			}
 		}
-		if spoolErr == nil && reclaimed >= 64 {
-			delay = time.Second
+		if common.ComponentEnabled(common.ComponentTrace) {
+			bufferCtx, cancelBuffer := context.WithTimeout(ctx, 2*time.Second)
+			expired, bufferErr := model.CleanupExpiredSatelliteTraceBuffer(bufferCtx)
+			cancelBuffer()
+			if bufferErr != nil {
+				common.SysError("satellite request trace cleanup deferred: " + bufferErr.Error())
+			} else if expired >= 256 {
+				delay = 5 * time.Second
+			}
+			spoolCtx, cancelSpool := context.WithTimeout(ctx, 2*time.Second)
+			nextSpool, reclaimed, spoolErr := model.CleanupSatelliteTraceSpool(spoolCtx, spoolCursor)
+			cancelSpool()
+			if spoolErr != nil {
+				common.SysError("satellite trace spool cleanup deferred: " + spoolErr.Error())
+			} else {
+				spoolCursor = nextSpool
+				if spoolCursor != "" {
+					delay = 5 * time.Second
+				}
+				if reclaimed >= 64 {
+					delay = time.Second
+				}
+			}
 		}
 		if !waitSatelliteSync(ctx, delay) {
 			return
@@ -418,13 +615,17 @@ func runSatelliteCleanupWorker(ctx context.Context) {
 }
 
 func runSatelliteSyncWorker(ctx context.Context, mode string) {
+	if mode == SatelliteSyncModeTraces && common.GetEnvOrDefaultBool("SATELLITE_TRACE_INBOX_ENABLED", false) {
+		runTraceUploads(ctx)
+		return
+	}
 	backoff := time.Second
 	traceBatches := 0
 	for ctx.Err() == nil {
 		delay := time.Second
-		// Yield while model logs need more than one batch. A small live queue
-		// must not starve trace delivery under continuous request traffic.
-		if mode == SatelliteSyncModeTraces {
+		// Only shared transports must yield to model logs. A dedicated
+		// trace tunnel can keep draining during a control-plane backlog.
+		if mode == SatelliteSyncModeTraces && !dedicatedTraceEndpoint() {
 			pending, err := model.HasSatelliteModelLogBacklog(ctx)
 			if err != nil || pending {
 				recordSatelliteSyncProgress(mode, false, time.Now(), 0, err)

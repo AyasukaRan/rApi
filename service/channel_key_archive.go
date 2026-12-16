@@ -20,12 +20,19 @@ func keyUsageArchiveEnabled() bool {
 	return common.OptionMap["KeyUsageArchiveEnabled"] == "true"
 }
 
-func StartKeyUsageArchive(ctx context.Context) {
+func InitKeyUsageHistory() {
 	keyusage.SetHistoryStore(model.KeyUsageHistoryStore{})
+}
+
+func StartKeyUsageArchive(ctx context.Context) {
+	InitKeyUsageHistory()
+	if !componentSyncLaneEnabled("archive") {
+		return
+	}
 	if !common.IsMasterNode && !common.IsSatellite() {
 		return
 	}
-	go runKeyUsageArchiveWorker(ctx)
+	startComponentWorker(func() { runKeyUsageArchiveWorker(ctx) })
 }
 
 // ArchiveChannelKeyUsagePage copies one bounded page before requesting removal.

@@ -631,6 +631,120 @@ func TestRefreshReloginDisablesAndNotifies(t *testing.T) {
 	}
 }
 
+// Stopping jobs prevents admission, while already issued rotations finish their save.
+func TestJobsCredentialShutdown(t *testing.T) {
+	for _, mode := range []string{"scan", "cancelled caller"} {
+		t.Run(mode, func(t *testing.T) {
+			useProviderPluginDatabase(t)
+			entered, release := make(chan struct{}), make(chan struct{})
+			releaseHook := sync.OnceFunc(func() { close(release) })
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					close(entered)
+					<-release
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"access_token": "new-access", "refresh_token": "rotated", "expires_in": 3600, "account": "keep"})
+			}))
+			defer server.Close()
+			defer releaseHook()
+			registerProviderPlugin(t, "jobs-refresh", "redirect")
+			now := time.Now()
+			first := createProviderChannel(t, "jobs-refresh", server.URL, expiringLine(t, "jobs-refresh", "first", "own-account", now.Unix()), false)
+			second := createProviderChannel(t, "jobs-refresh", server.URL, expiringLine(t, "jobs-refresh", "second", "other-account", now.Unix()), false)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				if mode == "scan" {
+					RefreshExpiringPluginCredentialsContext(ctx, now)
+					done <- nil
+					return
+				}
+				_, err := RefreshPluginCredential(ctx, first.Id, 0, first.Key)
+				done <- err
+			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("rotation did not start")
+			}
+			cancel()
+			if mode == "cancelled caller" {
+				require.ErrorIs(t, <-done, context.Canceled)
+				waitCtx, stopWait := context.WithTimeout(context.Background(), 20*time.Millisecond)
+				defer stopWait()
+				require.ErrorIs(t, WaitComponentWorkers(waitCtx), context.DeadlineExceeded, "shutdown must wait for the rotation save")
+				_, err := RefreshPluginCredential(ctx, second.Id, 0, second.Key)
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			releaseHook()
+			if mode == "scan" {
+				require.NoError(t, <-done)
+			}
+			waitCtx, stopWait := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stopWait()
+			require.NoError(t, WaitComponentWorkers(waitCtx))
+			assert.EqualValues(t, 1, calls.Load(), "no next credential starts after cancellation")
+			saved := storedCredential(t, first.Id, 0)
+			assert.JSONEq(t, `{"access":"new-access","refresh":"rotated"}`, string(saved.Data))
+			assert.Equal(t, "own-account", saved.AccountID)
+			assert.Equal(t, second.Key, storedChannel(t, second.Id).Key)
+		})
+	}
+}
+
+func TestJobsScheduledShutdownDrainsCommit(t *testing.T) {
+	useNodeSync(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	releaseHook := sync.OnceFunc(func() { close(release) })
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		writeJSON(w, http.StatusOK, map[string]any{})
+	}))
+	defer server.Close()
+	defer releaseHook()
+	plugin := registerScheduledPlugin(t, `export function scheduled(ctx) { utils.fetch({url: ctx.baseUrl}); return {keyStatus: "enabled"}; }`)
+	channel := createProviderChannel(t, plugin.Meta.Key, server.URL, "own-key", false)
+	require.True(t, model.UpdateChannelStatus(channel.Id, channel.Key, common.ChannelStatusAutoDisabled, "quota"))
+	channel = storedChannel(t, channel.Id)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	scheduler := &pluginScheduler{}
+	scheduler.setContext(ctx)
+	now := time.Now()
+	scheduler.scan([]*model.Channel{channel}, now)
+	scheduler.scan([]*model.Channel{channel}, now.Add(11*time.Minute))
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduled hook did not start")
+	}
+	cancel()
+	stopped := make(chan struct{})
+	go func() { scheduler.stopAndWait(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("shutdown returned before the hook committed")
+	case <-time.After(20 * time.Millisecond):
+	}
+	releaseHook()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduled worker did not exit")
+	}
+	assert.Equal(t, common.ChannelStatusEnabled, storedChannel(t, channel.Id).Status)
+	scheduler.scan([]*model.Channel{channel}, now.Add(time.Hour))
+	scheduler.disabled(channel, channel.Key, now.Add(time.Hour))
+	scheduler.workers.Wait()
+	assert.EqualValues(t, 1, calls.Load(), "stopped scheduler must not admit timer or disable work")
+}
+
 func TestBackgroundScanRefreshesOnlyWhatExpiresSoon(t *testing.T) {
 	useProviderPluginDatabase(t)
 	server := newFakeAuthServer(t)

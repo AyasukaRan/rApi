@@ -116,6 +116,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 
 	var relayInfo *relaycommon.RelayInfo
+	defer func() { service.ReleaseRealtimeOwner(relayInfo) }()
 	var finishMetadata func()
 	var ingressRecord []relaycommon.RequestPluginRecord
 	// Registered first so that it runs last: the request plugins' report

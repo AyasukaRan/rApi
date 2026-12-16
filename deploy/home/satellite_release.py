@@ -14,7 +14,7 @@ import time
 import urllib.parse
 
 import edge_switch
-from rolling_release import check, command, drain_dashboard_streams, environment, inspect, json_bytes, observability_environment, private_write, read_json
+from rolling_release import WRITE_FAILURES, check, command, drain_dashboard_streams, environment, inspect, json_bytes, observability_environment, private_write, read_json
 
 PROJECT = Path('/data/new-api-us2')
 CADDY = 'new-api-us2-caddy'
@@ -29,9 +29,6 @@ ACTIVE = ROLLOUT / 'active-blue'
 REGISTRY = PROJECT / 'rollout/active.json'
 TRACE_SPOOL_LATCH = PROJECT / 'rollout/trace-spool.json'
 STDOUT_ONLY_CMD = ['--log-dir=']
-WRITE_FAILURES = ('pending quota updates did not finish', 'request trace writes did not finish',
-                  'failed to persist performance metrics during shutdown',
-                  'server forced to shutdown', '服务未能正常关闭，已强制退出')
 
 
 def caddy_config():

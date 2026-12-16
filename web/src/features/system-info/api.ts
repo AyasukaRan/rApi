@@ -26,6 +26,7 @@ import type {
   SystemInstanceDeleteResponse,
   SystemInstanceListResponse,
   SystemTaskHistoryDeleteResponse,
+  WebRelease,
 } from './types'
 
 /** Each sync topic and whether every node has loaded its latest change. */
@@ -49,6 +50,46 @@ export async function listSystemInstances() {
     '/api/system-info/instances'
   )
   return res.data
+}
+
+// The static release belongs to this browser origin, even when the management
+// API is hosted elsewhere. Older sites may answer with their SPA's index.html.
+export async function getWebRelease(
+  signal: AbortSignal
+): Promise<WebRelease | null> {
+  const response = await fetch('/__web/version.json', {
+    cache: 'no-store',
+    credentials: 'omit',
+    signal,
+  })
+  if (
+    !response.ok ||
+    !response.headers.get('content-type')?.includes('application/json')
+  ) {
+    return null
+  }
+  const release = await response.json()
+  if (
+    release?.success !== true ||
+    typeof release.data?.version !== 'string' ||
+    !release.data.version.trim()
+  ) {
+    return null
+  }
+  const publishedAt = release.data.published_at
+  return {
+    version: release.data.version,
+    previous_version:
+      typeof release.data.previous_version === 'string'
+        ? release.data.previous_version
+        : undefined,
+    published_at:
+      Number.isSafeInteger(publishedAt) &&
+      publishedAt > 0 &&
+      Number.isFinite(new Date(publishedAt * 1000).getTime())
+        ? publishedAt
+        : undefined,
+  }
 }
 
 export async function deleteStaleSystemInstances() {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -127,6 +128,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var streamFunctionCallNames []string
 	var upstreamFailure *types.NewAPIError
 	var vendorUsage *dto.Usage
+	var vendorUsageVerified, failureUsageVerified bool
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if lastStreamData != "" && !lastStreamDataSent {
@@ -144,10 +146,15 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 			lastStreamData = data
 			lastStreamDataSent = false
+			decodedData := data
+			if cleaned := deepSeekChatDecodeBody(info, common.StringToByteSlice(data)); len(cleaned) != len(data) {
+				decodedData = string(cleaned)
+			}
 			info.ApplyVendorToolUsage(common.StringToByteSlice(data))
 			if info.VendorToolUsage != nil {
 				if measured := vendorBilledChatUsage(info, common.StringToByteSlice(data)); measured != nil {
 					vendorUsage = measured
+					vendorUsageVerified = info.ChannelType == constant.ChannelTypeDeepSeek && service.DeepSeekUpstreamTokenUsageVerified(common.StringToByteSlice(data))
 				}
 				var errorResponse struct {
 					Error any `json:"error"`
@@ -156,6 +163,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 					if upstreamError := dto.GetOpenAIError(errorResponse.Error); upstreamError != nil && upstreamError.Type != "" {
 						upstreamFailure = types.WithOpenAIError(*upstreamError, http.StatusInternalServerError)
 						usage = vendorBilledChatUsage(info, common.StringToByteSlice(data))
+						failureUsageVerified = info.ChannelType == constant.ChannelTypeDeepSeek && service.DeepSeekUpstreamTokenUsageVerified(common.StringToByteSlice(data))
 						if usage != nil {
 							applyUsagePostProcessing(info, usage, common.StringToByteSlice(data))
 						}
@@ -164,8 +172,8 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 					}
 				}
 			}
-			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
-			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
+			observeStreamChoices(info, decodedData, seenStreamToolCalls, &streamFunctionCallNames)
+			if err := processTokenData(info, decodedData, &responseTextBuilder, &toolCount); err != nil {
 				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
 				sr.Error(err)
 			}
@@ -187,12 +195,16 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	if upstreamFailure != nil {
 		// The controller emits the error once. Do not synthesize a successful
 		// terminal or estimate usage for a vendor failure without a bill.
-		return usage, upstreamFailure
+		return deepSeekChatAccountingUsage(c, info, usage, failureUsageVerified), upstreamFailure
 	}
 
 	// 处理最后的响应
 	shouldSendLastResp := true
-	if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
+	lastDecodeData := lastStreamData
+	if cleaned := deepSeekChatDecodeBody(info, common.StringToByteSlice(lastStreamData)); len(cleaned) != len(lastStreamData) {
+		lastDecodeData = string(cleaned)
+	}
+	if err := handleLastResponse(lastDecodeData, &responseId, &createAt, &systemFingerprint, &model, &usage,
 		&containStreamUsage, info, &shouldSendLastResp); err != nil {
 		logger.LogError(c, common.LogText("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
 	}
@@ -204,7 +216,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		var streamResp struct {
 			Usage *dto.Usage `json:"usage"`
 		}
-		err := common.Unmarshal([]byte(secondLastStreamData), &streamResp)
+		err := common.Unmarshal(deepSeekChatDecodeBody(info, common.StringToByteSlice(secondLastStreamData)), &streamResp)
 		if err == nil && streamResp.Usage != nil &&
 			streamResp.Usage.PromptTokens > 0 &&
 			(streamResp.Usage.CompletionTokens > 0 || streamResp.Usage.TotalTokens > 0) {
@@ -222,6 +234,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	if vendorUsage != nil {
 		usage, containStreamUsage = vendorUsage, true
+	}
+	usageVerified := vendorUsageVerified
+	if vendorUsage == nil {
+		usageVerified = info.ChannelType == constant.ChannelTypeDeepSeek && containStreamUsage && service.DeepSeekUpstreamTokenUsageVerified(common.StringToByteSlice(usageFrame))
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
@@ -259,7 +275,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
 
-	return usage, nil
+	return deepSeekChatAccountingUsage(c, info, usage, usageVerified), nil
 }
 
 // observeStreamChoices collects billable function call names and records the
@@ -342,7 +358,7 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		}
 	}
 
-	err = common.Unmarshal(responseBody, &simpleResponse)
+	err = common.Unmarshal(deepSeekChatDecodeBody(info, responseBody), &simpleResponse)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
@@ -358,7 +374,8 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 				info.StreamStatus.MarkFailed(string(upstreamFailure.GetErrorCode()), oaiError.Type, upstreamFailure.StatusCode)
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, upstreamFailure)
 			}
-			return usage, upstreamFailure
+			verified := info.ChannelType == constant.ChannelTypeDeepSeek && service.DeepSeekUpstreamTokenUsageVerified(responseBody)
+			return deepSeekChatAccountingUsage(c, info, usage, verified), upstreamFailure
 		}
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
@@ -403,8 +420,9 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	}
 
 	applyUsagePostProcessing(info, &simpleResponse.Usage, responseBody)
+	usageVerified := info.ChannelType == constant.ChannelTypeDeepSeek && !usageModified && service.DeepSeekUpstreamTokenUsageVerified(responseBody)
 	if info.ChannelType == constant.ChannelTypeDeepSeek && !usageModified {
-		c.Set("upstream_usage_verified", service.DeepSeekUpstreamTokenUsageVerified(responseBody))
+		c.Set("upstream_usage_verified", usageVerified)
 	}
 
 	switch info.RelayFormat {
@@ -420,7 +438,15 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 			}
 		}
 		if forceFormat {
-			responseBody, err = common.Marshal(simpleResponse)
+			if info.ChannelType == constant.ChannelTypeDeepSeek {
+				// The shared non-streaming DTO omits DeepSeek's backend fingerprint.
+				responseBody, err = common.Marshal(struct {
+					*dto.OpenAITextResponse
+					SystemFingerprint common.RawMessage `json:"system_fingerprint,omitempty"`
+				}{&simpleResponse, common.RawMessage(ojson.GetBytes(responseBody, "system_fingerprint").Raw)})
+			} else {
+				responseBody, err = common.Marshal(simpleResponse)
+			}
 			if err != nil {
 				return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 			}
@@ -451,14 +477,55 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
-	return &simpleResponse.Usage, nil
+	return deepSeekChatAccountingUsage(c, info, &simpleResponse.Usage, usageVerified), nil
+}
+
+// Only the accounting copy receives a host-created snapshot. The bytes already
+// sent to the client keep their original provider representation.
+func deepSeekChatAccountingUsage(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage, verified bool) *dto.Usage {
+	if info.ChannelType != constant.ChannelTypeDeepSeek || usage == nil {
+		return usage
+	}
+	accounting := *usage
+	accounting.BillingUsage = nil // Never trust a sidecar supplied on the wire.
+	if !verified || common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens) {
+		return &accounting
+	}
+	if accounting.UsageSemantic != "" && accounting.UsageSemantic != dto.BillingUsageSemanticOpenAI ||
+		accounting.ClaudeCacheCreation5mTokens != 0 || accounting.ClaudeCacheCreation1hTokens != 0 {
+		return &accounting
+	}
+	facts := accounting
+	facts.Cost, facts.ServerToolUse = nil, nil
+	facts.UsageSource, facts.UsageSemantic = "", ""
+	snapshot := dto.NewOpenAIChatBillingUsage(&facts)
+	canonical, ok := snapshot.CanonicalUsage()
+	// Adding provenance must not reinterpret an old alias or conflicting token
+	// detail and thereby change this request's existing price calculation.
+	if ok && canonical.PromptTokens == accounting.PromptTokens && canonical.CompletionTokens == accounting.CompletionTokens &&
+		reflect.DeepEqual(canonical.PromptTokensDetails, accounting.PromptTokensDetails) &&
+		reflect.DeepEqual(canonical.CompletionTokenDetails, accounting.CompletionTokenDetails) {
+		accounting.BillingUsage = snapshot
+	}
+	return &accounting
+}
+
+// Discard a provider-supplied sidecar only for internal decoding. In particular,
+// a malformed sidecar cannot hide otherwise valid native DeepSeek counters.
+func deepSeekChatDecodeBody(info *relaycommon.RelayInfo, body []byte) []byte {
+	if info.ChannelType == constant.ChannelTypeDeepSeek && ojson.GetBytes(body, "usage.billing_usage").Exists() {
+		if cleaned, err := ojson.DeleteBytes(body, "usage.billing_usage"); err == nil {
+			return cleaned
+		}
+	}
+	return body
 }
 
 // vendorBilledChatUsage accepts an actual vendor failure bill, including a
 // tool-only bill. Missing/invalid usage must not turn an error into estimated
 // token consumption.
 func vendorBilledChatUsage(info *relaycommon.RelayInfo, body []byte) *dto.Usage {
-	raw := ojson.GetBytes(body, "usage")
+	raw := ojson.GetBytes(deepSeekChatDecodeBody(info, body), "usage")
 	if !raw.IsObject() {
 		return nil
 	}

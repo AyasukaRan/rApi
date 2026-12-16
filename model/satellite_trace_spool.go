@@ -19,7 +19,11 @@ import (
 	"github.com/QuantumNous/new-api/common"
 )
 
-const satelliteTraceSpoolEncoding = "spool_v1"
+const (
+	satelliteTraceSpoolEncoding = "spool_v1"
+	satelliteTraceSpoolMaxBytes = 48 << 30
+	satelliteTraceSpoolMaxFiles = 524288
+)
 
 var satelliteTraceSpoolDiskSpace = getSatelliteTraceSpoolDiskSpace
 var errSatelliteTraceSpoolCapacity = errors.New("satellite trace spool capacity reached")
@@ -115,8 +119,8 @@ func scanSatelliteTraceSpoolUsage(root *os.Root) (*satelliteTraceSpoolUsage, err
 			if err != nil || !info.Mode().IsRegular() || info.Size() < 0 {
 				return nil, errors.New("satellite trace spool contains an invalid file")
 			}
-			if len(usage.files) >= 65536 || info.Size() > (8<<30)-usage.bytes {
-				return nil, errors.New("satellite trace spool capacity reached")
+			if len(usage.files) >= satelliteTraceSpoolMaxFiles || info.Size() > satelliteTraceSpoolMaxBytes-usage.bytes {
+				return nil, errSatelliteTraceSpoolCapacity
 			}
 			usage.files[entry.Name()] = info.Size()
 			usage.bytes += info.Size()
@@ -240,8 +244,8 @@ func storeSatelliteTraceSpool(body string, register func(string) error) (string,
 		maximum int64
 		value   *int64
 	}{
-		{"SATELLITE_TRACE_SPOOL_MAX_BYTES", 8 << 30, &maxBytes},
-		{"SATELLITE_TRACE_SPOOL_MAX_FILES", 65536, &maxFiles},
+		{"SATELLITE_TRACE_SPOOL_MAX_BYTES", satelliteTraceSpoolMaxBytes, &maxBytes},
+		{"SATELLITE_TRACE_SPOOL_MAX_FILES", satelliteTraceSpoolMaxFiles, &maxFiles},
 	} {
 		if value := strings.TrimSpace(os.Getenv(limit.name)); value != "" {
 			parsed, err := strconv.ParseInt(value, 10, 64)
@@ -445,40 +449,56 @@ func listSatelliteTraceSpoolFilesLocked(afterID string, limit int) ([]satelliteT
 	if err != nil {
 		return nil, err
 	}
-	dir, err := os.Open(directory)
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return nil, errors.New("satellite trace spool directory cannot be opened")
+	}
+	defer root.Close()
+	dir, err := root.Open(".")
 	if err != nil {
 		return nil, errors.New("satellite trace spool directory cannot be opened")
 	}
 	defer dir.Close()
-	files := make([]satelliteTraceSpoolFile, 0, limit+1)
-	for {
-		entries, readErr := dir.ReadDir(256)
-		for _, entry := range entries {
-			if !strings.HasSuffix(entry.Name(), ".gz") && !strings.HasSuffix(entry.Name(), ".tmp") {
-				continue
-			}
-			id, temporary := strings.TrimSuffix(entry.Name(), ".gz"), false
-			if strings.HasSuffix(entry.Name(), ".tmp") {
-				id, temporary = strings.TrimSuffix(entry.Name(), ".tmp"), true
-			}
-			if !satelliteTraceSpoolValidID(id) || id <= afterID {
-				continue
-			}
-			info, err := entry.Info()
-			if err != nil || !info.Mode().IsRegular() {
-				return nil, errors.New("satellite trace spool file metadata is invalid")
-			}
-			files = append(files, satelliteTraceSpoolFile{ID: id, Size: info.Size(), ModTime: info.ModTime().Unix(), Temporary: temporary})
-			slices.SortFunc(files, func(a, b satelliteTraceSpoolFile) int { return strings.Compare(a.ID, b.ID) })
-			if len(files) > limit {
-				files = files[:limit]
-			}
+
+	// Select the page before reading metadata. A stat and sort per directory
+	// entry would hold the publishers' lock for seconds on a large backlog.
+	names := make([]string, 0, limit+1)
+	consider := func(name string) {
+		if len(names) == limit && name >= names[limit-1] {
+			return
 		}
-		if errors.Is(readErr, io.EOF) {
-			return files, nil
+		if len(name) < 64 || name[:64] <= afterID || (name[64:] != ".gz" && name[64:] != ".tmp") || !satelliteTraceSpoolValidID(name[:64]) {
+			return
 		}
-		if readErr != nil {
-			return nil, errors.New("satellite trace spool directory cannot be read")
+		index, _ := slices.BinarySearch(names, name)
+		names = slices.Insert(names, index, name)
+		if len(names) > limit {
+			names = names[:limit]
 		}
 	}
+	if !visitSatelliteTraceSpoolIndex(root, dir, consider) {
+		for {
+			entries, readErr := dir.Readdirnames(256)
+			for _, name := range entries {
+				consider(name)
+			}
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			if readErr != nil {
+				return nil, errors.New("satellite trace spool directory cannot be read")
+			}
+		}
+	}
+	files := make([]satelliteTraceSpoolFile, 0, len(names))
+	for _, name := range names {
+		info, err := root.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() {
+			return nil, errors.New("satellite trace spool file metadata is invalid")
+		}
+		files = append(files, satelliteTraceSpoolFile{
+			ID: name[:64], Size: info.Size(), ModTime: info.ModTime().Unix(), Temporary: name[64:] == ".tmp",
+		})
+	}
+	return files, nil
 }

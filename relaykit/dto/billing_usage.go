@@ -3,6 +3,8 @@ package dto
 import (
 	"bytes"
 	"strings"
+
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 )
 
 const (
@@ -17,6 +19,7 @@ const (
 )
 
 type BillingUsage struct {
+	locallyConstructed  bool
 	Source              string               `json:"source,omitempty"`
 	Semantic            string               `json:"semantic,omitempty"`
 	Estimated           bool                 `json:"estimated,omitempty"`
@@ -25,14 +28,29 @@ type BillingUsage struct {
 	GeminiUsageMetadata *GeminiUsageMetadata `json:"gemini_usage_metadata,omitempty"`
 }
 
+// IsLocallyConstructed identifies a host-created snapshot, not a source name
+// asserted by JSON. Callers must still validate its quantities and Estimated.
+func (usage *BillingUsage) IsLocallyConstructed() bool {
+	return usage != nil && usage.locallyConstructed
+}
+
+func (usage *BillingUsage) UnmarshalJSON(data []byte) error {
+	// Preserve ordinary partial-update decoding, but never a prior local trust
+	// bit when the same object is reused for an external payload.
+	usage.locallyConstructed = false
+	type wireBillingUsage BillingUsage
+	return kitutil.Unmarshal(data, (*wireBillingUsage)(usage))
+}
+
 func NewClaudeMessagesBillingUsage(usage *ClaudeUsage) *BillingUsage {
 	if !HasClaudeUsageTokens(usage) {
 		return nil
 	}
 	return &BillingUsage{
-		Source:      BillingUsageSourceClaudeMessages,
-		Semantic:    BillingUsageSemanticAnthropic,
-		ClaudeUsage: cloneClaudeUsage(usage),
+		locallyConstructed: true,
+		Source:             BillingUsageSourceClaudeMessages,
+		Semantic:           BillingUsageSemanticAnthropic,
+		ClaudeUsage:        cloneClaudeUsage(usage),
 	}
 }
 
@@ -71,9 +89,10 @@ func newOpenAIBillingUsage(source string, usage *Usage) *BillingUsage {
 		return nil
 	}
 	return &BillingUsage{
-		Source:      source,
-		Semantic:    BillingUsageSemanticOpenAI,
-		OpenAIUsage: cloneOpenAIUsage(usage),
+		locallyConstructed: true,
+		Source:             source,
+		Semantic:           BillingUsageSemanticOpenAI,
+		OpenAIUsage:        cloneOpenAIUsage(usage),
 	}
 }
 
@@ -208,6 +227,7 @@ func CloneBillingUsageWithEstimatedCompletion(usage *BillingUsage, completionTok
 	}
 	if updated {
 		clone.Estimated = true
+		clone.locallyConstructed = false
 	}
 	return clone
 }
@@ -218,6 +238,7 @@ func newGeminiChatBillingUsage(metadata *GeminiUsageMetadata, estimated bool) *B
 	}
 	usageMetadata := cloneGeminiUsageMetadata(*metadata)
 	return &BillingUsage{
+		locallyConstructed:  !estimated,
 		Source:              BillingUsageSourceGeminiChat,
 		Semantic:            BillingUsageSemanticGemini,
 		Estimated:           estimated,
@@ -396,9 +417,21 @@ func cloneOpenAIUsage(usage *Usage) *Usage {
 	clone.ServerToolUse = bytes.Clone(usage.ServerToolUse)
 	clone.BillingUsage = nil
 	clone.PromptTokensDetails = usage.PromptTokensDetails.Clone()
+	if usage.CompletionTokenDetails.SafetyTokens != nil {
+		value := *usage.CompletionTokenDetails.SafetyTokens
+		clone.CompletionTokenDetails.SafetyTokens = &value
+	}
 	if usage.InputTokensDetails != nil {
 		inputTokensDetails := usage.InputTokensDetails.Clone()
 		clone.InputTokensDetails = &inputTokensDetails
+	}
+	if usage.OutputTokensDetails != nil {
+		details := *usage.OutputTokensDetails
+		if details.SafetyTokens != nil {
+			value := *details.SafetyTokens
+			details.SafetyTokens = &value
+		}
+		clone.OutputTokensDetails = &details
 	}
 	return &clone
 }

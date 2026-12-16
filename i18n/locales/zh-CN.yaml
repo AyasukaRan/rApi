@@ -44,6 +44,8 @@ relay.task_price_not_configured: "模型 {{.Model}} 没有插件 {{.Plugin}} 的
 relay.task_channel_disabled: "该任务所属渠道已被禁用"
 relay.group_saturated: "当前分组负载已饱和，请稍后再试，或升级账户以提升服务质量。"
 relay.group_upstream_saturated: "当前分组上游负载已饱和，请稍后再试"
+relay.realtime_billing_unavailable_retry: "当前额度或账户状态不允许开始这条响应，请检查后重试。"
+relay.realtime_billing_pending_retry: "上一条响应仍在结算中，请在同步完成后重试这条响应。"
 relay.retry_get_channel_failed: "获取分组 {{.Group}} 下模型 {{.Model}} 的可用渠道失败（retry）: {{.Error}}"
 relay.retry_no_available_channel: "分组 {{.Group}} 下模型 {{.Model}} 的可用渠道不存在（retry）"
 relay.access_token_unsupported: "暂不支持使用 access token"

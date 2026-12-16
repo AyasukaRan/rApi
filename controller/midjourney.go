@@ -47,10 +47,12 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 	taskChannelM := make(map[int][]string)
 	taskM := make(map[string]*model.Midjourney)
 	nullTaskIds := make([]int, 0)
+	var nullTasks []*model.Midjourney
 	for _, task := range tasks {
 		if task.MjId == "" {
 			// 统计失败的未完成任务
 			nullTaskIds = append(nullTaskIds, task.Id)
+			nullTasks = append(nullTasks, task)
 			continue
 		}
 		taskM[task.MjId] = task
@@ -58,14 +60,10 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 	}
 	if len(nullTaskIds) > 0 {
 		summary.NullTasksFailed = len(nullTaskIds)
-		err := model.MjBulkUpdateByTaskIds(nullTaskIds, map[string]any{
-			"status":   "FAILURE",
-			"progress": "100%",
-		})
-		if err != nil {
-			logger.LogError(ctx, common.LogText("Fix null mj_id task error: %v", err))
-		} else {
-			logger.LogInfo(ctx, common.LogText("Fix null mj_id task success: %v", nullTaskIds))
+		for _, task := range nullTasks {
+			if _, err := service.CommitMidjourneyTaskUpdate(ctx, task, task.Status, true); err != nil {
+				logger.LogError(ctx, common.LogText("Fix null mj_id task error: %v", err))
+			}
 		}
 	}
 	if len(taskChannelM) == 0 {
@@ -90,13 +88,15 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 		midjourneyChannel, err := model.CacheGetChannel(channelId)
 		if err != nil {
 			logger.LogError(ctx, common.LogText("CacheGetChannel: %v", err))
-			err := model.MjBulkUpdate(taskIds, map[string]any{
-				"fail_reason": "Failed to get the channel information. Please contact the administrator",
-				"status":      "FAILURE",
-				"progress":    "100%",
-			})
-			if err != nil {
-				logger.LogInfo(ctx, common.LogText("UpdateMidjourneyTask error: %v", err))
+			for _, id := range taskIds {
+				task := taskM[id]
+				if task == nil {
+					continue
+				}
+				task.FailReason = "Failed to get the channel information. Please contact the administrator"
+				if _, err := service.CommitMidjourneyTaskUpdate(ctx, task, task.Status, true); err != nil {
+					logger.LogInfo(ctx, common.LogText("UpdateMidjourneyTask error: %v", err))
+				}
 			}
 			continue
 		}
@@ -201,19 +201,16 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 				task.VideoUrls = "" // 空值时清空字段
 			}
 
-			shouldReturnQuota := false
+			failed := false
 			if (task.Progress != "100%" && responseItem.FailReason != "") || (task.Progress == "100%" && task.Status == "FAILURE") {
 				logger.LogInfo(ctx, common.LogText("%s failed: %s", task.MjId, task.FailReason))
 				task.Progress = "100%"
-				if task.Quota != 0 {
-					shouldReturnQuota = true
-				}
+				failed = true
 			}
-			won, err := task.UpdateWithStatus(preStatus)
+			_, err := service.CommitMidjourneyTaskUpdate(ctx, task, preStatus, failed)
 			if err != nil {
 				logger.LogError(ctx, common.LogText("UpdateMidjourneyTask task error: %s", err.Error()))
-			} else if won && shouldReturnQuota {
-				service.RefundMidjourneyQuota(ctx, task, "Composition failed")
+
 			}
 		}
 	}

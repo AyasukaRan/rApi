@@ -110,7 +110,7 @@ async function renderMobileFilter(width = 390) {
       <RouterProvider router={router} />
     </QueryClientProvider>
   )
-  await screen.findByRole('button', { name: 'Filter' })
+  await screen.findByRole('button', { name: /^\d{4}-\d{2}/ })
   return router
 }
 afterEach(async () => {
@@ -149,6 +149,48 @@ it.each([390, 932])(
         endTime: new Date('2026-09-08T17:45').getTime(),
       })
     )
+  }
+)
+
+it.each([390, 1440])(
+  'applies yesterday as a fixed calendar day on a %ipx screen and restores live mode on Today',
+  async (width) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const now = new Date(2027, 0, 1, 9, 15)
+    vi.setSystemTime(now)
+    const router = await renderMobileFilter(width)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: /^2027/ }))
+    await user.click(screen.getByRole('button', { name: 'Yesterday' }))
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        page: 1,
+        group: 'default',
+        result: 'success',
+        startTime: new Date(2026, 11, 31).getTime(),
+        endTime: new Date(2026, 11, 31, 23, 59, 59, 999).getTime(),
+      })
+    )
+    expect(router.state.location.search).not.toHaveProperty('timeRange')
+    expect(screen.getByRole('button', { name: 'Auto refresh' })).toBeDisabled()
+    const trigger = screen.getByRole('button', {
+      name: '2026-12-31 00:00:00 ~ 2026-12-31 23:59:59',
+    })
+    expect(trigger).toHaveTextContent('Yesterday')
+    await user.click(trigger)
+    expect(screen.getByRole('button', { name: 'Yesterday' })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    )
+    await user.click(screen.getByRole('button', { name: 'Today' }))
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        timeRange: 'today',
+        startTime: new Date(2027, 0, 1).getTime(),
+        endTime: now.getTime(),
+      })
+    )
+    expect(screen.getByRole('button', { name: 'Auto refresh' })).toBeEnabled()
   }
 )
 
@@ -352,6 +394,7 @@ it('collapses only date and statistics while keeping the right-hand quick action
       .getByRole('button', { name: /^\d{4}-\d{2}/ })
       .getAttribute('aria-label') ?? ''
   expect(await screen.findByText('Usage')).toBeVisible()
+  expect(screen.getByRole('group', { name: 'Cache TPM' })).toBeVisible()
   await user.click(screen.getByRole('button', { name: 'Collapse' }))
   expect(screen.getByRole('button', { name: 'Expand' })).toHaveAttribute(
     'aria-expanded',
@@ -359,6 +402,9 @@ it('collapses only date and statistics while keeping the right-hand quick action
   )
   expect(screen.queryByRole('button', { name: date })).not.toBeInTheDocument()
   expect(screen.queryByText('Usage')).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('group', { name: 'Cache TPM' })
+  ).not.toBeInTheDocument()
   const actions = screen.getByRole('group', { name: 'Actions' })
   for (const name of [
     'Hide',
@@ -379,6 +425,7 @@ it('collapses only date and statistics while keeping the right-hand quick action
   )
   expect(screen.getByRole('button', { name: date })).toBeVisible()
   expect(await screen.findByText('Usage')).toBeVisible()
+  expect(screen.getByRole('group', { name: 'Cache TPM' })).toBeVisible()
 })
 
 it.each([

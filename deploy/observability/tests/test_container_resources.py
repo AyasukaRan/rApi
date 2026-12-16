@@ -23,6 +23,64 @@ SAMPLE = {'usage_usec': 1000000, 'monotonic': 10, 'memory_current_bytes': 100, '
 
 
 class ContainerResourceTests(unittest.TestCase):
+    def test_home_scope_covers_all_project_components_and_keeps_complete_samples(self):
+        root = Path(__file__).parents[1]
+        config = json.loads((root / 'container-resources-home.json').read_text())
+        inventory = json.loads((Path(__file__).parent / 'home_inventory_20261211.json').read_text())
+        selected = collector.select_containers(inventory, config['services'])
+        names = {item['container'] for item in selected}
+        visitors = {
+            'new-api-native-metrics-frp', 'new-api-la-metrics-prometheus',
+            'new-api-us2b-metrics-native', 'new-api-us2b-metrics-prometheus',
+        }
+        self.assertEqual(len(selected), 28)
+        expected_names = {item['Name'].removeprefix('/') for item in inventory} - {'unrelated-web'}
+        self.assertEqual(names, expected_names)
+        self.assertTrue(visitors.issubset(names))
+        self.assertFalse({'new-api-ran-metrics-tunnel', 'new-api-node-network-tunnel'} & names)
+        samples = {item['id']: SAMPLE for item in selected}
+        first, state = collector.render_sample(selected, samples, {}, 10, 100, 'boot')
+        self.assertIn('new_api_container_expected_count 28\n', first)
+        self.assertIn('new_api_container_observed_count 28\n', first)
+        self.assertEqual(first.count('new_api_container_memory_working_set_bytes{'), 28)
+        self.assertNotIn('new_api_container_cpu_cores{', first)
+        samples = {item['id']: {**SAMPLE, 'monotonic': 20, 'usage_usec': 6000000} for item in selected}
+        second, _ = collector.render_sample(selected, samples, state, 20, 110, 'boot')
+        self.assertEqual(second.count('new_api_container_cpu_cores{'), 28)
+        self.assertEqual(sum(line.startswith('new_api_container_cpu_ready{') and line.endswith(' 1')
+                             for line in second.splitlines()), 28)
+        by_name = {item['container']: item for item in selected}
+        rules = {item['service']: item for item in config['services']}
+        for name in sorted(names):
+            modes = ('missing', 'wrong_identity', 'duplicate') if name in visitors else ('missing', 'wrong_identity')
+            for failure in modes:
+                with self.subTest(component=name, failure=failure), tempfile.TemporaryDirectory() as directory:
+                    broken = copy.deepcopy(inventory)
+                    item = next(item for item in broken if item['Name'] == '/' + name)
+                    rule = rules[by_name[name]['service']]
+                    if failure == 'missing':
+                        broken.remove(item)
+                    elif failure == 'duplicate':
+                        duplicate = copy.deepcopy(item)
+                        duplicate['Id'] = 'f' * 64
+                        broken.append(duplicate)
+                    elif rule.get('labels'):
+                        key = next(iter(rule['labels']))
+                        item['Config']['Labels'][key] = 'foreign-project'
+                    else:
+                        item['Image'] = 'sha256:' + 'f' * 64
+                    with self.assertRaises(ValueError):
+                        collector.select_containers(broken, config['services'])
+                    directory = Path(directory)
+                    state_path, output = directory / 'state.json', directory / 'resources.prom'
+                    state_path.write_text('{}\n')
+                    output.write_text(second)
+                    self.assertFalse(collector.collect(config, state_path, output, lambda: broken, lambda _: SAMPLE))
+                    self.assertIn('new_api_container_collection_success 0\n', output.read_text())
+                    self.assertNotIn('new_api_container_present{', output.read_text())
+                    self.assertNotIn('new_api_container_cpu_cores{', output.read_text())
+                    self.assertEqual(state_path.read_text(), '{}\n')
+
     def test_scope_includes_running_drain_and_excludes_preview_or_foreign_identity(self):
         app = container()
         drain = container('b', 'new-api-us2-green-4aa3f4353-12345678')

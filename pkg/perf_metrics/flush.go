@@ -1,6 +1,7 @@
 package perfmetrics
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -11,10 +12,16 @@ import (
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 )
 
-func flushLoop() {
+func flushLoop(ctx context.Context) {
 	for {
 		interval := perf_metrics_setting.GetFlushIntervalMinutes()
-		time.Sleep(time.Duration(interval) * time.Minute)
+		timer := time.NewTimer(time.Duration(interval) * time.Minute)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 		setting := perf_metrics_setting.GetSetting()
 		if !setting.Enabled {
 			gatewayLoad.mu.Lock()
@@ -25,7 +32,9 @@ func flushLoop() {
 		if err := Flush(); err != nil {
 			common.SysError("failed to flush performance metrics: " + err.Error())
 		}
-		cleanupExpiredMetrics(setting.RetentionDays)
+		if common.ComponentEnabled(common.ComponentJobs) {
+			cleanupExpiredMetrics(setting.RetentionDays)
+		}
 	}
 }
 

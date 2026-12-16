@@ -28,6 +28,7 @@ import {
   ChartTooltipContent,
 } from '@/components/ui/chart'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import type { GatewayCalendarPeriod } from '@/features/performance-metrics/api'
 import { usePerfMetricsSummary } from '@/features/performance-metrics/hooks'
 import {
   formatLatency,
@@ -43,11 +44,24 @@ import { cn } from '@/lib/utils'
 import { MonitoredModelHotspots } from '../models/monitored-model-hotspots'
 import { PanelWrapper } from '../ui/panel-wrapper'
 
-type MonitorPeriod = { hours?: 24 | 168 }
+type MonitorPeriod = { hours?: 24 | 168; period?: GatewayCalendarPeriod }
 type PerformanceMetric = 'latency' | 'ttft' | 'throughput' | 'concurrency'
 
 function durationLabel(value?: number | null) {
   return value === 0 ? '0ms' : formatLatency(value ?? Number.NaN)
+}
+
+function useMonitoringDescription(props: MonitorPeriod) {
+  const { t } = useTranslation()
+  if (props.period?.preset === 'today') {
+    return t('Monitored gateway requests · today')
+  }
+  if (props.period?.preset === 'yesterday') {
+    return t('Monitored gateway requests · yesterday')
+  }
+  return props.period?.preset === '7d' || props.hours === 168
+    ? t('Monitored gateway requests · last 7 days')
+    : t('Monitored gateway requests · last 24 hours')
 }
 
 export function PerformanceHealthPanel(
@@ -58,17 +72,29 @@ export function PerformanceHealthPanel(
       view='health'
       timelineOnly={props.timelineOnly}
       hours={props.hours}
+      period={props.period}
     />
   )
 }
 
 export function ResponsePerformancePanel(props: MonitorPeriod) {
-  return <GatewayMonitorPanel view='performance' hours={props.hours} />
+  return (
+    <GatewayMonitorPanel
+      view='performance'
+      hours={props.hours}
+      period={props.period}
+    />
+  )
 }
 
 export function GatewayModelHotspotsPanel(props: MonitorPeriod) {
   const { t } = useTranslation()
-  const query = usePerfMetricsSummary({ diagnostics: true, hours: props.hours })
+  const description = useMonitoringDescription(props)
+  const query = usePerfMetricsSummary({
+    diagnostics: true,
+    hours: props.hours,
+    period: props.period,
+  })
   const rows = query.data?.data.diagnostics?.models
   const title = t('Monitored model hotspots')
   return (
@@ -77,9 +103,7 @@ export function GatewayModelHotspotsPanel(props: MonitorPeriod) {
         title={title}
         description={
           <>
-            {props.hours === 168
-              ? t('Monitored gateway requests · last 7 days')
-              : t('Monitored gateway requests · last 24 hours')}
+            {description}
             {query.data?.data.monitoring && (
               <>
                 {' '}
@@ -114,7 +138,12 @@ function GatewayMonitorPanel(
 ) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const query = usePerfMetricsSummary({ diagnostics: true, hours: props.hours })
+  const description = useMonitoringDescription(props)
+  const query = usePerfMetricsSummary({
+    diagnostics: true,
+    hours: props.hours,
+    period: props.period,
+  })
   const [metric, setMetric] = useState<PerformanceMetric>('latency')
   const [showModels, setShowModels] = useState(false)
   const health = props.view === 'health'
@@ -243,7 +272,7 @@ function GatewayMonitorPanel(
           point[metric] !== null || (metric === 'latency' && point.p95 !== null)
       )
   const tickTime = new Intl.DateTimeFormat(locale, {
-    ...(props.hours === 168
+    ...(props.hours === 168 || props.period?.preset === '7d'
       ? ({ month: 'numeric', day: 'numeric' } as const)
       : {}),
     hour: '2-digit',
@@ -264,9 +293,7 @@ function GatewayMonitorPanel(
         title={title}
         description={
           <>
-            {props.hours === 168
-              ? t('Monitored gateway requests · last 7 days')
-              : t('Monitored gateway requests · last 24 hours')}
+            {description}
             {result?.monitoring && (
               <>
                 {' '}

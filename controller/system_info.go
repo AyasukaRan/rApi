@@ -44,7 +44,14 @@ func ListSystemNodeOptions(c *gin.Context) {
 	nodes := make([]string, 0, len(instances)+1)
 	nodes = append(nodes, common.NodeName)
 	for _, instance := range instances {
-		nodes = append(nodes, instance.NodeName)
+		var info struct {
+			Node common.NodeIdentity `json:"node"`
+		}
+		if common.UnmarshalJsonStr(instance.Info, &info) == nil && strings.TrimSpace(info.Node.Name) != "" {
+			nodes = append(nodes, info.Node.Name)
+		} else {
+			nodes = append(nodes, instance.NodeName)
+		}
 	}
 	var peers map[string]string
 	if common.UnmarshalJsonStr(os.Getenv("SATELLITE_SYNC_NODES"), &peers) == nil {

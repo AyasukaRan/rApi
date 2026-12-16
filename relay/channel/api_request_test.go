@@ -148,12 +148,8 @@ type privacyTestBody struct {
 
 func (b *privacyTestBody) Close() error { b.closed = true; return nil }
 
-func TestDeepSeekSystemFingerprintPrivacy(t *testing.T) {
+func TestDeepSeekSystemFingerprintPassthrough(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	previousSecret := common.CryptoSecret
-	common.CryptoSecret = "fingerprint-test-deployment-secret"
-	t.Cleanup(func() { common.CryptoSecret = previousSecret })
-	aliases := map[string]string{}
 	for _, tc := range []struct {
 		name, body string
 		stream     bool
@@ -203,25 +199,10 @@ func TestDeepSeekSystemFingerprintPrivacy(t *testing.T) {
 						assert.Equal(t, before, after)
 						continue
 					}
-					for _, path := range []string{"system_fingerprint", "response.system_fingerprint", "message.system_fingerprint"} {
-						original, rewritten := ojson.Get(before, path), ojson.Get(after, path)
-						if original.Type != ojson.String || original.String() == "" {
-							assert.Equal(t, original.Raw, rewritten.Raw, path)
-							continue
-						}
-						alias := rewritten.String()
-						assert.Regexp(t, `^gateway_fp_[0-9a-f]{32}$`, alias)
-						assert.NotContains(t, alias, original.String())
-						if previous, exists := aliases[original.String()]; exists {
-							assert.Equal(t, previous, alias, "the same backend stays stable across requests, chunks, and envelopes")
-						} else {
-							for _, previous := range aliases {
-								assert.NotEqual(t, previous, alias, "a backend change remains observable")
-							}
-							aliases[original.String()] = alias
-						}
+					if ojson.Get(before, "id").Exists() {
+						assert.Equal(t, "chatcmpl-"+requestID, ojson.Get(after, "id").String())
 					}
-					for _, path := range []string{"choices", "usage", "response.output", "message.content"} {
+					for _, path := range []string{"system_fingerprint", "response.system_fingerprint", "message.system_fingerprint", "choices", "usage", "response.output", "message.content"} {
 						assert.Equal(t, ojson.Get(before, path).Raw, ojson.Get(after, path).Raw, path)
 					}
 				}

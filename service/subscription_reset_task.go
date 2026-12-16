@@ -26,33 +26,50 @@ var (
 )
 
 func StartSubscriptionQuotaResetTask() {
+	StartSubscriptionQuotaResetTaskContext(context.Background())
+}
+
+func StartSubscriptionQuotaResetTaskContext(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	subscriptionResetOnce.Do(func() {
-		if !common.IsMasterNode {
+		if !common.IsMasterNode || !common.ComponentEnabled(common.ComponentJobs) {
 			return
 		}
+		componentWorkers.Add(1)
 		gopool.Go(func() {
+			defer componentWorkers.Done()
 			logger.LogInfo(context.Background(), common.LogText("subscription quota reset task started: tick=%s", subscriptionResetTickInterval))
 			ticker := time.NewTicker(subscriptionResetTickInterval)
 			defer ticker.Stop()
 
-			runSubscriptionQuotaResetOnce()
-			for range ticker.C {
-				runSubscriptionQuotaResetOnce()
+			runSubscriptionQuotaResetOnceContext(ctx)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					runSubscriptionQuotaResetOnceContext(ctx)
+				}
 			}
 		})
 	})
 }
 
 func runSubscriptionQuotaResetOnce() {
+	runSubscriptionQuotaResetOnceContext(context.Background())
+}
+
+func runSubscriptionQuotaResetOnceContext(ctx context.Context) {
 	if !subscriptionResetRunning.CompareAndSwap(false, true) {
 		return
 	}
 	defer subscriptionResetRunning.Store(false)
 
-	ctx := context.Background()
 	totalReset := 0
 	totalExpired := 0
-	for {
+	for ctx.Err() == nil {
 		n, err := model.ExpireDueSubscriptions(subscriptionResetBatchSize)
 		if err != nil {
 			logger.LogWarn(ctx, common.LogText("subscription expire task failed: %v", err))
@@ -66,7 +83,7 @@ func runSubscriptionQuotaResetOnce() {
 			break
 		}
 	}
-	for {
+	for ctx.Err() == nil {
 		n, err := model.ResetDueSubscriptions(subscriptionResetBatchSize)
 		if err != nil {
 			logger.LogWarn(ctx, common.LogText("subscription quota reset task failed: %v", err))
@@ -81,7 +98,7 @@ func runSubscriptionQuotaResetOnce() {
 		}
 	}
 	lastCleanup := time.Unix(subscriptionCleanupLast.Load(), 0)
-	if time.Since(lastCleanup) >= subscriptionCleanupInterval {
+	if ctx.Err() == nil && time.Since(lastCleanup) >= subscriptionCleanupInterval {
 		if _, err := model.CleanupSubscriptionPreConsumeRecords(7 * 24 * 3600); err == nil {
 			subscriptionCleanupLast.Store(time.Now().Unix())
 		}

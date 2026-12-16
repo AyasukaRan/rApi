@@ -137,6 +137,53 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	return true
 }
 
+// CommitMidjourneyTaskUpdate keeps failure and its refund intent atomic, just
+// as the task-plugin polling path does. Nonterminal updates retain their CAS.
+func CommitMidjourneyTaskUpdate(ctx context.Context, task *model.Midjourney, from string, failed bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !failed {
+		return task.UpdateWithStatus(from)
+	}
+	task.Status, task.Progress = "FAILURE", "100%"
+	if !durableTaskSettlementEnabled() {
+		won, err := task.UpdateWithStatus(from)
+		if err == nil && won {
+			RefundMidjourneyQuota(ctx, task, task.FailReason)
+		}
+		return won, err
+	}
+	var log *model.Log
+	if task.Quota > 0 {
+		other := model.NewLogOther()
+		other.SetPublic("task_id", task.MjId)
+		other.SetPublic("reason", task.FailReason)
+		log = model.NewTaskBillingLog(model.RecordTaskBillingLogParams{UserId: task.UserId, ClientIP: task.ClientIP,
+			LogType: model.LogTypeRefund, ChannelId: task.GetBillingChannelId(), ModelName: CovertMjpActionToModelName(task.Action),
+			Quota: task.Quota, TokenId: task.TokenId, Other: other})
+	}
+	won, err := model.CommitMidjourneyTerminal(ctx, task, from, log, dailyQuotaAccounting.Load())
+	if err != nil || !won {
+		return won, err
+	}
+	return true, finishMidjourneySettlement(ctx, task)
+}
+
+func finishMidjourneySettlement(ctx context.Context, task *model.Midjourney) error {
+	if _, err := model.ApplyTaskSettlement(ctx, "midjourney", int64(task.Id)); err != nil {
+		return err
+	}
+	if err := model.DeliverTaskSettlementLog(ctx, "midjourney", int64(task.Id)); err != nil {
+		return err
+	}
+	if _, err := model.ClaimTaskSettlementReport(ctx, "midjourney", int64(task.Id)); err != nil {
+		return err
+	}
+	task.Quota = 0
+	return nil
+}
+
 func GetMjRequestModel(relayMode int, midjRequest *dto.MidjourneyRequest) (string, *dto.MidjourneyResponse, bool) {
 	action := ""
 	if relayMode == relayconstant.RelayModeMidjourneyAction {

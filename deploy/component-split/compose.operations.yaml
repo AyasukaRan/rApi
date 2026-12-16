@@ -1,0 +1,6 @@
+services:
+  management:
+    environment:
+      OPERATIONS_SOCKET: /run/new-api-operations/control.sock
+    volumes:
+      - /run/new-api-component-split-operations:/run/new-api-operations:ro

@@ -48,6 +48,26 @@ func getSatelliteTraceSpoolUsage(root *os.Root, dir *os.File) (int64, int64, err
 	return int64(len(usage.files)), usage.bytes, nil
 }
 
+// Cleanup can reuse a live writer index. On a cold start, queue overflow or
+// directory replacement it falls back to listing names without trusting it.
+func visitSatelliteTraceSpoolIndex(root *os.Root, dir *os.File, visit func(string)) bool {
+	satelliteTraceSpoolUsageCache.Lock()
+	defer satelliteTraceSpoolUsageCache.Unlock()
+	watch := &satelliteTraceSpoolUsageCache.watch
+	info, err := dir.Stat()
+	if err != nil || watch.directory == nil || !os.SameFile(info, watch.directory) {
+		return false
+	}
+	if !watch.refresh(root) {
+		watch.close()
+		return false
+	}
+	for name := range watch.usage.files {
+		visit(name)
+	}
+	return true
+}
+
 // The cache mutex protects the mutable map; callers only receive scalar snapshots.
 func loadSatelliteTraceSpoolUsageLocked(root *os.Root, dir *os.File) (*satelliteTraceSpoolUsage, error) {
 	watch := &satelliteTraceSpoolUsageCache.watch
@@ -165,7 +185,7 @@ func (watch *satelliteTraceSpoolUsageWatch) refresh(root *os.Root) bool {
 			return false
 		}
 		previous, exists := watch.usage.files[name]
-		if (!exists && len(watch.usage.files) >= 65536) || info.Size() > (8<<30)-(watch.usage.bytes-previous) {
+		if (!exists && len(watch.usage.files) >= satelliteTraceSpoolMaxFiles) || info.Size() > satelliteTraceSpoolMaxBytes-(watch.usage.bytes-previous) {
 			return false
 		}
 		watch.usage.bytes += info.Size() - previous

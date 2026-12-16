@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -162,7 +164,7 @@ func rateLimitFactory(maxRequestNum int, duration int64, mark string) func(c *gi
 // Files that exist in the frontend build count against a separate static
 // limiter instead, so lazy-loaded chunks and icons do not use up the page
 // budget. The static limiter is disabled by default.
-func GlobalWebRateLimit(frontendFS static.ServeFileSystem) func(c *gin.Context) {
+func GlobalWebRateLimit(frontendFS static.ServeFileSystem, accelerated bool) func(c *gin.Context) {
 	webLimit := defNext
 	if common.GlobalWebRateLimitEnable {
 		webLimit = rateLimitFactory(common.GlobalWebRateLimitNum, common.GlobalWebRateLimitDuration, "GW")
@@ -172,7 +174,17 @@ func GlobalWebRateLimit(frontendFS static.ServeFileSystem) func(c *gin.Context) 
 		staticLimit = rateLimitFactory(common.GlobalStaticRateLimitNum, common.GlobalStaticRateLimitDuration, "GS")
 	}
 	return func(c *gin.Context) {
-		if frontendFS.Exists("/", c.Request.URL.Path) {
+		urlPath := path.Clean(c.Request.URL.Path)
+		acceleratedAsset := false
+		if accelerated && (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead) &&
+			(strings.HasPrefix(urlPath, "/assets/") || strings.HasPrefix(urlPath, "/static/")) {
+			// Match the static server's asset-only locations, which never fall back to index.html.
+			switch strings.ToLower(path.Ext(urlPath)) {
+			case ".js", ".css", ".woff", ".woff2", ".png", ".svg", ".ico", ".json", ".map", ".wasm", ".gif", ".jpg", ".jpeg", ".webp", ".avif", ".txt":
+				acceleratedAsset = true
+			}
+		}
+		if acceleratedAsset || frontendFS.Exists("/", c.Request.URL.Path) {
 			staticLimit(c)
 			return
 		}

@@ -243,6 +243,7 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			stats, err := model.SumUsedQuota(context.Background(), model.LogFilter{Username: "463360046", StartTimestamp: now - 2*24*3600}, nil, false)
 			require.NoError(t, err)
 			assert.Equal(t, 10, stats.Quota)
+			assert.Zero(t, stats.Tpm, "the selected day's consumption and recent probes must not enter live usage")
 			reassigned := callLogHandler(t, ExportAllLogs, 3, common.RoleAdminUser, query+"&username=alice")
 			require.Len(t, reassigned, 1)
 			assert.Equal(t, true, reassigned[0]["success"])
@@ -907,6 +908,30 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 				assert.EqualValues(t, 0, empty["live_total"])
 			})
 
+			t.Run("effective TPM separates cache per request", func(t *testing.T) {
+				owner := 784
+				recent := time.Now().Unix() - 1
+				for i, row := range []model.Log{
+					{PromptTokens: 100, CompletionTokens: 6, Other: `{"cache_tokens":98,"cache_write_tokens":20}`},
+					{PromptTokens: 11, CompletionTokens: 2, Other: `{"claude":true,"cache_tokens":30,"cache_creation_tokens_5m":5,"cache_creation_tokens_1h":4}`},
+					{PromptTokens: 7, CompletionTokens: 3, Other: `{"input_tokens_total":40,"cache_tokens":20,"cache_write_tokens":5,"usage_semantic":"anthropic"}`},
+					{PromptTokens: 13, CompletionTokens: 4, Other: `{"usage_estimate_scope":"received_output","cache_tokens":12}`},
+					{PromptTokens: 20, CompletionTokens: 1, Other: `{"usage_semantic":"openai","claude":true,"cache_tokens":15}`},
+					{PromptTokens: 8, CompletionTokens: 2, Other: `{"cache_tokens":5,`},
+				} {
+					row.Id, row.UserId, row.CreatedAt, row.Type = 984001+i, owner, recent, model.LogTypeConsume
+					row.RequestId = fmt.Sprintf("rolling-token-%d", i)
+					require.NoError(t, model.LOG_DB.Create(&row).Error)
+				}
+				stat, err := model.SumUsedQuota(t.Context(), model.LogFilter{Category: "model"}, &owner, false)
+				require.NoError(t, err)
+				assert.Equal(t, 6, stat.Rpm)
+				assert.Equal(t, 39, stat.InputTpm)
+				assert.Equal(t, 18, stat.OutputTpm)
+				assert.Equal(t, 179, stat.CacheTpm)
+				assert.Equal(t, 236, stat.Tpm)
+			})
+
 			t.Run("retry groups preserve final results across pages", func(t *testing.T) {
 				const owner = 775
 				const name = "retry-group-contract"
@@ -1458,7 +1483,7 @@ func TestPersistentLogStreamStatistics(t *testing.T) {
 		require.NoError(t, token.SetScopes([]string{"usage:read"}))
 		require.NoError(t, db.Create(&token).Error)
 		require.NoError(t, db.Create(&[]model.Log{
-			{UserId: user.Id, Type: model.LogTypeConsume, CreatedAt: time.Now().Unix(), Quota: 7, PromptTokens: 20, CompletionTokens: 3},
+			{UserId: user.Id, Type: model.LogTypeConsume, CreatedAt: time.Now().Unix(), Quota: 7, PromptTokens: 20, CompletionTokens: 3, Other: `{"cache_tokens":12,"cache_write_tokens":4}`},
 			{UserId: 984, Type: model.LogTypeConsume, CreatedAt: time.Now().Unix(), Quota: 99, PromptTokens: 100},
 		}).Error)
 		engine := gin.New()
@@ -1501,6 +1526,10 @@ func TestPersistentLogStreamStatistics(t *testing.T) {
 			stats = append(stats, stat)
 		}
 		require.GreaterOrEqual(t, len(stats), 3)
+		assert.Equal(t, 4, stats[0].InputTpm)
+		assert.Equal(t, 3, stats[0].OutputTpm)
+		assert.Equal(t, 16, stats[0].CacheTpm)
+		assert.Zero(t, stats[2].Tpm, "the first request leaves the rolling window after sixty seconds")
 		for _, stat := range stats {
 			assert.Equal(t, 7, stat.Quota, "the other account's statistics must not enter this stream")
 			require.NotNil(t, stat.LiveTotal)
@@ -1558,7 +1587,8 @@ func TestLiveLogStream(t *testing.T) {
 	common.RDB = client
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	model.StartLiveLogFeed(ctx)
+	feedDone := model.StartLiveLogFeed(ctx)
+	defer func() { cancel(); <-feedDone }()
 	engine := gin.New()
 	engine.GET("/api/log/self/stream", func(c *gin.Context) { c.Set("id", 81); c.Set("role", common.RoleCommonUser); StreamUserLogChanges(c) })
 	server := httptest.NewServer(engine)
@@ -1763,6 +1793,9 @@ func TestActiveLogRedisPeersAndCancellation(t *testing.T) {
 	previousClient, previousSecret := common.RDB, common.SessionSecret
 	defer func() { common.RDB, common.SessionSecret = previousClient, previousSecret }()
 	common.SessionSecret = "isolated-active-log-peer-regression"
+	previousComponent := common.AppComponent
+	common.AppComponent = common.ComponentGateway
+	defer func() { common.AppComponent = previousComponent }()
 	options := &redis.Options{Addr: os.Getenv("TEST_REDIS_ADDR"), Password: os.Getenv("TEST_REDIS_PASSWORD"), MaxRetries: -1}
 	if options.Addr == "" {
 		options.Addr = miniredis.RunT(t).Addr()
@@ -1776,7 +1809,8 @@ func TestActiveLogRedisPeersAndCancellation(t *testing.T) {
 	defer client.Del(context.Background(), key)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	model.StartLiveLogFeed(ctx)
+	feedDone := model.StartLiveLogFeed(ctx)
+	defer func() { cancel(); <-feedDone }()
 	peer := func(expires int64, rows []model.Log) {
 		t.Helper()
 		data, err := common.Marshal(map[string]any{"expires": expires, "items": rows})
@@ -1837,4 +1871,61 @@ func TestActiveLogRedisPeersAndCancellation(t *testing.T) {
 	var count int64
 	require.NoError(t, db.Model(&model.Log{}).Count(&count).Error)
 	assert.Zero(t, count)
+
+	// One gateway's final flush must preserve another process's live lease,
+	// publish its last committed reference and remove only its own active row.
+	peer(time.Now().Unix()+30, []model.Log{{LiveKey: "still-active", InProgress: true, UserId: 902, CreatedAt: now, RequestId: "peer-still-active", IsStream: true}})
+	activeKey := model.BeginActiveLog(model.Log{UserId: 901, RequestId: "shutdown-final", IsStream: true, CreatedAt: now})
+	require.NotEmpty(t, activeKey)
+	defer model.FinishActiveLog(activeKey)
+	require.Eventually(t, func() bool {
+		for _, raw := range client.HGetAll(t.Context(), key).Val() {
+			if strings.Contains(raw, "shutdown-final") {
+				return true
+			}
+		}
+		return false
+	}, 4*time.Second, 20*time.Millisecond)
+	streamKey := strings.TrimSuffix(key, ":active")
+	prior, err := client.XRevRangeN(t.Context(), streamKey, "+", "-", 1).Result()
+	require.NoError(t, err)
+	require.Len(t, prior, 1)
+	model.FinishActiveLog(activeKey)
+	model.RecordLog(901, model.LogTypeError, common.NewMessage("Synthetic final component notification"))
+	var completed model.Log
+	require.NoError(t, db.Where("user_id = ?", 901).Order("id desc").First(&completed).Error)
+	cancel()
+	select {
+	case <-feedDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("live-log final synchronization did not join")
+	}
+	values, err := client.HGetAll(t.Context(), key).Result()
+	require.NoError(t, err)
+	require.Len(t, values, 1)
+	assert.Contains(t, values["other-gateway"], "peer-still-active")
+	// Consume the shared journal as an independent management reader; do not
+	// infer delivery from the producer's process-local history.
+	common.AppComponent = common.ComponentManagement
+	streams, err := client.XRead(t.Context(), &redis.XReadArgs{Streams: []string{streamKey, prior[0].ID}, Count: 64, Block: -1}).Result()
+	require.NoError(t, err)
+	var received []model.LiveLogRef
+	for _, stream := range streams {
+		for _, entry := range stream.Messages {
+			var batch struct {
+				Refs  []model.LiveLogRef `json:"refs"`
+				Reset bool               `json:"reset"`
+			}
+			raw, ok := entry.Values["batch"].(string)
+			require.True(t, ok)
+			require.NoError(t, common.UnmarshalJsonStr(raw, &batch))
+			assert.False(t, batch.Reset, "final references must be delivered, not replaced by a reset")
+			received = append(received, batch.Refs...)
+		}
+	}
+	require.Equal(t, []model.LiveLogRef{{ID: completed.Id, UserID: 901}}, received)
+	changed, _, err := model.GetChangedLogs(t.Context(), model.LogFilter{}, 901, common.RoleCommonUser, false, 10, received)
+	require.NoError(t, err)
+	require.Len(t, changed, 1)
+	assert.Contains(t, changed[0].Content, "Synthetic final component notification")
 }

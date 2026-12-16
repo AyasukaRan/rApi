@@ -299,7 +299,7 @@ func TestGlobalWebRateLimitCountsFrontendFilesInStaticBucket(t *testing.T) {
 		common.GlobalStaticRateLimitEnable = false
 		router := gin.New()
 		require.NoError(t, router.SetTrustedProxies(nil))
-		router.NoRoute(GlobalWebRateLimit(frontendFS), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+		router.NoRoute(GlobalWebRateLimit(frontendFS, false), func(c *gin.Context) { c.Status(http.StatusNoContent) })
 
 		for range 5 {
 			assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/static/js/app.js", remoteAddr).Code)
@@ -321,7 +321,7 @@ func TestGlobalWebRateLimitCountsFrontendFilesInStaticBucket(t *testing.T) {
 		common.GlobalStaticRateLimitEnable = true
 		router := gin.New()
 		require.NoError(t, router.SetTrustedProxies(nil))
-		router.NoRoute(GlobalWebRateLimit(frontendFS), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+		router.NoRoute(GlobalWebRateLimit(frontendFS, false), func(c *gin.Context) { c.Status(http.StatusNoContent) })
 
 		assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/static/js/app.js", remoteAddr).Code)
 		assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/static/js/app.js", remoteAddr).Code)

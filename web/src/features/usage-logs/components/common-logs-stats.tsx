@@ -26,7 +26,8 @@ import {
   getDashboardMetricValue,
   hasDashboardFinanceValues,
 } from '@/features/dashboard/lib/finance'
-import { formatLogQuota } from '@/lib/format'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatLogQuota, formatNumber } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
@@ -38,6 +39,11 @@ import type { LogStatistics } from '../types'
 import { useLogsViewScope, useUsageLogsContext } from './usage-logs-provider'
 
 const route = getRouteApi('/_authenticated/usage-logs/$section')
+
+function formatLogRate(value: number | undefined, locale?: string): string {
+  if (value == null || !Number.isSafeInteger(value) || value < 0) return '—'
+  return formatNumber(value, locale)
+}
 
 function LogStat(props: {
   label: string
@@ -74,7 +80,8 @@ export function CommonLogsStats({
   streamConnected?: boolean
   liveStats?: LogStatistics
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const { isAdminView: isAdmin, logSource } = useLogsViewScope()
   const user = useAuthStore((state) => state.auth.user)
   const searchParams = route.useSearch()
@@ -141,6 +148,13 @@ export function CommonLogsStats({
         <Skeleton className='h-7 w-[150px] rounded-md' />
         <Skeleton className='h-7 w-[100px] rounded-md' />
         <Skeleton className='h-7 w-[120px] rounded-md' />
+        {logSource === 'usage' && (
+          <>
+            <Skeleton className='h-7 w-[120px] rounded-md' />
+            <Skeleton className='h-7 w-[120px] rounded-md' />
+            <Skeleton className='h-7 w-[120px] rounded-md' />
+          </>
+        )}
         {showFinance && (
           <>
             <Skeleton className='h-7 w-[120px] rounded-md' />
@@ -171,9 +185,14 @@ export function CommonLogsStats({
       profitValue = formatLogQuota(finance.profit_quota)
     }
   }
-  let usageValue = '—'
+  let amountValue = '—'
   if (currentStats && Number.isFinite(currentStats.quota)) {
-    usageValue = formatLogQuota(currentStats.quota)
+    const amount = showFinance
+      ? getDashboardMetricValue(currentStats, 'quota')
+      : currentStats.quota
+    if (amount != null && Number.isFinite(amount)) {
+      amountValue = formatLogQuota(amount)
+    }
   }
 
   return (
@@ -185,48 +204,58 @@ export function CommonLogsStats({
           : 'gap-x-4 gap-y-1.5 py-1 [&_[data-slot=log-stat-accent]]:hidden'
       )}
     >
-      <LogStat
-        label={logSource === 'test' ? t('Estimated test cost') : t('Usage')}
-        value={sensitiveVisible ? usageValue : '••••'}
-        accent='bg-sky-500/70'
-      />
+      {!showFinance && (
+        <LogStat
+          label={logSource === 'test' ? t('Estimated test cost') : t('Usage')}
+          value={sensitiveVisible ? amountValue : '••••'}
+          accent='bg-sky-500/70'
+        />
+      )}
       <LogStat
         label={t('RPM')}
-        value={currentStats?.rpm ?? '—'}
+        value={formatLogRate(currentStats?.rpm, locale)}
         accent='bg-rose-500/65'
       />
       <LogStat
         label={t('TPM')}
-        value={currentStats?.tpm ?? '—'}
+        value={formatLogRate(currentStats?.tpm, locale)}
         accent='bg-slate-400/70'
       />
+      {logSource === 'usage' && (
+        <>
+          <LogStat
+            label={t('Uncached input TPM')}
+            value={formatLogRate(currentStats?.input_tpm, locale)}
+            accent='bg-sky-500/70'
+          />
+          <LogStat
+            label={t('Uncached output TPM')}
+            value={formatLogRate(currentStats?.output_tpm, locale)}
+            accent='bg-violet-500/70'
+          />
+          <LogStat
+            label={t('Cache TPM')}
+            value={formatLogRate(currentStats?.cache_tpm, locale)}
+            accent='bg-teal-500/70'
+          />
+        </>
+      )}
       {showFinance && (
         <>
-          {(finance?.free_quota ?? 0) > 0 && currentStats && (
-            <>
-              <LogStat
-                label={t('Free allowance deduction')}
-                value={
-                  sensitiveVisible
-                    ? formatLogQuota(finance?.free_quota ?? 0)
-                    : '••••'
-                }
-                accent='bg-sky-500/70'
-              />
-              <LogStat
-                label={t('Revenue')}
-                value={
-                  sensitiveVisible
-                    ? formatLogQuota(
-                        getDashboardMetricValue(currentStats, 'quota') ?? 0
-                      )
-                    : '••••'
-                }
-                accent='bg-emerald-500/70'
-              />
-            </>
+          {finance?.free_quota != null && finance.free_quota > 0 && (
+            <LogStat
+              label={t('Free allowance deduction')}
+              value={
+                sensitiveVisible ? formatLogQuota(finance.free_quota) : '••••'
+              }
+              accent='bg-sky-500/70'
+            />
           )}
-
+          <LogStat
+            label={t('Revenue')}
+            value={sensitiveVisible ? amountValue : '••••'}
+            accent='bg-emerald-500/70'
+          />
           <LogStat
             label={t('Upstream cost')}
             value={sensitiveVisible ? costValue : '••••'}

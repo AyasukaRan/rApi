@@ -103,9 +103,84 @@ func realtimeBillingUsage(usage *dto.RealtimeUsage) *dto.Usage {
 	}
 }
 
+// PreWssConsumeQuota retains the API for callers without an upstream event ID.
+func PreWssConsumeQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (int, error) {
+	quota, _, err := PreWssConsumeQuotaWithID(ctx, info, usage, "")
+	return quota, err
+}
+
+// Observed means this is a new upstream fact, even when its SQL ACK is unknown.
+// Replayed event IDs do not increase the relay's aggregate usage a second time.
+func PreWssConsumeQuotaWithID(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.RealtimeUsage, eventID string) (int, bool, error) {
+	if info == nil || usage == nil {
+		return 0, false, errors.New("invalid realtime usage")
+	}
+	if apiErr := PrepareRealtimeBillingSession(ctx, info); apiErr != nil {
+		return 0, false, apiErr
+	}
+	session, ok := info.Billing.(*BillingSession)
+	if !ok || !session.realtimeDurable {
+		quota, err := preWssConsumeQuotaLegacy(ctx, info, usage)
+		return quota, true, err
+	}
+	price := info.PriceData
+	args := QuotaInfo{InputDetails: TokenDetails{TextTokens: usage.InputTokenDetails.TextTokens, AudioTokens: usage.InputTokenDetails.AudioTokens}, OutputDetails: TokenDetails{TextTokens: usage.OutputTokenDetails.TextTokens, AudioTokens: usage.OutputTokenDetails.AudioTokens}, ModelName: info.GetBillingModelName(), UsePrice: info.UsePrice || price.UsePrice, ModelPrice: price.ModelPrice, ModelRatio: price.ModelRatio, GroupRatio: price.GroupRatioInfo.GroupRatio, CompletionRatio: price.CompletionRatio, AudioRatio: price.AudioRatio, AudioCompletionRatio: price.AudioCompletionRatio, ChannelPricing: price.ChannelPricing}
+	var quota int
+	if price.ChannelPricing && info.TieredBillingSnapshot == nil && !args.UsePrice {
+		quota = calculateTextQuotaSummary(ctx, info, realtimeBillingUsage(usage)).Quota
+	} else {
+		var clamp *common.QuotaClamp
+		quota, clamp, _ = calculateAudioQuota(args)
+		noteQuotaClamp(info, clamp)
+	}
+	return session.observeRealtimeTurn(ctx, eventID, quota, usage)
+}
+
+func accumulateObservedRealtimeUsage(info *relaycommon.RelayInfo, current, incoming dto.RealtimeUsage) dto.RealtimeUsage {
+	next := current
+	next.InputTokenDetails = current.InputTokenDetails.Clone()
+	next.InputTokenDetails.Add(incoming.InputTokenDetails)
+	for _, count := range []struct {
+		dst   *int
+		value int
+	}{
+		{&next.TotalTokens, incoming.TotalTokens}, {&next.InputTokens, incoming.InputTokens}, {&next.OutputTokens, incoming.OutputTokens},
+		{&next.OutputTokenDetails.TextTokens, incoming.OutputTokenDetails.TextTokens}, {&next.OutputTokenDetails.AudioTokens, incoming.OutputTokenDetails.AudioTokens}, {&next.OutputTokenDetails.ImageTokens, incoming.OutputTokenDetails.ImageTokens},
+	} {
+		amount, clamp := common.QuotaFromDecimalChecked(decimal.NewFromInt(int64(*count.dst)).Add(decimal.NewFromInt(int64(max(count.value, 0)))))
+		*count.dst = amount
+		noteQuotaClamp(info, clamp)
+	}
+	if incoming.OutputTokens > 0 {
+		reasoning := incoming.OutputTokenDetails.ReasoningTokens
+		if (current.OutputTokens == 0 || current.OutputTokenDetails.ReasoningTokens > 0) && reasoning > 0 && reasoning <= incoming.OutputTokens {
+			amount, clamp := common.QuotaFromDecimalChecked(decimal.NewFromInt(int64(current.OutputTokenDetails.ReasoningTokens)).Add(decimal.NewFromInt(int64(reasoning))))
+			next.OutputTokenDetails.ReasoningTokens = amount
+			noteQuotaClamp(info, clamp)
+		} else {
+			next.OutputTokenDetails.ReasoningTokens = 0
+		}
+	}
+	return next
+}
+
+func realtimeCheckpointLogParams(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.RealtimeUsage, quota int) model.RecordConsumeLogParams {
+	price := info.PriceData
+	other := GenerateWssOtherInfo(ctx, info, usage, price.ModelRatio, price.GroupRatioInfo.GroupRatio, price.CompletionRatio, price.AudioRatio, price.AudioCompletionRatio, price.ModelPrice, price.GroupRatioInfo.GroupSpecialRatio)
+	other.SetPublic("cache_creation_tokens", usage.InputTokenDetails.CachedCreationTokens)
+	other.SetPublic("cache_write_tokens", usage.InputTokenDetails.CacheCreationTokensTotal())
+	_, _, base := calculateAudioQuota(QuotaInfo{InputDetails: TokenDetails{TextTokens: usage.InputTokenDetails.TextTokens, AudioTokens: usage.InputTokenDetails.AudioTokens}, OutputDetails: TokenDetails{TextTokens: usage.OutputTokenDetails.TextTokens, AudioTokens: usage.OutputTokenDetails.AudioTokens}, ModelName: info.GetBillingModelName(), UsePrice: info.UsePrice || price.UsePrice, ModelPrice: price.ModelPrice, ModelRatio: price.ModelRatio, GroupRatio: price.GroupRatioInfo.GroupRatio, CompletionRatio: price.CompletionRatio, AudioRatio: price.AudioRatio, AudioCompletionRatio: price.AudioCompletionRatio, ChannelPricing: price.ChannelPricing})
+	if price.ChannelPricing && info.TieredBillingSnapshot == nil && !price.UsePrice {
+		base = calculateTextQuotaSummary(ctx, info, realtimeBillingUsage(usage)).BaseQuota.InexactFloat64()
+	}
+	appendUpstreamCostInfo(info, other, base, quota)
+	attachQuotaSaturation(ctx, info, other)
+	return model.RecordConsumeLogParams{ChannelId: info.ChannelId, PromptTokens: usage.InputTokens, CompletionTokens: usage.OutputTokens, ModelName: info.GetBillingModelName(), TokenName: ctx.GetString("token_name"), Quota: quota, TokenId: info.TokenId, UseTimeSeconds: int(time.Since(info.StartTime).Seconds()), IsStream: true, Group: info.UsingGroup, Other: other}
+}
+
 // PreWssConsumeQuota charges the usage of one Realtime response and returns
 // the quota it charged.
-func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (int, error) {
+func preWssConsumeQuotaLegacy(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (int, error) {
 	if relayInfo.UsePrice {
 		return 0, nil
 	}
@@ -154,6 +229,16 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	}
 
 	if userQuota < quota {
+		userQuota, err = model.GetUserQuotaForAdmission(relayInfo.UserId, quota)
+		if err != nil {
+			return 0, err
+		}
+	}
+	token, err = model.RefreshTokenQuotaForAdmission(token, quota)
+	if err != nil {
+		return 0, err
+	}
+	if userQuota < quota {
 		return 0, fmt.Errorf("user quota is not enough, user quota: %s, need quota: %s", logger.FormatQuota(userQuota), logger.FormatQuota(quota))
 	}
 
@@ -186,6 +271,19 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 
 func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, modelName string,
 	usage *dto.RealtimeUsage, extraContent []*common.Message) {
+	session, _ := relayInfo.Billing.(*BillingSession)
+	durableRealtime := session != nil && session.realtimeDurable
+	if durableRealtime {
+		session.mu.Lock()
+		if session.settled {
+			session.mu.Unlock()
+			return
+		}
+		observed := session.realtimeUsage
+		observed.InputTokenDetails = session.realtimeUsage.InputTokenDetails.Clone()
+		usage = &observed
+		session.mu.Unlock()
+	}
 
 	var tieredResult *billingexpr.TieredResult
 	var tieredUsedVars map[string]bool
@@ -278,12 +376,15 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		logContent = append(logContent, common.NewMessage("Possibly an upstream timeout"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d",
 			relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, modelName, relayInfo.FinalPreConsumedQuota))
-	} else {
+	} else if !durableRealtime {
 		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	settleErr := SettleBilling(ctx, relayInfo, quota)
+	var settleErr error
+	if !durableRealtime {
+		settleErr = SettleBilling(ctx, relayInfo, quota)
+	}
 	if settleErr != nil {
 		logger.LogError(ctx, common.LogText("error settling billing: %s", settleErr.Error()))
 	}
@@ -304,7 +405,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 	observeKeyRoutingUsage(ctx, relayInfo, tokenUsage, routingCostBase)
 	attachQuotaSaturation(ctx, relayInfo, other)
-	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
+	logParams := model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     usage.InputTokens,
 		CompletionTokens: usage.OutputTokens,
@@ -317,7 +418,15 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		IsStream:         relayInfo.IsStream,
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
-	})
+	}
+	if durableRealtime {
+		if err := session.settleConsumption(ctx, logParams, totalTokens > 0 || usePrice, false); err != nil {
+			logger.LogError(ctx, "request financial settlement remains pending: "+err.Error())
+			return
+		}
+	} else {
+		model.RecordConsumeLog(ctx, relayInfo.UserId, logParams)
+	}
 	perfmetrics.RecordChannelUsage(relayInfo, int64(usage.InputTokens), int64(usage.OutputTokens), int64(quota))
 }
 
@@ -349,6 +458,7 @@ func CalcOpenRouterCacheCreateTokens(usage dto.Usage, priceData types.PriceData)
 
 func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) {
 	originUsage := usage
+	actualObserved := verifiedObservedTokenUsage(ctx, relayInfo, originUsage)
 	hasUpstreamUsage := usage != nil && (usage.BillingUsage == nil || !usage.BillingUsage.Estimated)
 	if relayInfo.PriceData.ChannelPricing && !relayInfo.PriceData.UsePrice {
 		PostTextConsumeQuota(ctx, relayInfo, usage, extraContent)
@@ -362,10 +472,26 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
 		tieredUsedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
 	}
+	if actualObserved {
+		// Audio's existing calculator reads the outer usage, unlike text's
+		// canonical snapshot. Only authorize it when those billable facts agree.
+		canonical, ok := originUsage.BillingUsage.CanonicalUsage()
+		actualObserved = ok && observedTokenCountsValid(originUsage, canonical.UsageSemantic) &&
+			usage.PromptTokens == canonical.PromptTokens && usage.CompletionTokens == canonical.CompletionTokens && usage.TotalTokens == canonical.TotalTokens &&
+			usage.PromptTokensDetails.TextTokens == canonical.PromptTokensDetails.TextTokens && usage.PromptTokensDetails.AudioTokens == canonical.PromptTokensDetails.AudioTokens &&
+			usage.CompletionTokenDetails.TextTokens == canonical.CompletionTokenDetails.TextTokens && usage.CompletionTokenDetails.AudioTokens == canonical.CompletionTokenDetails.AudioTokens &&
+			(relayInfo.TieredBillingSnapshot == nil || BuildTieredTokenParams(usage, false, tieredUsedVars) == BuildTieredTokenParams(canonical, false, tieredUsedVars))
+	}
 	var tieredResult *billingexpr.TieredResult
 	tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, BuildTieredTokenParams(usage, false, tieredUsedVars))
 	if tieredOk {
 		tieredResult = tieredRes
+	}
+	if actualObserved && !tieredOk {
+		// The legacy audio calculator prices only these modality details.
+		// Missing detail keeps its old amount, but cannot prove that amount.
+		actualObserved = int64(usage.PromptTokensDetails.TextTokens)+int64(usage.PromptTokensDetails.AudioTokens) == int64(usage.PromptTokens) &&
+			int64(usage.CompletionTokenDetails.TextTokens)+int64(usage.CompletionTokenDetails.AudioTokens) == int64(usage.CompletionTokens)
 	}
 	fixedPriceBilling := tieredOk && isFixedPriceSettlement(relayInfo, tieredRes)
 
@@ -435,6 +561,8 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		}))
 	}
 
+	session, _ := relayInfo.Billing.(*BillingSession)
+	durable := session != nil && session.durable
 	// record all the consume log even if quota is 0
 	if totalTokens == 0 && !fixedPriceBilling {
 		// in this case, must be some error happened
@@ -443,14 +571,17 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		logContent = append(logContent, common.NewMessage("Possibly an upstream timeout"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d",
 			relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, billingModelName, relayInfo.FinalPreConsumedQuota))
-	} else {
+	} else if !durable {
 		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	settleErr := SettleBilling(ctx, relayInfo, quota)
-	if settleErr != nil {
-		logger.LogError(ctx, common.LogText("error settling billing: %s", settleErr.Error()))
+	var settleErr error
+	if !durable {
+		settleErr = SettleBilling(ctx, relayInfo, quota)
+		if settleErr != nil {
+			logger.LogError(ctx, common.LogText("error settling billing: %s", settleErr.Error()))
+		}
 	}
 
 	logModel := billingModelName
@@ -472,7 +603,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		perfmetrics.RecordRequestUsage(relayInfo, effectiveBillingUsage(originUsage), false)
 	}
 	attachQuotaSaturation(ctx, relayInfo, other)
-	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
+	logParams := model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     usage.PromptTokens,
 		CompletionTokens: usage.CompletionTokens,
@@ -485,7 +616,15 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		IsStream:         relayInfo.IsStream,
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
-	})
+	}
+	if durable {
+		actualObserved = actualObserved && logParams.PromptTokens >= 0 && logParams.PromptTokens <= common.MaxQuota && logParams.CompletionTokens >= 0 && logParams.CompletionTokens <= common.MaxQuota && !fixedPriceBilling && (!tieredOk || tieredResult != nil && tieredResult.BillingUnit == billingexpr.BillingUnitToken && tieredResult.ImageCount == nil && tieredResult.MeteredUsage == nil)
+		if err := session.settleConsumption(ctx, logParams, totalTokens > 0 || fixedPriceBilling, actualObserved); err != nil {
+			logger.LogError(ctx, "request financial settlement remains pending: "+err.Error())
+		}
+	} else {
+		model.RecordConsumeLog(ctx, relayInfo.UserId, logParams)
+	}
 	perfmetrics.RecordChannelUsage(relayInfo, int64(usage.PromptTokens), int64(usage.CompletionTokens), int64(quota))
 	relayInfo.PerformanceOutputTokens = int64(usage.CompletionTokens)
 }

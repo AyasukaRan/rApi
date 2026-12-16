@@ -30,6 +30,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 import { saveModelPricing } from '@/features/model-pricing/api'
 import { useUpdateOption } from '@/features/system-settings/hooks/use-update-option'
+import { applyAuthBundle } from '@/lib/auth-session'
 import { handleServerError } from '@/lib/handle-server-error'
 import { api } from '@/lib/http-client'
 import { createAppQueryClient } from '@/lib/query-client'
@@ -37,6 +38,7 @@ import { AuthOperationError } from '@/lib/secure-verification'
 import {
   createServerError,
   getServerErrorMessage,
+  getServerErrorStatus,
 } from '@/lib/server-error-message'
 import { useAuthStore, type AuthBundle } from '@/stores/auth-store'
 
@@ -277,9 +279,15 @@ it('handles circular error causes and prioritizes translated stable error codes'
   expect(notify).toHaveBeenCalledTimes(1)
 })
 
-it.each([200, 401])(
-  'refreshes a 401 through the real auth client and only reports a terminal failure (refresh HTTP %i)',
-  async (refreshStatus) => {
+it.each([
+  { refreshStatus: 200, superseded: false },
+  { refreshStatus: 401, superseded: false },
+  { refreshStatus: 429, superseded: false },
+  { refreshStatus: 503, superseded: false },
+  { refreshStatus: 200, superseded: true },
+])(
+  'keeps refresh failures distinct from revoked or superseded credentials (HTTP $refreshStatus, superseded $superseded)',
+  async ({ refreshStatus, superseded }) => {
     window.history.replaceState({}, '', '/sign-in')
     const original: AuthBundle = {
       access_token: 'expired-access',
@@ -304,23 +312,32 @@ it.each([200, 401])(
       access_expires_at: 2_000_000_000,
     }
     const open = vi.spyOn(XMLHttpRequest.prototype, 'open')
-    vi.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(
-      function (this: XMLHttpRequest) {
-        Object.defineProperties(this, {
-          status: { value: refreshStatus, configurable: true },
-          statusText: { value: 'Refresh response', configurable: true },
-          responseText: {
-            value: JSON.stringify({
-              success: refreshStatus === 200,
-              data: fresh,
-            }),
-            configurable: true,
+    vi.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(function (
+      this: XMLHttpRequest
+    ) {
+      if (superseded) {
+        applyAuthBundle(
+          {
+            ...fresh,
+            session: { ...fresh.session, sid: 'replacement-session' },
           },
-          readyState: { value: 4, configurable: true },
-        })
-        this.onloadend?.(new ProgressEvent('loadend'))
+          false
+        )
       }
-    )
+      Object.defineProperties(this, {
+        status: { value: refreshStatus, configurable: true },
+        statusText: { value: 'Refresh response', configurable: true },
+        responseText: {
+          value: JSON.stringify({
+            success: refreshStatus === 200,
+            data: fresh,
+          }),
+          configurable: true,
+        },
+        readyState: { value: 4, configurable: true },
+      })
+      this.onloadend?.(new ProgressEvent('loadend'))
+    })
     let requests = 0
     api.defaults.adapter = async (config) => {
       requests++
@@ -344,25 +361,47 @@ it.each([200, 401])(
     }
     const notify = vi.spyOn(toast, 'error').mockReturnValue('error')
     const client = createAppQueryClient()
+    let reported: unknown
     await client
       .fetchQuery({
         queryKey: ['refresh', refreshStatus],
         queryFn: () => api.get('/protected'),
         retry: false,
       })
-      .catch(handleServerError)
+      .catch((error: unknown) => {
+        reported = error
+        handleServerError(error)
+      })
     expect(open).toHaveBeenCalledTimes(1)
     expect(open.mock.calls[0][1]).toBe('/api/user/auth/refresh')
-    if (refreshStatus === 200) {
+    if (superseded) {
+      expect(requests).toBe(1)
+      expect(getServerErrorStatus(reported)).toBe(401)
+      expect(useAuthStore.getState().auth.session?.sid).toBe(
+        'replacement-session'
+      )
+      expect(useAuthStore.getState().auth.accessToken).toBe('fresh-access')
+    } else if (refreshStatus === 200) {
       expect(requests).toBe(2)
       expect(notify).not.toHaveBeenCalled()
       expect(useAuthStore.getState().auth.accessToken).toBe('fresh-access')
-    } else {
+    } else if (refreshStatus === 401) {
       expect(requests).toBe(1)
       expect(notify.mock.calls.map(([message]) => message)).toEqual([
         'Session expired!',
       ])
       expect(useAuthStore.getState().auth.accessToken).toBeNull()
+    } else {
+      expect(requests).toBe(1)
+      expect(notify.mock.calls.map(([message]) => message)).toEqual([
+        'Please try again later.',
+      ])
+      expect(getServerErrorStatus(reported)).toBeUndefined()
+      expect(reported).toBeInstanceOf(Error)
+      expect(reported).not.toHaveProperty('cause')
+      expect(reported).not.toHaveProperty('config')
+      expect(useAuthStore.getState().auth.accessToken).toBe('expired-access')
+      expect(useAuthStore.getState().auth.bootstrapState).toBe('idle')
     }
     client.clear()
   }

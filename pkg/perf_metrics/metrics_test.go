@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -33,8 +34,79 @@ import (
 	promdto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+func TestComponentObserversPersistBeforeStopping(t *testing.T) {
+	// InitContext starts live collectors as well as the observer under test.
+	// Keep their quiet-hour samples out of other tests' diagnostic windows.
+	gatewayLoad.mu.Lock()
+	oldRunning, oldObserving, oldEpoch := gatewayLoad.running, gatewayLoad.observing, gatewayLoad.epoch
+	oldActive, oldHour, oldBuckets := gatewayLoad.active, gatewayLoad.hour, gatewayLoad.buckets
+	gatewayLoad.running, gatewayLoad.observing, gatewayLoad.epoch = false, false, 0
+	gatewayLoad.active, gatewayLoad.hour, gatewayLoad.buckets = 0, 0, nil
+	gatewayLoad.mu.Unlock()
+	oldLiveMetrics := liveMetrics
+	liveMetrics = &liveCollector{now: time.Now, instance: gatewayLoad.instance}
+	t.Cleanup(func() {
+		gatewayLoad.mu.Lock()
+		gatewayLoad.running, gatewayLoad.observing, gatewayLoad.epoch = oldRunning, oldObserving, oldEpoch
+		gatewayLoad.active, gatewayLoad.hour, gatewayLoad.buckets = oldActive, oldHour, oldBuckets
+		gatewayLoad.mu.Unlock()
+		liveMetrics = oldLiveMetrics
+	})
+	var dialect gorm.Dialector = sqlite.Open(filepath.Join(t.TempDir(), "component.db"))
+	switch os.Getenv("TEST_TASK_DB_DIALECT") {
+	case "mysql":
+		require.NotEmpty(t, os.Getenv("TEST_MYSQL_DSN"))
+		dialect = mysql.Open(os.Getenv("TEST_MYSQL_DSN"))
+	case "postgres":
+		require.NotEmpty(t, os.Getenv("TEST_POSTGRES_DSN"))
+		dialect = postgres.Open(os.Getenv("TEST_POSTGRES_DSN"))
+	}
+	db, err := gorm.Open(dialect, &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	oldDB, oldNode, oldComponent := model.DB, common.NodeName, common.AppComponent
+	model.DB, common.NodeName = db, "component-fixture"
+	t.Cleanup(func() {
+		model.DB, common.NodeName, common.AppComponent = oldDB, oldNode, oldComponent
+		require.NoError(t, sqlDB.Close())
+	})
+	t.Setenv("DASHBOARD_OBSERVATIONS_ENABLED", "true")
+	t.Setenv("DASHBOARD_BUSINESS_SOURCE", "")
+	t.Setenv("DASHBOARD_METRIC_NODES", "")
+	t.Setenv("METRICS_TOKEN", "")
+	require.NoError(t, db.AutoMigrate(&model.DashboardObservation{}))
+	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&model.DashboardObservation{})) })
+	for _, component := range []string{common.ComponentManagement, common.ComponentSync, common.ComponentJobs, common.ComponentTrace, common.ComponentGateway} {
+		t.Run(component, func(t *testing.T) {
+			common.AppComponent = component
+			require.Nil(t, dashboardObserver.Load())
+			stop := InitContext(t.Context())
+			t.Cleanup(stop)
+			observer := dashboardObserver.Load()
+			if component == common.ComponentGateway {
+				require.NotNil(t, observer)
+				observer.Record("fixture-user", Sample{Model: "fixture-model", Success: true, LatencyMs: 42}, time.Now())
+			} else {
+				assert.Nil(t, observer, "workers must not publish fabricated zero-request samples")
+			}
+			stop()
+			require.Nil(t, dashboardObserver.Load(), "stop joins the writer before database close")
+			if observer != nil {
+				var rows []model.DashboardObservation
+				require.NoError(t, db.Where("username = ?", "fixture-user").Find(&rows).Error)
+				require.Len(t, rows, 1)
+				assert.EqualValues(t, 1, rows[0].Requests)
+				assert.EqualValues(t, 42, rows[0].LatencySumMS)
+			}
+		})
+	}
+}
 
 func usePrometheusQueryFixture(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
@@ -141,6 +213,104 @@ func TestNativeDashboardMonitoringHistoryAndIntervalStats(t *testing.T) {
 			assert.Less(t, coverage.ObservedFrom, coverage.ObservedUntil)
 		}
 	}
+}
+
+func TestDashboardNetThroughput(t *testing.T) {
+	end := time.Now().Add(-time.Minute).Unix() / 5 * 5
+	usePrometheusQueryFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if !assert.NoError(t, r.ParseForm()) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		expression := r.Form.Get("query")
+		assert.Contains(t, expression, `direction="input"`)
+		assert.Contains(t, expression, `kind=~"read|write"`)
+		assert.Contains(t, expression, `direction="output"`)
+		assert.Contains(t, expression, `channel=~"2"`)
+		assert.Contains(t, expression, `[20s]`)
+		assert.NotContains(t, expression, "private-user")
+		_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[
+			{"metric":{"dashboard_ref":"q0","model":"m1"},"values":[[%d,"0"]]},
+			{"metric":{"dashboard_ref":"q1","node":"ran-us2"},"values":[[%d,"5"]]}
+		]}}`, end-5, end-5)
+	})
+	query := model.DashboardQuery{From: (end - 60) * 1000, To: end * 1000, IntervalMS: 5000, Queries: []model.DashboardTarget{
+		{RefID: "in", Metric: "monitor_net_input_tps", GroupBy: "model", Filters: model.DashboardFilters{Channels: []int{2}}},
+		{RefID: "out", Metric: "monitor_net_output_tps", GroupBy: "node"},
+		{RefID: "user", Metric: "monitor_net_input_tps", Filters: model.DashboardFilters{Users: []string{"private-user"}}},
+	}}
+	result, err := QueryDashboardCompleteData(t.Context(), query)
+	require.NoError(t, err)
+	require.Len(t, result.Series, 3)
+	for _, series := range result.Series {
+		require.NotEmpty(t, series.Points)
+		last := series.Points[len(series.Points)-1]
+		switch series.RefID {
+		case "in":
+			assert.Equal(t, "m1", series.Labels["model"])
+			require.NotNil(t, last.Value)
+			assert.Zero(t, *last.Value, "a fully cached window is a measured zero")
+		case "out":
+			assert.Equal(t, "ran-us2", series.Labels["node"])
+			require.NotNil(t, last.Value)
+			assert.Equal(t, 5.0, *last.Value)
+		case "user":
+			assert.Nil(t, last.Value, "no global fallback for a user selection")
+		}
+	}
+	for _, c := range result.Coverage {
+		if c.RefID == "user" {
+			assert.Equal(t, "monitoring_dimensions_unavailable", c.Reason)
+		} else {
+			assert.Equal(t, "count:tok/s", c.Unit)
+		}
+	}
+}
+
+func TestDashboardNetThroughputPromQL(t *testing.T) {
+	tool := os.Getenv("TEST_NET_TPS_PROMTOOL")
+	if tool == "" {
+		t.Skip("set TEST_NET_TPS_PROMTOOL to the promtool binary")
+	}
+	input := model.DashboardTarget{Metric: "monitor_net_input_tps"}
+	total, _ := dashboardMonitoringExpression(input, 20, 20)
+	input.GroupBy = "model"
+	models, _ := dashboardMonitoringExpression(input, 20, 20)
+	output, _ := dashboardMonitoringExpression(model.DashboardTarget{Metric: "monitor_net_output_tps"}, 20, 20)
+	// Model A has two write TTLs, B has overlapping cache counts, C has no
+	// cache series. B must not reduce the effective input on A or C.
+	rules := fmt.Sprintf(`evaluation_interval: 5s
+fuzzy_compare: true
+tests:
+- interval: 5s
+  input_series:
+  - {series: 'new_api_tokens_total{node="a",slot="blue",model="A",direction="input"}', values: '0+500x4'}
+  - {series: 'new_api_tokens_total{node="a",slot="blue",model="A",direction="output"}', values: '0+15x4'}
+  - {series: 'new_api_cache_tokens_total{node="a",slot="blue",model="A",kind="read"}', values: '0+200x4'}
+  - {series: 'new_api_cache_tokens_total{node="a",slot="blue",model="A",kind="write",ttl="5m"}', values: '0+100x4'}
+  - {series: 'new_api_cache_tokens_total{node="a",slot="blue",model="A",kind="write",ttl="1h"}', values: '0+50x4'}
+  - {series: 'new_api_tokens_total{node="a",slot="blue",model="B",direction="input"}', values: '0+5x4'}
+  - {series: 'new_api_cache_tokens_total{node="a",slot="blue",model="B",kind="read"}', values: '0+15x4'}
+  - {series: 'new_api_tokens_total{node="b",slot="green",model="C",direction="input"}', values: '0+50x4'}
+  - {series: 'new_api_tokens_total{node="b",slot="green",model="C",direction="output"}', values: '0+10x4'}
+  promql_expr_test:
+  - expr: %q
+    eval_time: 20s
+    exp_samples: [{labels: '{}', value: 40}]
+  - expr: %q
+    eval_time: 20s
+    exp_samples:
+    - {labels: '{model="A"}', value: 30}
+    - {labels: '{model="B"}', value: 0}
+    - {labels: '{model="C"}', value: 10}
+  - expr: %q
+    eval_time: 20s
+    exp_samples: [{labels: '{}', value: 5}]
+`, total, models, output)
+	path := filepath.Join(t.TempDir(), "throughput.yml")
+	require.NoError(t, os.WriteFile(path, []byte(rules), 0o600))
+	logs, err := exec.CommandContext(t.Context(), tool, "test", "rules", path).CombinedOutput()
+	require.NoError(t, err, "%s", logs)
 }
 
 func TestNativeDashboardMonitoringBatchIsolation(t *testing.T) {
@@ -732,6 +902,33 @@ func TestNativeDashboardConcurrencyPeakEnvelope(t *testing.T) {
 	}
 }
 
+func TestDashboardSuccessRatePreservesFlatSamplesDropsAndGaps(t *testing.T) {
+	input := make([]model.DashboardPoint, 25)
+	for i := range input {
+		rate := 100.0
+		input[i] = model.DashboardPoint{Ts: int64(i) * 60000, Value: &rate}
+	}
+	flat, err := dashboardSuccessRateShape(t.Context(), input, 7)
+	require.NoError(t, err)
+	assert.Equal(t, []model.DashboardPoint{input[0], input[4], input[8], input[12], input[16], input[20], input[24]}, flat)
+
+	*input[6].Value = 96
+	input[12].Value = nil
+	*input[18].Value = 87
+	selected, err := dashboardSuccessRateShape(t.Context(), input, 17)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(selected), 17)
+	for _, i := range []int{0, 6, 11, 12, 13, 18, 24} {
+		assert.Contains(t, selected, input[i])
+	}
+	for i, point := range selected {
+		assert.Contains(t, input, point)
+		if i > 0 {
+			assert.Greater(t, point.Ts, selected[i-1].Ts)
+		}
+	}
+}
+
 func TestNativeDashboardShapeBudget(t *testing.T) {
 	points := []model.DashboardPoint{}
 	for i, value := range []float64{1, 8, 1, 10, 1, 7, 1, math.NaN(), 0, 0, 3, 0} {
@@ -1146,6 +1343,45 @@ func TestGlobalDashboardPrometheusAggregation(t *testing.T) {
 	_, err = QueryGlobalDashboard(t.Context(), 3600, 60, "")
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, calls.Load(), "identical dashboard reads share the bounded cache")
+}
+
+func TestCalendarWeekKeepsModelTotalsWithoutFetchingUnusedModelHistory(t *testing.T) {
+	const last int64 = 1797387904
+	usePrometheusQueryFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if !assert.NoError(t, r.ParseForm()) {
+			return
+		}
+		budget, err := time.ParseDuration(r.Form.Get("timeout"))
+		if !assert.NoError(t, err) {
+			return
+		}
+		expression := r.Form.Get("query")
+		if r.URL.Path == "/api/v1/query" {
+			assert.Contains(t, expression, "sum by (model,le)")
+			if budget < 4*time.Second {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"scope":"model","model":"demo","stat":"requests"},"value":[%d,"41"]}]}}`, last)
+			return
+		}
+		assert.NotContains(t, expression, "sum by (model")
+		if r.Form.Get("start") != r.Form.Get("end") && budget < 3*time.Second {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"scope":"total","stat":"requests"},"values":[[%s,"9"]]}]}}`, r.Form.Get("end"))
+	})
+	result, err := QueryGlobalDashboardRange(t.Context(), 1796832000, last)
+	require.NoError(t, err)
+	require.Len(t, result.Diagnostics.Models, 1)
+	require.NotNil(t, result.Diagnostics.Models[0].RequestCount)
+	assert.Equal(t, 41.0, *result.Diagnostics.Models[0].RequestCount)
+	require.Len(t, result.Diagnostics.Hours, 155)
+	for _, hour := range result.Diagnostics.Hours[153:] {
+		require.NotNil(t, hour.RequestCount)
+		assert.Equal(t, 9.0, *hour.RequestCount)
+	}
 }
 
 func TestGlobalDashboardMissingAndFailedMonitoring(t *testing.T) {
@@ -1676,6 +1912,240 @@ func TestPrometheusRequestTokenDistributions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRequestCacheHitCollector(t *testing.T) {
+	old := exportedMetrics
+	t.Cleanup(func() { exportedMetrics = old; hotBuckets.Clear() })
+	for _, test := range []struct {
+		name                             string
+		usage                            *dto.Usage
+		exclusive, channelTest, canceled bool
+		want                             *float64
+	}{
+		{name: "inclusive", usage: &dto.Usage{PromptTokens: 1000, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 800}}, want: common.GetPointer(.8)},
+		{name: "exclusive", usage: &dto.Usage{PromptTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 800, CachedCreationTokens: 80}, ClaudeCacheCreation5mTokens: 60, ClaudeCacheCreation1hTokens: 40}, exclusive: true, want: common.GetPointer(.8)},
+		{name: "zero cache", usage: &dto.Usage{PromptTokens: 100}, want: common.GetPointer(0.0)},
+		{name: "all cache", usage: &dto.Usage{PromptTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 100}}, want: common.GetPointer(1.0)},
+		{name: "responses input", usage: &dto.Usage{InputTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 50}}, want: common.GetPointer(.5)},
+		{name: "canceled with reported usage", usage: &dto.Usage{PromptTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 50}}, canceled: true, want: common.GetPointer(.5)},
+		{name: "missing usage"},
+		{name: "empty usage", usage: &dto.Usage{}},
+		{name: "zero input", usage: &dto.Usage{CompletionTokens: 10}},
+		{name: "negative cache", usage: &dto.Usage{PromptTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: -1}}},
+		{name: "cache exceeds input", usage: &dto.Usage{PromptTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 101}}},
+		{name: "negative input", usage: &dto.Usage{PromptTokens: -1, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 100}}, exclusive: true},
+		{name: "saturated input", usage: &dto.Usage{PromptTokens: common.MaxQuota + 1, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 100}}},
+		{name: "saturated exclusive total", usage: &dto.Usage{PromptTokens: common.MaxQuota, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 100}}, exclusive: true},
+		{name: "invalid cache write", usage: &dto.Usage{PromptTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 50, CachedCreationTokens: -1}}, exclusive: true},
+		{name: "estimated usage", usage: &dto.Usage{PromptTokens: 100, BillingUsage: &dto.BillingUsage{Estimated: true}}},
+		{name: "channel test", usage: &dto.Usage{PromptTokens: 100}, channelTest: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := newPrometheusMetrics("cache-hit-fixture")
+			exportedMetrics = p
+			stop := p.startCacheHitCollector(t.Context())
+			t.Cleanup(stop)
+			info := &relaycommon.RelayInfo{OriginModelName: "fixture-model", StartTime: time.Now(), IsChannelTest: test.channelTest}
+			RecordRequestUsage(info, &dto.Usage{PromptTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 99}}, false)
+			RecordRequestUsage(info, test.usage, test.exclusive)
+			before, err := p.registry.Gather()
+			require.NoError(t, err)
+			for _, family := range before {
+				assert.NotEqual(t, "new_api_request_cache_hit_ratio", family.GetName(), "usage snapshots alone are not completed requests")
+			}
+			ctx := t.Context()
+			var apiErr *types.NewAPIError
+			if test.canceled {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+				apiErr = types.NewOpenAIError(context.Canceled, types.ErrorCodeDoRequestFailed, 500)
+			}
+			RecordRelayResult(ctx, info, apiErr)
+			stop()
+			families, err := p.registry.Gather()
+			require.NoError(t, err)
+			var histogram *promdto.Histogram
+			for _, family := range families {
+				if family.GetName() == "new_api_request_cache_hit_ratio" {
+					require.Len(t, family.Metric, 1)
+					histogram = family.Metric[0].Histogram
+				}
+			}
+			if test.want == nil {
+				assert.Nil(t, histogram, "unknown or invalid input cannot manufacture a cache ratio")
+				return
+			}
+			require.NotNil(t, histogram)
+			assert.EqualValues(t, 1, histogram.GetSampleCount())
+			assert.Equal(t, *test.want, histogram.GetSampleSum())
+			if *test.want == 0 {
+				assert.EqualValues(t, 1, histogram.Bucket[0].GetCumulativeCount(), "zero-hit samples remain exactly zero in quantiles")
+			}
+		})
+	}
+}
+
+func TestCacheHitCollectorNonblockingHandoffAndDrain(t *testing.T) {
+	p := newPrometheusMetrics("cache-hit-fixture")
+	p.cacheHitQueue = make(chan requestCacheHitSample, 1)
+	p.cacheHitAccepting = true
+	sample := requestCacheHitSample{model: "model", channel: "2", input: 100, read: 50}
+	p.enqueueCacheHit(sample)
+	p.enqueueCacheHit(sample)
+	assert.Len(t, p.cacheHitQueue, 1, "a full collector queue must not block a request")
+	p.cacheHitGate.Lock()
+	p.enqueueCacheHit(sample)
+	p.cacheHitGate.Unlock()
+	var dropped promdto.Metric
+	require.NoError(t, p.cacheHitDrops.Write(&dropped))
+	assert.Equal(t, 2.0, dropped.GetCounter().GetValue(), "full queue and concurrent lifecycle lock are visible omissions")
+	var lastDrop promdto.Metric
+	require.NoError(t, p.cacheHitLastDrop.Write(&lastDrop))
+	assert.Positive(t, lastDrop.GetGauge().GetValue(), "first drop is visible without a previous Prometheus counter sample")
+	stop := p.startCacheHitCollector(t.Context())
+	stop()
+	stop()
+	var observed promdto.Metric
+	metric, err := p.cacheHit.GetMetricWithLabelValues("model", "2")
+	require.NoError(t, err)
+	require.NoError(t, metric.(prometheus.Metric).Write(&observed))
+	assert.EqualValues(t, 1, observed.Histogram.GetSampleCount(), "shutdown drains each accepted observation once")
+	assert.Equal(t, .5, observed.Histogram.GetSampleSum())
+	p.enqueueCacheHit(sample)
+	assert.Empty(t, p.cacheHitQueue, "late request completion cannot strand samples after the consumer stops")
+	require.NoError(t, p.cacheHitDrops.Write(&dropped))
+	assert.Equal(t, 3.0, dropped.GetCounter().GetValue())
+	t.Run("bounded model cardinality", func(t *testing.T) {
+		p := newPrometheusMetrics("bounded-cache-hit-fixture")
+		stop := p.startCacheHitCollector(t.Context())
+		t.Cleanup(stop)
+		for i := range 130 {
+			p.recordRequestTokens(&relaycommon.RelayInfo{
+				OriginModelName: fmt.Sprintf("model-%d", i), ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 2},
+				PerformanceTokenUsage:    relaycommon.PerformanceTokenUsage{Input: 100, CacheRead: 50, Recorded: true},
+				PerformanceCacheHitValid: true,
+			})
+		}
+		stop()
+		families, err := p.registry.Gather()
+		require.NoError(t, err)
+		found := false
+		for _, family := range families {
+			if family.GetName() != "new_api_request_cache_hit_ratio" {
+				continue
+			}
+			found = true
+			assert.Len(t, family.Metric, 129, "128 model/channel pairs plus one overflow series")
+			count := uint64(0)
+			for _, metric := range family.Metric {
+				count += metric.Histogram.GetSampleCount()
+			}
+			assert.EqualValues(t, 130, count, "overflow keeps the observations without retaining new labels")
+		}
+		assert.True(t, found)
+	})
+}
+
+func TestDashboardCacheHitPercentiles(t *testing.T) {
+	end := time.Now().Add(-time.Minute).Unix() / 5 * 5
+	for _, test := range []struct {
+		name                     string
+		partial, absent, instant bool
+	}{
+		{name: "complete sampled interval", instant: true},
+		{name: "mixed collectors or dropped samples", partial: true, instant: true},
+		{name: "unavailable old history", absent: true, instant: true},
+		{name: "range coverage metadata", partial: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			usePrometheusQueryFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				require.NoError(t, r.ParseForm())
+				expression := r.Form.Get("query")
+				assert.Contains(t, expression, "histogram_quantile(")
+				assert.Contains(t, expression, "sum by (le)(increase(new_api_request_cache_hit_ratio_bucket")
+				assert.Contains(t, expression, `on(job,instance,node,slot)`)
+				assert.Contains(t, expression, "new_api_request_cache_hit_last_drop_seconds")
+				rows := []map[string]any{}
+				kind := "vector"
+				if !test.instant {
+					kind = "matrix"
+				}
+				if !test.absent {
+					for index, value := range []string{"90", "99"} {
+						row := map[string]any{"metric": map[string]string{"dashboard_ref": fmt.Sprintf("q%d", index)}}
+						if test.instant {
+							row["value"] = []any{end - 1, value}
+						} else {
+							row["values"] = [][]any{{end - 60, value}, {end - 5, value}}
+						}
+						rows = append(rows, row)
+					}
+				}
+				if test.partial {
+					row := map[string]any{"metric": map[string]string{"dashboard_ref": "q0", "cache_hit_coverage": "partial"}}
+					if test.instant {
+						row["value"] = []any{end - 1, "1"}
+					} else {
+						row["values"] = [][]any{{end - 60, "1"}}
+					}
+					rows = append(rows, row)
+				}
+				body, err := common.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": kind, "result": rows}})
+				require.NoError(t, err)
+				_, _ = w.Write(body)
+			})
+			query := model.DashboardQuery{From: (end - 60) * 1000, To: end * 1000, IntervalMS: 5000, Queries: []model.DashboardTarget{
+				{RefID: "P95", Metric: "monitor_cache_hit_p95_percent", Instant: test.instant},
+				{RefID: "P99", Metric: "monitor_cache_hit_p99_percent", Instant: test.instant},
+			}}
+			result, err := QueryDashboardCompleteData(t.Context(), query)
+			require.NoError(t, err)
+			require.Len(t, result.Series, 2, "coverage metadata never becomes a chart series")
+			require.Len(t, result.Coverage, 2)
+			for _, series := range result.Series {
+				assert.NotContains(t, series.Labels, "cache_hit_coverage")
+				if test.absent {
+					assert.Nil(t, series.Points[0].Value)
+				}
+			}
+			for _, coverage := range result.Coverage {
+				assert.Equal(t, "percent", coverage.Unit)
+				if test.absent {
+					assert.Equal(t, "monitoring_no_samples", coverage.Reason)
+				} else if test.partial && coverage.RefID == "P95" {
+					assert.Equal(t, "partial", coverage.Status)
+					assert.Equal(t, "monitoring_cache_hit_partial", coverage.Reason)
+				} else {
+					assert.Equal(t, "ok", coverage.Status)
+					assert.Equal(t, "monitoring_cache_hit_distribution", coverage.Reason)
+				}
+			}
+		})
+	}
+	queries := map[string]string{}
+	for name, target := range map[string]model.DashboardTarget{
+		"p95_all":      {Metric: "monitor_cache_hit_p95_percent"},
+		"p99_all":      {Metric: "monitor_cache_hit_p99_percent"},
+		"p95_nodes":    {Metric: "monitor_cache_hit_p95_percent", GroupBy: "node"},
+		"p99_selected": {Metric: "monitor_cache_hit_p99_percent", Filters: model.DashboardFilters{Nodes: []string{"node-b"}, Models: []string{"model-a"}, Channels: []int{2}}},
+	} {
+		queries[name], _ = dashboardMonitoringExpression(target, 60, 20)
+		queries["coverage_"+name] = dashboardCacheHitCoverageExpression(target, 60)
+	}
+	for _, target := range []model.DashboardTarget{
+		{Metric: "monitor_cache_hit_p95_percent", Filters: model.DashboardFilters{Users: []string{"user"}}},
+		{Metric: "monitor_cache_hit_p99_percent", GroupBy: "group"},
+	} {
+		expression, _ := dashboardMonitoringExpression(target, 60, 20)
+		assert.Empty(t, expression, "unsupported scopes cannot silently query global data")
+	}
+	if path := os.Getenv("TEST_CACHE_HIT_PROMQL_EXPORT"); path != "" {
+		encoded, err := common.Marshal(queries)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, encoded, 0o600))
 	}
 }
 

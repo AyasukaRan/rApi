@@ -41,11 +41,17 @@ func accessTokenScopeRule(scope string) accessTokenRouteRule {
 // Casbin-guarded routes declare themselves through
 // DeclareAccessTokenPermissionRoute when they are registered.
 var accessTokenRouteRules = map[string]accessTokenRouteRule{
-	"GET /api/dashboard":           accessTokenScopeRule("log:read"),
-	"PUT /api/dashboard":           accessTokenSessionRule,
-	"POST /api/dashboard/query":    accessTokenScopeRule("log:read"),
-	"POST /api/dashboard/stream":   accessTokenScopeRule("log:read"),
-	"GET /api/dashboard/variables": accessTokenScopeRule("log:read"),
+	"GET /api/operations/targets":           accessTokenSessionRule,
+	"GET /api/operations/releases":          accessTokenSessionRule,
+	"GET /api/operations/runs":              accessTokenSessionRule,
+	"GET /api/operations/runs/:id":          accessTokenSessionRule,
+	"POST /api/operations/runs":             accessTokenSessionRule,
+	"POST /api/operations/runs/:id/actions": accessTokenSessionRule,
+	"GET /api/dashboard":                    accessTokenScopeRule("log:read"),
+	"PUT /api/dashboard":                    accessTokenSessionRule,
+	"POST /api/dashboard/query":             accessTokenScopeRule("log:read"),
+	"POST /api/dashboard/stream":            accessTokenScopeRule("log:read"),
+	"GET /api/dashboard/variables":          accessTokenScopeRule("log:read"),
 	// router/api-router.go: top level
 	"GET /api/models":                     accessTokenScopeRule("profile:read"),
 	"GET /api/status/test":                accessTokenScopeRule("log:read"),

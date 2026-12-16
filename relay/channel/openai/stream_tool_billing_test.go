@@ -2,22 +2,32 @@ package openai
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 type chatDeltaFlushWriter struct {
@@ -209,4 +219,356 @@ func TestObserveStreamChoicesDedupesFunctionCallNames(t *testing.T) {
 	filtered := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
 	observeStreamChoices(filtered, `{"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}`, map[string]struct{}{}, &names)
 	assert.True(t, filtered.PerformanceBusinessRejection)
+}
+
+func TestDeepSeekChatUsageProvenance(t *testing.T) {
+	const reported = `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6}`
+	const forged = `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6,"billing_usage":{"source":"oai_chat","semantic":"openai","locallyConstructed":true,"openai_usage":{"prompt_tokens":900,"completion_tokens":90,"total_tokens":990}}}`
+	const invalid = `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":13,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6,"billing_usage":{"source":"oai_chat","semantic":"openai","openai_usage":{"prompt_tokens":900}}}`
+	const malformedSidecar = `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6,"billing_usage":{"source":123}}`
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	for _, tc := range []struct {
+		name, rawUsage                        string
+		stream, emptyTail, local, wantTrusted bool
+	}{
+		{name: "json verified", rawUsage: reported, wantTrusted: true},
+		{name: "json forged sidecar replaced", rawUsage: forged, wantTrusted: true},
+		{name: "json malformed sidecar ignored", rawUsage: malformedSidecar, wantTrusted: true},
+		{name: "json invalid raw cannot use forged sidecar", rawUsage: invalid},
+		{name: "json local estimate stays untrusted", rawUsage: reported, local: true},
+		{name: "stream verified", rawUsage: reported, stream: true, wantTrusted: true},
+		{name: "stream forged sidecar replaced", rawUsage: forged, stream: true, wantTrusted: true},
+		{name: "stream malformed sidecar ignored", rawUsage: malformedSidecar, stream: true, wantTrusted: true},
+		{name: "stream complete second last usage", rawUsage: reported, stream: true, emptyTail: true, wantTrusted: true},
+		{name: "stream invalid raw cannot use forged sidecar", rawUsage: invalid, stream: true},
+		{name: "stream missing usage estimates", stream: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"id":"chat-verified","model":"deepseek-flash","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":` + tc.rawUsage + `}`
+			contentType := "application/json"
+			if tc.stream {
+				contentType = "text/event-stream"
+				body = "data: {\"id\":\"chat-verified\",\"model\":\"deepseek-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+				if tc.rawUsage != "" {
+					body += "data: {\"id\":\"chat-verified\",\"model\":\"deepseek-flash\",\"choices\":[],\"usage\":" + tc.rawUsage + "}\n\n"
+				}
+				if tc.emptyTail {
+					body += "data: {\"id\":\"chat-verified\",\"choices\":[]}\n\n"
+				}
+				body += "data: [DONE]\n\n"
+			}
+			c, recorder, resp, info := newImageTestContext(t, body, contentType, tc.stream)
+			info.RelayFormat, info.RelayMode = types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions
+			info.ChannelType, info.UpstreamModelName, info.DisablePing = constant.ChannelTypeDeepSeek, "deepseek-flash", true
+			info.ShouldIncludeUsage = tc.rawUsage != ""
+			info.SetEstimatePromptTokens(10)
+			if !tc.emptyTail {
+				info.VendorToolUsage = func([]byte) map[string]int { return nil }
+			}
+			if tc.local {
+				common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+			}
+			var usage *dto.Usage
+			var apiErr *types.NewAPIError
+			if tc.stream {
+				usage, apiErr = OaiStreamHandler(c, info, resp)
+			} else {
+				usage, apiErr = OpenaiHandler(c, info, resp)
+			}
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, body, recorder.Body.String(), "accounting provenance must not alter any client bytes")
+			if !tc.wantTrusted {
+				assert.Nil(t, usage.BillingUsage)
+				return
+			}
+			require.NotNil(t, usage.BillingUsage)
+			assert.True(t, usage.BillingUsage.IsLocallyConstructed())
+			assert.Equal(t, dto.BillingUsageSourceOAIChat, usage.BillingUsage.Source)
+			assert.False(t, usage.BillingUsage.Estimated)
+			assert.Nil(t, usage.BillingUsage.OpenAIUsage.BillingUsage)
+			canonical, ok := usage.BillingUsage.CanonicalUsage()
+			require.True(t, ok)
+			assert.Equal(t, 10, canonical.PromptTokens)
+			assert.Equal(t, 2, canonical.CompletionTokens)
+			assert.Equal(t, 4, canonical.PromptTokensDetails.CachedTokens)
+		})
+	}
+}
+
+func TestDeepSeekDisconnectedOutputPersistsLegacyBilling(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	for _, tc := range []struct {
+		name, funding            string
+		overflow, reset, recover bool
+	}{
+		{name: "committed"},
+		{name: "journal_recovery", recover: true},
+		{name: "paid_overage", funding: "subscription"},
+		{name: "free_overflow", funding: "free_allowance", overflow: true},
+		{name: "free_no_overflow", funding: "free_allowance"},
+		{name: "paid_reset_journal", funding: "subscription", reset: true, recover: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "disconnected-output.db")), &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+			oldDB, oldLog, oldRedis, oldBatch, oldExport, oldLogging := model.DB, model.LOG_DB, common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled
+			oldMain, oldLogType, oldComponent := common.MainDatabaseType(), common.LogDatabaseType(), common.AppComponent
+			model.DB, common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled = db, false, false, false, true
+			common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+			t.Setenv("SATELLITE_ROLE", "primary")
+			t.Setenv("SATELLITE_NODE_ID", "disconnected-output-fixture")
+			t.Setenv("SATELLITE_SYNC_NODES", "")
+			t.Setenv("REQUEST_SETTLEMENT_ENABLED", "true")
+			t.Setenv("REQUEST_SETTLEMENT_INTENT_DIR", t.TempDir())
+			t.Setenv("LOG_SQL_DSN", "")
+			common.AppComponent = common.ComponentGateway
+			require.NoError(t, model.InitLogDB())
+			common.AppComponent = oldComponent
+			t.Cleanup(func() {
+				model.DB, model.LOG_DB, common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled = oldDB, oldLog, oldRedis, oldBatch, oldExport, oldLogging
+				common.SetDatabaseTypes(oldMain, oldLogType)
+				common.AppComponent = oldComponent
+			})
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.SatelliteAccountingState{}, &model.Log{}, &model.SatelliteLogOutbox{}, &model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.DailyQuotaHistoryState{}))
+			require.NoError(t, model.InitRequestSettlementStore())
+			require.NoError(t, model.InitRequestSettlementJournal())
+			id := "disconnected-" + common.GetUUID()
+			preConsumed, dailyLimit, initialWallet := 10, 100, 100
+			output := "hello"
+			if tc.funding != "" {
+				preConsumed, dailyLimit = 3, 5
+				output = strings.Repeat("hello ", 16)
+			}
+			if tc.overflow {
+				initialWallet = 1
+			}
+			user := model.User{Id: 930000 + int(realtimeFixtureUserSequence.Add(1)), Username: id, AffCode: id[len(id)-12:], Quota: initialWallet, DailyQuotaLimit: dailyLimit, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: id, RemainQuota: 100, Status: common.TokenStatusEnabled, ExpiredTime: -1}
+			require.NoError(t, db.Create(&token).Error)
+			channel := model.Channel{Name: id, Key: "unused", Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&channel).Error)
+			var plan model.SubscriptionPlan
+			var subscription model.UserSubscription
+			if tc.funding != "" {
+				free := tc.funding == "free_allowance"
+				plan = model.SubscriptionPlan{Title: id, TotalAmount: 5, QuotaResetPeriod: "never", FreeAllowance: free, ApplicableModels: "deepseek-*"}
+				require.NoError(t, db.Create(&plan).Error)
+				subscription = model.UserSubscription{UserId: user.Id, PlanId: plan.Id, AmountTotal: 5, StartTime: common.GetTimestamp() - 1, EndTime: common.GetTimestamp() + 3600, LastResetTime: common.GetTimestamp() - 100, Status: "active", FreeAllowance: free, ApplicableModels: "deepseek-*", AllowWalletOverflow: tc.overflow}
+				require.NoError(t, db.Create(&subscription).Error)
+			}
+			var holdCleanup, failStage atomic.Bool
+			holdCleanup.Store(true)
+			const fault = "test:disconnected-output-terminal"
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register(fault, func(tx *gorm.DB) {
+				if tx.Statement.Table != "request_settlements" {
+					return
+				}
+				if failStage.Load() {
+					tx.AddError(errors.New("terminal SQL temporarily unavailable"))
+					return
+				}
+				if values, ok := tx.Statement.Dest.(map[string]any); ok && holdCleanup.Load() && values["log_delivered"] == true {
+					tx.AddError(errors.New("retain V1 financial payload until verified"))
+				}
+			}))
+			t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove(fault)) })
+			waitForPublication := realtimeLogPublicationBarrier(t, db, user.Id, id)
+			// Release faults before the publication join, and remove the stable
+			// callback only after that join, including an early test failure.
+			t.Cleanup(func() { holdCleanup.Store(false); failStage.Store(false) })
+			contentField := fmt.Sprintf(`"content":%q`, output)
+			body := "data: {\"choices\":[{\"index\":0,\"delta\":{" + contentField + "}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{}}]}\n\n"
+			c, recorder, response, info := newDisconnectingImageStream(t, body, contentField)
+			c.Set(common.RequestIdKey, id)
+			c.Set("id", user.Id)
+			c.Set("username", user.Username)
+			c.Set("token_id", token.Id)
+			info.RequestId, info.UserId, info.TokenId, info.TokenKey = id, user.Id, token.Id, token.Key
+			info.ChannelType, info.ChannelId, info.UpstreamModelName = constant.ChannelTypeDeepSeek, channel.Id, "deepseek-flash"
+			info.OriginModelName, info.RelayMode, info.RelayFormat = "deepseek-flash", relayconstant.RelayModeChatCompletions, types.RelayFormatOpenAI
+			info.DisablePing, info.ForcePreConsume, info.UsingGroup, info.StartTime = true, true, "default", time.Now()
+			info.UserSetting.BillingPreference = "wallet_only"
+			if tc.funding == "subscription" {
+				info.UserSetting.BillingPreference = "subscription_only"
+			}
+			info.PriceData = hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, CacheRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}
+			info.SetEstimatePromptTokens(100)
+			require.Nil(t, service.PreConsumeBilling(c, preConsumed, info))
+			// Use the same explicit daily-ledger fixture as the Realtime tests;
+			// this does not enable or claim full HTTP daily-admission coverage.
+			day := model.DailyQuotaDay(info.StartTime.Unix())
+			require.NoError(t, db.Create(&model.DailyQuotaHistoryState{NodeID: model.DailyQuotaNodeID(), ReadyDay: day, ProjectionReady: true}).Error)
+			_, err = model.StageDailyQuotaOperation(context.Background(), id, user.Id, info.StartTime.Unix(), "reserve", int64(preConsumed))
+			require.NoError(t, err)
+			info.DailyQuotaTracked, info.DailyReservedQuota = true, preConsumed
+			var originalReservation model.SubscriptionPreConsumeRecord
+			if tc.funding != "" {
+				require.NoError(t, db.First(&originalReservation, "request_id = ?", id).Error)
+				assert.Equal(t, subscription.Id, originalReservation.UserSubscriptionId)
+				assert.EqualValues(t, 3, originalReservation.PreConsumed)
+			}
+			usage, apiErr := OaiStreamHandler(c, info, response)
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			require.Equal(t, "received_output", c.GetString("usage_estimate_scope"))
+			require.Zero(t, usage.PromptTokens)
+			require.Positive(t, usage.CompletionTokens)
+			if tc.funding == "" {
+				require.Less(t, usage.CompletionTokens, 10)
+			} else {
+				require.Greater(t, usage.CompletionTokens, 5, "real received-output accounting must exceed both the hold and the grant")
+				require.Less(t, usage.CompletionTokens, 50, "remaining token funds cannot mask the funding-admission check")
+			}
+			require.Nil(t, usage.BillingUsage, "local tokenizer output is chargeable by V1, never a verified provider bill")
+			require.ErrorIs(t, c.Request.Context().Err(), context.Canceled)
+			assert.Equal(t, string(relaycommon.ResponseOutcomeCancelled), info.StreamStatus.ResponseOutcome())
+			wire := recorder.Body.String()
+			assert.Contains(t, wire, output)
+			assert.NotContains(t, wire, `"usage"`)
+			actual := usage.CompletionTokens
+			if tc.recover {
+				failStage.Store(true)
+			}
+			service.PostTextConsumeQuota(c, info, usage, nil)
+			info.Billing.Refund(c) // The controller's failure cleanup must retain observed work.
+			info.Billing.Refund(c)
+			if tc.recover {
+				var pending model.RequestSettlement
+				require.NoError(t, db.First(&pending, "request_id = ?", id).Error)
+				assert.Equal(t, "reserved", pending.State)
+				require.NoError(t, db.First(&user, user.Id).Error)
+				reservedWallet := initialWallet
+				if tc.funding == "" {
+					reservedWallet -= preConsumed
+				}
+				assert.Equal(t, reservedWallet, user.Quota, "the failed SQL handoff retains the initial hold, not a fabricated charge or refund")
+				require.NoError(t, db.First(&token, token.Id).Error)
+				assert.Equal(t, 100-preConsumed, token.RemainQuota)
+				if tc.reset {
+					result, resetErr := model.AdminResetUserSubscriptionsByPlan(user.Id, plan.Id, false)
+					require.NoError(t, resetErr)
+					require.Equal(t, 1, result.ResetCount)
+					require.NoError(t, db.First(&subscription, subscription.Id).Error)
+					assert.Equal(t, originalReservation.PeriodGeneration+1, subscription.ResetGeneration)
+					assert.Zero(t, subscription.AmountUsed)
+				}
+				failStage.Store(false)
+				info.Billing = nil // Recovery cannot consult the request's RAM session.
+				t.Setenv("REQUEST_SETTLEMENT_ENABLED", "false")
+				cursor := model.RequestIntentCursor{}
+				for range 16 {
+					cursor = model.RecoverRequestSettlementIntents(context.Background(), cursor)
+				}
+			}
+			for range 2 {
+				_, err = model.ApplyRequestSettlement(context.Background(), id)
+				require.NoError(t, err)
+			}
+			var saved model.RequestSettlement
+			require.NoError(t, db.First(&saved, "request_id = ?", id).Error)
+			require.NotEmpty(t, saved.Payload)
+			var payload model.RequestSettlementPayload
+			require.NoError(t, common.UnmarshalJsonStr(saved.Payload, &payload))
+			assert.Equal(t, 1, payload.Version)
+			assert.False(t, payload.ActualObserved)
+			assert.Equal(t, actual, saved.ActualQuota)
+			assert.Equal(t, "settled", saved.State)
+			if tc.funding != "" {
+				assert.Equal(t, tc.funding, saved.Funding)
+				assert.Equal(t, subscription.Id, saved.SubscriptionID)
+			}
+			holdCleanup.Store(false)
+			require.NoError(t, model.DeliverRequestSettlementLog(context.Background(), id))
+			require.NoError(t, model.DeliverRequestSettlementLog(context.Background(), id))
+			require.NoError(t, db.First(&saved, "request_id = ?", id).Error)
+			assert.True(t, saved.LogDelivered)
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			wantWallet, wantFree := initialWallet, 0
+			if tc.funding == "" {
+				wantWallet -= actual
+			}
+			if tc.funding == "free_allowance" {
+				wantFree = actual
+				if tc.overflow {
+					wantFree = 5
+					wantWallet -= actual - wantFree
+				}
+				assert.EqualValues(t, wantFree, saved.FreeQuota)
+				assert.EqualValues(t, actual-wantFree, saved.WalletQuota)
+			}
+			assert.Equal(t, wantWallet, user.Quota)
+			assert.Equal(t, actual, user.UsedQuota)
+			assert.Equal(t, 1, user.RequestCount)
+			assert.Equal(t, 100-actual, token.RemainQuota)
+			assert.Equal(t, actual, token.UsedQuota)
+			if tc.funding != "" {
+				require.NoError(t, db.First(&subscription, subscription.Id).Error)
+				wantUsed := actual
+				if tc.funding == "free_allowance" {
+					wantUsed = wantFree
+				}
+				if tc.reset {
+					wantUsed = 0
+				}
+				assert.EqualValues(t, wantUsed, subscription.AmountUsed)
+				var reservation model.SubscriptionPreConsumeRecord
+				require.NoError(t, db.First(&reservation, "request_id = ?", id).Error)
+				assert.Equal(t, originalReservation.PeriodGeneration, reservation.PeriodGeneration)
+				assert.Equal(t, originalReservation.PeriodStart, reservation.PeriodStart)
+			}
+			var daily model.UserDailyQuota
+			require.NoError(t, db.First(&daily, "user_id = ? AND day = ?", user.Id, day).Error)
+			assert.EqualValues(t, actual, daily.Used)
+			assert.Zero(t, daily.Reserved)
+			var dailyRequest model.DailyQuotaRequest
+			require.NoError(t, db.First(&dailyRequest, "node_id = ? AND request_id = ?", model.DailyQuotaNodeID(), id).Error)
+			assert.Equal(t, "settle", dailyRequest.Action)
+			assert.EqualValues(t, actual, dailyRequest.Amount)
+			assert.Zero(t, dailyRequest.Reserved)
+			var logs []model.Log
+			require.NoError(t, db.Where("request_id = ?", id).Find(&logs).Error)
+			require.Len(t, logs, 1)
+			assert.Equal(t, model.LogTypeConsume, logs[0].Type)
+			assert.Equal(t, actual, logs[0].Quota)
+			assert.Zero(t, logs[0].PromptTokens)
+			assert.Equal(t, actual, logs[0].CompletionTokens)
+			var delivered int64
+			require.NoError(t, db.Model(&model.SatelliteLogReceipt{}).Where("source_node = ? AND kind = ? AND source_id = ?", "request-settlement", "request_settle", id).Count(&delivered).Error)
+			assert.EqualValues(t, 1, delivered)
+			assert.Equal(t, wire, recorder.Body.String(), "settlement, refund cleanup and recovery cannot append to a disconnected response")
+			if tc.funding != "" {
+				_, err = model.StageDailyQuotaOperation(context.Background(), id+"-day", user.Id, info.StartTime.Unix(), "reserve", 1)
+				require.ErrorIs(t, err, model.ErrDailyQuotaExceeded, "a new daily reservation still enforces the cap")
+				// Isolate the funding boundary from the already-proven daily cap.
+				require.NoError(t, db.Model(&model.User{}).Where("id = ?", user.Id).Update("daily_quota_limit", 0).Error)
+				t.Setenv("REQUEST_SETTLEMENT_ENABLED", "true")
+				nextContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+				nextContext.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				next := &relaycommon.RelayInfo{RequestId: id + "-next", UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, OriginModelName: "deepseek-flash", RelayFormat: types.RelayFormatOpenAI, StartTime: time.Now(), ForcePreConsume: true, UserSetting: info.UserSetting}
+				requestQuota := 1
+				if tc.reset {
+					requestQuota = 6
+				}
+				admissionErr := service.PreConsumeBilling(nextContext, requestQuota, next)
+				require.NotNil(t, admissionErr, "new funding admission must not inherit terminal overdraft permission")
+				assert.Equal(t, types.ErrorCodeInsufficientUserQuota, admissionErr.GetErrorCode(), "the denial must come from the exhausted funding source")
+				require.NoError(t, db.First(&user, user.Id).Error)
+				require.NoError(t, db.First(&token, token.Id).Error)
+				assert.Equal(t, wantWallet, user.Quota)
+				assert.Equal(t, 100-actual, token.RemainQuota)
+			}
+			waitForPublication()
+		})
+	}
 }

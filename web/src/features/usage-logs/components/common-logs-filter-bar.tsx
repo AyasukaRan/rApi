@@ -401,7 +401,19 @@ export function CommonLogsFilterBar<TData>(
         end={(filters.timeRange && displayedRange?.end) || filters.endTime}
         preset={filters.timeRange}
         className='min-w-0 flex-1'
-        onPresetSelect={(timeRange) => handleApply({ ...filters, timeRange })}
+        onPresetSelect={(timeRange) => {
+          if (timeRange === 'yesterday') {
+            const { start, end } = getRelativeLogTimeRange(timeRange)
+            handleApply({
+              ...filters,
+              timeRange: undefined,
+              startTime: start,
+              endTime: end,
+            })
+            return
+          }
+          handleApply({ ...filters, timeRange })
+        }}
         onChange={({ start, end }) => {
           const nextFilters = {
             ...filters,

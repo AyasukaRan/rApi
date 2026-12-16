@@ -34,13 +34,16 @@ import {
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import i18next from 'i18next'
 import { useState } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { formatNumber } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
+import type { LogStatistics } from '../../types'
 import { CommonLogsStats } from '../common-logs-stats'
 import { UsageLogsProvider, useUsageLogsContext } from '../usage-logs-provider'
 
@@ -63,7 +66,9 @@ const stats = {
     unrecorded_count: 0,
   },
 }
-const response = (data = stats) => ({ data: { success: true, data } })
+const response = (data: LogStatistics = stats) => ({
+  data: { success: true, data },
+})
 function Controls(props: { live?: boolean }) {
   const [connected, setConnected] = useState(false)
   const [liveEnabled, setLiveEnabled] = useState(false)
@@ -102,7 +107,17 @@ function Controls(props: { live?: boolean }) {
       <CommonLogsStats
         livePreset={liveEnabled ? 'today' : undefined}
         streamConnected={connected}
-        liveStats={liveEnabled ? { ...stats, rpm: 37 } : undefined}
+        liveStats={
+          liveEnabled
+            ? {
+                ...stats,
+                rpm: 37,
+                input_tpm: 110,
+                output_tpm: 90,
+                cache_tpm: 3800,
+              }
+            : undefined
+        }
       />
     </>
   )
@@ -150,14 +165,81 @@ async function renderStats(
   await screen.findByRole('button', { name: 'Toggle amounts' })
   return { router, client }
 }
-afterEach(() => {
+afterEach(async () => {
   cleanup()
+  await i18next.changeLanguage('en')
   clients.splice(0).forEach((client) => client.clear())
   useAuthStore.getState().auth.reset()
   useSystemConfigStore.setState(useSystemConfigStore.getInitialState(), true)
   localStorage.clear()
   vi.useRealTimers()
   vi.restoreAllMocks()
+})
+
+it('shows server-reported effective rates and wraps each label with its value', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue(
+    response({ ...stats, input_tpm: 101, output_tpm: 0, cache_tpm: 3899 })
+  )
+  await renderStats({ role: 1 })
+  const input = await screen.findByRole('group', { name: 'Uncached input TPM' })
+  expect(input.parentElement).toHaveClass('flex-wrap')
+  expect(input).toHaveClass('whitespace-nowrap')
+  expect(within(input).getByText('101')).toBeVisible()
+  expect(
+    screen.getByRole('group', { name: 'Uncached output TPM' })
+  ).toHaveTextContent('0')
+  expect(screen.getByRole('group', { name: 'Cache TPM' })).toHaveTextContent(
+    '3,899'
+  )
+  expect(screen.getByRole('group', { name: 'TPM' })).toHaveTextContent('4,000')
+  expect(screen.getByRole('group', { name: 'Usage' })).toHaveTextContent('$1')
+  expect(
+    screen.queryByRole('group', { name: 'Revenue' })
+  ).not.toBeInTheDocument()
+})
+
+it('shows missing or invalid rate components as unknown without suppressing total TPM', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue(
+    response({ ...stats, output_tpm: -1, cache_tpm: Infinity })
+  )
+  await renderStats()
+  for (const name of [
+    'Uncached input TPM',
+    'Uncached output TPM',
+    'Cache TPM',
+  ]) {
+    expect(await screen.findByRole('group', { name })).toHaveTextContent('—')
+  }
+  expect(screen.getByRole('group', { name: 'TPM' })).toHaveTextContent('4,000')
+})
+
+it('reformats TPM when the language changes and falls back for invalid locales', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue(
+    response({
+      ...stats,
+      tpm: 10334460,
+      input_tpm: 10334460,
+      output_tpm: 0,
+      cache_tpm: 0,
+    })
+  )
+  await renderStats()
+  const input = await screen.findByRole('group', { name: 'Uncached input TPM' })
+  for (const [language, expected] of [
+    ['en', '10,334,460'],
+    ['zhCN', '10,334,460'],
+    ['zhTW', '10,334,460'],
+    ['fr', '10\u202f334\u202f460'],
+    ['ru', '10\u00a0334\u00a0460'],
+    ['ja', '10,334,460'],
+    ['vi', '10.334.460'],
+    ['bad_locale!', formatNumber(10334460)],
+  ] as const) {
+    await act(async () => {
+      await i18next.changeLanguage(language)
+    })
+    expect(input.textContent).toContain(expected)
+  }
 })
 
 it('uses stream statistics and stops polling while the connection is active', async () => {
@@ -172,6 +254,15 @@ it('uses stream statistics and stops polling while the connection is active', as
   expect(
     within(screen.getByRole('group', { name: 'RPM' })).getByText('37')
   ).toBeVisible()
+  expect(
+    screen.getByRole('group', { name: 'Uncached input TPM' })
+  ).toHaveTextContent('110')
+  expect(
+    screen.getByRole('group', { name: 'Uncached output TPM' })
+  ).toHaveTextContent('90')
+  expect(screen.getByRole('group', { name: 'Cache TPM' })).toHaveTextContent(
+    '3,800'
+  )
   const requests = get.mock.calls.length
   await act(() => vi.advanceTimersByTimeAsync(90_000))
   expect(get).toHaveBeenCalledTimes(requests)
@@ -190,7 +281,7 @@ it('uses fresh HTTP fallback after the stream disconnects instead of retaining o
     within(screen.getByRole('group', { name: 'RPM' })).getByText('37')
   ).toBeVisible()
 
-  get.mockResolvedValue(response({ ...stats, rpm: 48 }))
+  get.mockResolvedValue(response({ ...stats, rpm: 48, input_tpm: 76 }))
   const previousRequests = get.mock.calls.length
   fireEvent.click(
     screen.getByRole('button', { name: 'Disconnect live statistics' })
@@ -202,6 +293,12 @@ it('uses fresh HTTP fallback after the stream disconnects instead of retaining o
   expect(
     within(screen.getByRole('group', { name: 'RPM' })).getByText('48')
   ).toBeVisible()
+  expect(
+    screen.getByRole('group', { name: 'Uncached input TPM' })
+  ).toHaveTextContent('76')
+  expect(screen.getByRole('group', { name: 'Cache TPM' })).toHaveTextContent(
+    '—'
+  )
 })
 
 it('shows administrator cost and signed profit from the complete filtered statistics response', async () => {
@@ -212,6 +309,9 @@ it('shows administrator cost and signed profit from the complete filtered statis
   })
   expect(await screen.findByText('$1.3')).toBeVisible()
   expect(screen.getByText('-$0.3')).toBeVisible()
+  expect(screen.getByRole('group', { name: 'Revenue' })).toHaveTextContent('$1')
+  expect(screen.queryByRole('group', { name: 'Usage' })).not.toBeInTheDocument()
+  expect(screen.queryByText('Free allowance deduction')).not.toBeInTheDocument()
   const url = new URL(get.mock.calls[0][0], 'http://localhost')
   expect(url.pathname).toBe('/api/log/stat')
   expect(Object.fromEntries(url.searchParams)).toMatchObject({
@@ -305,6 +405,9 @@ it.each(['filter', 'account'])(
       finish?.({ data: { success: false, message: 'Statistics unavailable' } })
     )
     expect(await screen.findAllByText('Loading failed')).toHaveLength(2)
+    expect(screen.getByRole('group', { name: 'Revenue' })).toHaveTextContent(
+      '—'
+    )
     expect(screen.queryByText('$1.3')).not.toBeInTheDocument()
     expect(screen.queryByText('$0')).not.toBeInTheDocument()
   }
@@ -370,6 +473,7 @@ it('shows zero financial totals for an explicitly empty filtered result', async 
   await renderStats()
   const cost = await screen.findByRole('group', { name: 'Upstream cost' })
   expect(within(cost).getByText('$0')).toBeVisible()
+  expect(screen.getByRole('group', { name: 'Revenue' })).toHaveTextContent('$0')
   expect(
     within(screen.getByRole('group', { name: 'Gross profit' })).getByText('$0')
   ).toBeVisible()
@@ -408,7 +512,7 @@ it('keeps paid-failure costs in totals even when all successful costs are unreco
   ).toBeVisible()
 })
 
-it('keeps full usage while showing the free deduction and net revenue to administrators', async () => {
+it('shows only net revenue and the applicable deduction to administrators', async () => {
   const data = {
     ...stats,
     finance: { ...stats.finance, free_quota: 100000, profit_quota: -250000 },
@@ -422,9 +526,10 @@ it('keeps full usage while showing the free deduction and net revenue to adminis
   expect(
     within(screen.getByRole('group', { name: 'Revenue' })).getByText('$0.8')
   ).toBeVisible()
-  expect(
-    within(screen.getByRole('group', { name: 'Usage' })).getByText('$1')
-  ).toBeVisible()
+  expect(screen.queryByRole('group', { name: 'Usage' })).not.toBeInTheDocument()
   await userEvent.click(screen.getByRole('button', { name: 'Toggle amounts' }))
   expect(within(free).getByText('••••')).toBeVisible()
+  expect(screen.getByRole('group', { name: 'Revenue' })).toHaveTextContent(
+    '••••'
+  )
 })

@@ -29,6 +29,17 @@ const initial: MetricBatch = {
 };
 
 describe("metric data protocol", () => {
+  it("preserves incomplete and final snapshots while accepting a legacy server", () => {
+    const pending = parseMetricBatch({ ...initial, complete: false });
+    expect(mergeMetricBatch(undefined, pending, true).complete).toBe(false);
+    expect(
+      mergeMetricBatch(pending, parseMetricBatch({ ...initial, complete: true }), false).complete,
+    ).toBe(true);
+    expect(mergeMetricBatch(pending, parseMetricBatch(initial), true).complete).toBeUndefined();
+    expect(() => parseMetricBatch({ ...initial, complete: "false" })).toThrow(
+      "Invalid metric response",
+    );
+  });
   it.each(consumedMetricNames)(
     "preserves %s hourly report values, unknowns and Other identity",
     (metric) => {

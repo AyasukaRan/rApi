@@ -38,17 +38,37 @@ type pluginScheduledEntry struct {
 }
 
 type pluginScheduler struct {
-	mu      sync.Mutex
-	entries map[pluginScheduledKey]*pluginScheduledEntry
-	slots   chan struct{}
-	workers sync.WaitGroup
+	mu       sync.Mutex
+	entries  map[pluginScheduledKey]*pluginScheduledEntry
+	slots    chan struct{}
+	workers  sync.WaitGroup
+	ctx      context.Context
+	stopping bool
 }
 
 var scheduledPlugins = &pluginScheduler{}
 
+func (s *pluginScheduler) setContext(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ctx = ctx
+}
+
+func (s *pluginScheduler) stopAndWait() {
+	s.mu.Lock()
+	s.stopping = true
+	s.mu.Unlock()
+	s.workers.Wait()
+}
+
+// Called while holding mu, so no worker can be added after stopAndWait starts.
+func (s *pluginScheduler) stopped() bool {
+	return s.stopping || s.ctx != nil && s.ctx.Err() != nil
+}
+
 // ScanScheduledPlugins scans plugin channels after a channels topic change.
 func ScanScheduledPlugins(ctx context.Context) error {
-	if !common.IsMasterNode {
+	if !common.IsMasterNode || !common.ComponentEnabled(common.ComponentJobs) {
 		return nil
 	}
 	for _, plugin := range jsplugin.DefaultRegistry.Generation().Plugins() {
@@ -68,11 +88,14 @@ func ScanScheduledPlugins(ctx context.Context) error {
 // scan examines a plugin-channel snapshot. Workers exist
 // only while a hook is running; a busy key waits for the next scan.
 func (s *pluginScheduler) scan(channels []*model.Channel, now time.Time) {
-	if !common.IsMasterNode {
+	if !common.IsMasterNode || !common.ComponentEnabled(common.ComponentJobs) {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stopped() {
+		return
+	}
 	for _, entry := range s.entries {
 		entry.seen = false
 	}
@@ -144,7 +167,7 @@ func (s *pluginScheduler) scan(channels []*model.Channel, now time.Time) {
 // disabled receives the channel reread after UpdateChannelStatus succeeds.
 // Checking the export table precedes all scheduler allocation and JS work.
 func (s *pluginScheduler) disabled(channel *model.Channel, usingKey string, now time.Time) {
-	if !common.IsMasterNode {
+	if !common.IsMasterNode || !common.ComponentEnabled(common.ComponentJobs) {
 		return
 	}
 	plugin, ok := PluginOfChannel(channel)
@@ -162,6 +185,9 @@ func (s *pluginScheduler) disabled(channel *model.Channel, usingKey string, now 
 	key, line := pluginScheduledKey{channel.Id, index}, lines[index]
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stopped() {
+		return
+	}
 	if s.entries == nil {
 		s.entries = make(map[pluginScheduledKey]*pluginScheduledEntry)
 	}
@@ -185,10 +211,20 @@ func (s *pluginScheduler) disabled(channel *model.Channel, usingKey string, now 
 	if s.slots == nil {
 		s.slots = make(chan struct{}, 4)
 	}
+	parent := s.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
 	s.workers.Go(func() {
 		// A disable returns immediately, including when all four slots are busy.
-		s.slots <- struct{}{}
-		s.run(channel, plugin, key, entry, line, "disabled")
+		select {
+		case s.slots <- struct{}{}:
+			s.run(channel, plugin, key, entry, line, "disabled")
+		case <-parent.Done():
+			s.mu.Lock()
+			entry.running, entry.disabledPending = false, true
+			s.mu.Unlock()
+		}
 	})
 }
 
@@ -220,6 +256,13 @@ func (s *pluginScheduler) run(channel *model.Channel, plugin *jsplugin.LoadedPlu
 			}
 		}
 	}()
+	s.mu.Lock()
+	stopped := s.stopped()
+	s.mu.Unlock()
+	if stopped {
+		return
+	}
+	// A started hook drains through its commit; only admission follows worker cancellation.
 	ctx, cancel := context.WithTimeout(context.Background(), pluginCredentialHookTimeout)
 	defer cancel()
 	var err error
@@ -258,7 +301,7 @@ func scheduledKeyEligible(channel *model.Channel, plugin *jsplugin.LoadedPlugin,
 // runScheduledPlugin calls the hook without channel locks. Its result is
 // applied only while the prepared key still matches the stored key.
 func runScheduledPlugin(ctx context.Context, channel *model.Channel, plugin *jsplugin.LoadedPlugin, keyIndex int, line, reason string) (time.Duration, int, bool, error) {
-	if !common.IsMasterNode {
+	if !common.IsMasterNode || !common.ComponentEnabled(common.ComponentJobs) {
 		return 0, 0, false, nil
 	}
 	prepared, err := FreshPluginCredentialLine(ctx, plugin, channel.Id, keyIndex, line)

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -168,7 +169,7 @@ func TestSystemTaskClaimPassDispatchesByType(t *testing.T) {
 	_, err := model.CreateSystemTask(handler.taskType, nil, nil)
 	require.NoError(t, err)
 
-	runSystemTaskClaimPass("runner-dispatch")
+	runSystemTaskClaimPass(context.Background(), "runner-dispatch", &sync.WaitGroup{})
 
 	select {
 	case got := <-ran:
@@ -194,7 +195,7 @@ func TestSystemTaskClaimPassDispatchesByType(t *testing.T) {
 		require.Zero(t, countSystemTasks(t, blocked.taskType), "primary-only jobs remain unscheduled")
 		_, err := model.CreateSystemTask(blocked.taskType, nil, nil)
 		require.NoError(t, err)
-		runSystemTaskClaimPass("satellite-recovery")
+		runSystemTaskClaimPass(context.Background(), "satellite-recovery", &sync.WaitGroup{})
 		select {
 		case got := <-ran:
 			require.NoError(t, got.err)
@@ -250,7 +251,7 @@ func TestSystemTaskClaimPassDispatchesEarliestPendingByType(t *testing.T) {
 	firstB, err := model.CreateSystemTask(handlerB.taskType, nil, nil)
 	require.NoError(t, err)
 
-	runSystemTaskClaimPass("runner-dispatch")
+	runSystemTaskClaimPass(context.Background(), "runner-dispatch", &sync.WaitGroup{})
 
 	got := map[string]bool{}
 	for range 2 {
@@ -271,6 +272,70 @@ func TestSystemTaskClaimPassDispatchesEarliestPendingByType(t *testing.T) {
 		reloaded, err := model.GetSystemTaskByTaskID(secondA.TaskID)
 		return err == nil && reloaded != nil && reloaded.Status == model.SystemTaskStatusPending
 	}, 2*time.Second, 20*time.Millisecond)
+}
+
+func TestSystemTaskRunnerCancellationWaitsForClaimedFinancialWork(t *testing.T) {
+	truncate(t)
+	t.Setenv("SATELLITE_ROLE", "primary")
+	previousMaster, previousBatch := common.IsMasterNode, common.BatchUpdateEnabled
+	common.IsMasterNode, common.BatchUpdateEnabled = true, false
+	t.Cleanup(func() { common.IsMasterNode, common.BatchUpdateEnabled = previousMaster, previousBatch })
+	user := model.User{Username: "task-drain-" + common.GetUUID(), AffCode: common.GetRandomString(12), Quota: 90, Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&user).Error)
+	entered, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	financialResult := make(chan error, 1)
+	handler := &stubScheduledHandler{
+		taskType: "test_financial_drain",
+		onRun: func(ctx context.Context, task *model.SystemTask, runnerID string) {
+			close(entered)
+			<-ctx.Done()
+			close(canceled)
+			<-release
+			if err := model.IncreaseUserQuota(user.Id, 10, true); err != nil {
+				financialResult <- err
+				return
+			}
+			financialResult <- model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusSucceeded, nil, "")
+		},
+	}
+	withSystemTaskRegistry(t, handler)
+	task, err := model.CreateSystemTask(handler.taskType, nil, nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var runnerErr error
+	go func() {
+		runnerErr = RunSystemTaskRunner(ctx)
+		close(done)
+	}()
+	var unblock sync.Once
+	t.Cleanup(func() {
+		cancel()
+		unblock.Do(func() { close(release) })
+		<-done
+	})
+	<-entered
+	cancel()
+	<-canceled
+	select {
+	case <-done:
+		t.Fatal("canceled runner returned while claimed financial work remained blocked")
+	default:
+	}
+	claimed, err := model.GetSystemTaskByTaskID(task.TaskID)
+	require.NoError(t, err)
+	assert.Equal(t, model.SystemTaskStatusRunning, claimed.Status)
+	require.NoError(t, model.DB.First(&user, user.Id).Error)
+	assert.Equal(t, 90, user.Quota)
+	unblock.Do(func() { close(release) })
+	<-done
+	require.NoError(t, runnerErr)
+	require.NoError(t, <-financialResult)
+	finished, err := model.GetSystemTaskByTaskID(task.TaskID)
+	require.NoError(t, err)
+	assert.Equal(t, model.SystemTaskStatusSucceeded, finished.Status)
+	require.NoError(t, model.DB.First(&user, user.Id).Error)
+	assert.Equal(t, 100, user.Quota, "runner completion must include its claimed financial write")
 }
 
 func TestEnqueueSystemTaskReportsCreatedAndExistingActive(t *testing.T) {

@@ -185,7 +185,8 @@ func TestRequestMetadataActiveProgress(t *testing.T) {
 	})
 	feedContext, stopFeed := context.WithCancel(t.Context())
 	defer stopFeed()
-	model.StartLiveLogFeed(feedContext)
+	feedDone := model.StartLiveLogFeed(feedContext)
+	defer func() { stopFeed(); <-feedDone }()
 	type progressRow struct {
 		row      *model.Log
 		progress map[string]any

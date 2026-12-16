@@ -169,13 +169,17 @@ var prometheusDashboardQueries = struct {
 	cache     map[string]*GlobalLiveDashboard
 	group     singleflight.Group
 	slots     chan struct{}
+	longSlot  chan struct{}
 	httpSlots chan struct{}
 	client    *http.Client
 	now       func() time.Time
 }{
-	cache: make(map[string]*GlobalLiveDashboard), slots: make(chan struct{}, 2), httpSlots: make(chan struct{}, 2),
-	now:    time.Now,
-	client: &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	cache:     make(map[string]*GlobalLiveDashboard),
+	slots:     make(chan struct{}, 2),
+	longSlot:  make(chan struct{}, 1),
+	httpSlots: make(chan struct{}, 2),
+	now:       time.Now,
+	client:    &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 }
 
 var ErrGlobalMonitoringUnavailable = errors.New("Global monitoring is temporarily unavailable")
@@ -187,15 +191,40 @@ func GlobalMonitoringConfigured() bool {
 // QueryGlobalDashboard performs only fixed administrator monitoring queries.
 // Independent of relay/accounting: no network call is added to request handling.
 func QueryGlobalDashboard(ctx context.Context, seconds, step int64, modelName string) (*GlobalLiveDashboard, error) {
+	if seconds < 60 || seconds > 7*86400 || step < 60 {
+		return nil, ErrGlobalMonitoringUnavailable
+	}
+	end := prometheusDashboardQueries.now().Unix() / 5 * 5
+	return queryGlobalDashboardAt(ctx, end, seconds, step, modelName, false)
+}
+
+// QueryGlobalDashboardRange uses the same inclusive Unix seconds as the logs.
+// Prometheus windows are open on the left, so label the first included second.
+func QueryGlobalDashboardRange(ctx context.Context, start, end int64) (GlobalPerformanceSummary, error) {
+	if start <= 0 || end < start || end-start >= MaxDashboardRangeSeconds {
+		return GlobalPerformanceSummary{}, ErrGlobalMonitoringUnavailable
+	}
+	data, err := queryGlobalDashboardAt(ctx, end, end-start+1, 3600, "", true)
+	if err != nil {
+		return GlobalPerformanceSummary{}, err
+	}
+	result := data.PerformanceSummary()
+	result.WindowStart = start
+	for i := range result.Diagnostics.Hours {
+		result.Diagnostics.Hours[i].Ts++
+	}
+	return result, nil
+}
+
+func queryGlobalDashboardAt(ctx context.Context, end, seconds, step int64, modelName string, summaryOnly bool) (*GlobalLiveDashboard, error) {
 	step = min(step, seconds)
 	base := strings.TrimRight(strings.TrimSpace(os.Getenv("PROMETHEUS_QUERY_URL")), "/")
 	endpoint, err := url.Parse(base)
 	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" ||
-		seconds < 60 || seconds > 7*86400 || step < 60 || seconds/step > 1440 || len(modelName) > 512 {
+		seconds/step > 1440 || len(modelName) > 512 {
 		return nil, ErrGlobalMonitoringUnavailable
 	}
-	end := prometheusDashboardQueries.now().Unix() / 5 * 5
-	key := fmt.Sprintf("%s/%d/%d/%d/%s", base, end, seconds, step, modelName)
+	key := fmt.Sprintf("%s/%d/%d/%d/%t/%s", base, end, seconds, step, summaryOnly, modelName)
 	prometheusDashboardQueries.Lock()
 	cached := prometheusDashboardQueries.cache[key]
 	prometheusDashboardQueries.Unlock()
@@ -209,15 +238,26 @@ func QueryGlobalDashboard(ctx context.Context, seconds, step int64, modelName st
 		if cached != nil {
 			return cached, nil
 		}
+		budget := 4 * time.Second
+		if seconds > 86400 {
+			// A multi-day scan must leave capacity for interactive monitoring.
+			select {
+			case prometheusDashboardQueries.longSlot <- struct{}{}:
+				defer func() { <-prometheusDashboardQueries.longSlot }()
+			default:
+				return nil, ErrGlobalMonitoringUnavailable
+			}
+			budget = 20 * time.Second
+		}
 		select {
 		case prometheusDashboardQueries.slots <- struct{}{}:
 			defer func() { <-prometheusDashboardQueries.slots }()
 		default:
 			return nil, ErrGlobalMonitoringUnavailable
 		}
-		queryCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		queryCtx, cancel := context.WithTimeout(context.Background(), budget)
 		defer cancel()
-		value, err := queryPrometheusDashboard(queryCtx, base, end, seconds, step, modelName)
+		value, err := queryPrometheusDashboard(queryCtx, base, end, seconds, step, modelName, summaryOnly)
 		if err != nil {
 			return nil, ErrGlobalMonitoringUnavailable
 		}
@@ -294,6 +334,10 @@ func prometheusDashboardExpression(seconds int64, modelFilter string, totalRows,
 }
 
 func queryPrometheus(ctx context.Context, base, expression string, start, end, step int64, matrixPointLimit int) ([]prometheusQuerySeries, error) {
+	return queryPrometheusWithTimeout(ctx, base, expression, start, end, step, matrixPointLimit, 2*time.Second)
+}
+
+func queryPrometheusWithTimeout(ctx context.Context, base, expression string, start, end, step int64, matrixPointLimit int, timeout time.Duration) ([]prometheusQuerySeries, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -304,7 +348,7 @@ func queryPrometheus(ctx context.Context, base, expression string, start, end, s
 		return nil, ctx.Err()
 	}
 	path := "/api/v1/query"
-	form := url.Values{"query": {expression}, "timeout": {"2s"}, "time": {strconv.FormatInt(end, 10)}}
+	form := url.Values{"query": {expression}, "timeout": {timeout.String()}, "time": {strconv.FormatInt(end, 10)}}
 	if step > 0 {
 		path = "/api/v1/query_range"
 		form.Del("time")
@@ -312,6 +356,8 @@ func queryPrometheus(ctx context.Context, base, expression string, start, end, s
 		form.Set("end", strconv.FormatInt(end, 10))
 		form.Set("step", strconv.FormatInt(step, 10))
 	}
+	ctx, cancel := context.WithTimeout(ctx, timeout+time.Second)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
@@ -572,12 +618,16 @@ func (point *GlobalLivePoint) completeCounts() {
 	}
 }
 
-func queryPrometheusDashboard(ctx context.Context, base string, end, seconds, step int64, modelName string) (*GlobalLiveDashboard, error) {
+func queryPrometheusDashboard(ctx context.Context, base string, end, seconds, step int64, modelName string, summaryOnly bool) (*GlobalLiveDashboard, error) {
 	filter := ""
 	if modelName != "" {
 		filter = ",model=" + strconv.Quote(modelName)
 	}
-	summary, err := queryPrometheus(ctx, base, prometheusDashboardExpression(seconds, filter, true, true), 0, end, 0, 0)
+	timeout := 2 * time.Second
+	if seconds > 86400 {
+		timeout = 8 * time.Second
+	}
+	summary, err := queryPrometheusWithTimeout(ctx, base, prometheusDashboardExpression(seconds, filter, true, true), 0, end, 0, 0, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -637,8 +687,13 @@ func queryPrometheusDashboard(ctx context.Context, base string, end, seconds, st
 		result.ModelsTruncated = true
 		result.Monitoring.ModelsTruncated = true
 	}
-	modelNames := make([]string, 0, len(result.Summary))
-	for _, point := range result.Summary {
+	// The overview consumes model totals and the overall hourly series only.
+	chartModels := result.Summary
+	if summaryOnly {
+		chartModels = nil
+	}
+	modelNames := make([]string, 0, len(chartModels))
+	for _, point := range chartModels {
 		modelNames = append(modelNames, regexp.QuoteMeta(point.Model))
 	}
 	// Totals always include all models; limit only the per-model chart payload.
@@ -646,9 +701,19 @@ func queryPrometheusDashboard(ctx context.Context, base string, end, seconds, st
 	if len(modelNames) > 0 {
 		expression += " or " + prometheusDashboardExpression(step, ",model=~"+strconv.Quote(strings.Join(modelNames, "|")), false, true)
 	}
-	rows, err := queryPrometheus(ctx, base, expression, result.WindowStart+step, end, step, 0)
+	tail := seconds % step
+	rows, err := queryPrometheusWithTimeout(ctx, base, expression, result.WindowStart+step, end-tail, step, 0, timeout)
 	if err != nil {
 		return nil, err
+	}
+	// Query the unfinished hour separately. A full lookback at this point
+	// would count part of the previous hour twice.
+	if tail != 0 {
+		partial, err := queryPrometheus(ctx, base, prometheusDashboardExpression(tail, filter, true, false), end, end, step, 0)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, partial...)
 	}
 	type pointKey struct {
 		ts    int64
@@ -657,10 +722,10 @@ func queryPrometheusDashboard(ctx context.Context, base string, end, seconds, st
 	points := map[pointKey]*GlobalLivePoint{}
 	// Explicit null buckets break chart lines across scrape gaps. Omitting a
 	// timestamp would connect the observations on either side of the outage.
-	for ts := result.WindowStart + step; ts <= end; ts += step {
-		points[pointKey{ts - step, ""}] = &GlobalLivePoint{Ts: ts - step}
-		for _, point := range result.Summary {
-			points[pointKey{ts - step, point.Model}] = &GlobalLivePoint{Ts: ts - step, Model: point.Model}
+	for ts := result.WindowStart; ts < end; ts += step {
+		points[pointKey{ts, ""}] = &GlobalLivePoint{Ts: ts}
+		for _, point := range chartModels {
+			points[pointKey{ts, point.Model}] = &GlobalLivePoint{Ts: ts, Model: point.Model}
 		}
 	}
 	for _, series := range rows {
@@ -691,6 +756,9 @@ func queryPrometheusDashboard(ctx context.Context, base string, end, seconds, st
 				name = ""
 			}
 			key := pointKey{ts - step, name}
+			if tail != 0 && ts == end {
+				key.ts = end - tail
+			}
 			if point := points[key]; point != nil {
 				setGlobalPoint(point, series.Metric["stat"], value)
 			}

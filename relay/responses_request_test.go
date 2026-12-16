@@ -1,7 +1,10 @@
 package relay
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
@@ -199,24 +203,395 @@ func TestPrepareResponsesRequestEgressReadsTheFinalizedBody(t *testing.T) {
 		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
 	})
 
-	raw := `{"model":"deepseek-flash","reasoning":{"effort":"high"},"input":[{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"}]}`
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
-	c.Request.Header.Set("Content-Type", "application/json")
-	t.Cleanup(func() { common.CleanupBodyStorage(c) })
-	common.SetContextKey(c, constant.ContextKeyOriginalModel, "deepseek-flash")
-	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeDeepSeek)
-	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://api.deepseek.com")
-	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{})
-	_, _, apiErr := requestplugin.Ingress(c, types.RelayFormatOpenAIResponses)
-	require.Nil(t, apiErr)
-	var req dto.OpenAIResponsesRequest
-	require.NoError(t, common.Unmarshal([]byte(raw), &req))
-	info := relaycommon.GenRelayInfoResponses(c, &req)
-	_, _, closer, apiErr := PrepareResponsesRequest(c, info, &req)
-	if closer != nil {
-		t.Cleanup(func() { _ = closer.Close() })
+	for _, converted := range []bool{false, true} {
+		t.Run(map[bool]string{false: "direct", true: "converted"}[converted], func(t *testing.T) {
+			raw := `{"model":"deepseek-flash","reasoning":{"effort":"high"},"input":[{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"}]}`
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+			c.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "deepseek-flash")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeDeepSeek)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://api.deepseek.com")
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{})
+			_, _, ingressErr := requestplugin.Ingress(c, types.RelayFormatOpenAIResponses)
+			require.Nil(t, ingressErr)
+			var req dto.OpenAIResponsesRequest
+			require.NoError(t, common.Unmarshal([]byte(raw), &req))
+			info := relaycommon.GenRelayInfoResponses(c, &req)
+			var apiErr *types.NewAPIError
+			if converted {
+				info.InitChannelMeta(c)
+				adaptor := &deepSeekResponsesCaptureAdaptor{}
+				adaptor.Init(info)
+				_, apiErr = relayResponsesRequest(c, info, adaptor, &req, false)
+				assert.Empty(t, adaptor.body, "egress rejection must precede DoRequest")
+			} else {
+				_, _, closer, prepareErr := PrepareResponsesRequest(c, info, &req)
+				apiErr = prepareErr
+				if closer != nil {
+					t.Cleanup(func() { _ = closer.Close() })
+				}
+			}
+			require.NotNil(t, apiErr, "egress must read the reasoning item the finalizer added")
+			assert.Equal(t, types.ErrorCodeRequestRejected, apiErr.GetErrorCode())
+		})
 	}
-	require.NotNil(t, apiErr, "egress must read the reasoning item the finalizer added")
-	assert.Equal(t, types.ErrorCodeRequestRejected, apiErr.GetErrorCode())
+}
+
+func TestDeepSeekRectificationSafeRepresentations(t *testing.T) {
+	const summary = `{"type":"reasoning","summary":[{"type":"summary_text","text":"Known summary"}]}`
+	const call = `{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{\"n\":9007199254740993}"}`
+	const output = `{"type":"function_call_output","call_id":"c1","output":"Result"}`
+	const pair = `[` + call + `,` + output + `]`
+	for _, tc := range []struct {
+		name, fields, want string
+		responses          bool
+		rules              []string
+	}{
+		{name: "plain reasoning summary", fields: `"messages":[{"role":"assistant","content":[` + summary + `,{"type":"text","text":"Answer"}]}]`, want: `"messages":[{"role":"assistant","content":[{"type":"text","text":"Answer"}],"reasoning_content":"Known summary"}]`, rules: []string{"deepseek_plain_reasoning_summary"}},
+		{name: "mixed content after object", fields: `"messages":[{"role":"user","content":[{"type":"text","text":"First"},"Second",{"type":"image_url","image_url":{"url":"https://example.test/image.png"}},"Third\n\"quoted\""]}]`, want: `"messages":[{"role":"user","content":[{"type":"text","text":"First"},{"type":"text","text":"Second"},{"type":"image_url","image_url":{"url":"https://example.test/image.png"}},{"type":"text","text":"Third\n\"quoted\""}]}]`, rules: []string{"deepseek_string_content"}},
+		{name: "summary and string content", fields: `"messages":[{"role":"assistant","content":[` + summary + `,"Answer"],"reasoning_content":""}]`, want: `"messages":[{"role":"assistant","content":[{"type":"text","text":"Answer"}],"reasoning_content":"Known summary"}]`, rules: []string{"deepseek_plain_reasoning_summary", "deepseek_string_content"}},
+		{name: "signed summary stays intact", fields: `"messages":[{"role":"assistant","content":[{"type":"reasoning","summary":[{"type":"summary_text","text":"Known","signature":"opaque"}]}]}]`},
+		{name: "opaque block stays intact", fields: `"messages":[{"role":"assistant","content":[{"type":"reasoning","summary":[{"type":"summary_text","text":"Known"}],"encrypted_content":"opaque"}]}]`},
+		{name: "existing reasoning is not replaced", fields: `"messages":[{"role":"assistant","content":[` + summary + `],"reasoning_content":"Existing"}]`},
+		{name: "other reasoning field is not replaced", fields: `"messages":[{"role":"assistant","content":[` + summary + `],"reasoning":null}]`},
+		{name: "duplicate content type stays ambiguous", fields: `"messages":[{"role":"assistant","content":[{"type":"text","type":"reasoning","text":"Opaque"},` + summary + `]}]`},
+		{name: "three reasoning blocks remain ambiguous", fields: `"messages":[{"role":"assistant","content":[` + summary + `,` + summary + `,` + summary + `]}]`},
+		{name: "multiple summary parts stay intact", fields: `"messages":[{"role":"assistant","content":[{"type":"reasoning","summary":[{"type":"summary_text","text":"One"},{"type":"summary_text","text":"Two"}]}]}]`},
+		{name: "duplicate message fields stay intact", fields: `"messages":[{"role":"assistant","role":"user","content":[` + summary + `]}]`},
+		{name: "duplicate summary fields stay intact", fields: `"messages":[{"role":"assistant","content":[{"type":"reasoning","summary":[{"type":"summary_text","text":"One","text":"Two"}]}]}]`},
+		{name: "unknown summary field stays intact", fields: `"messages":[{"role":"assistant","content":[{"type":"reasoning","summary":[{"type":"summary_text","text":"One","provider_data":7}]}]}]`},
+		{name: "user reasoning stays intact", fields: `"messages":[{"role":"user","content":[` + summary + `]}]`},
+		{name: "empty string separator", responses: true, fields: `"input":[` + call + `,{"role":"assistant","content":""},` + output + `]`, want: `"input":` + pair, rules: []string{"deepseek_empty_tool_separator"}},
+		{name: "empty array separator", responses: true, fields: `"input":[` + call + `,{"type":"message","role":"assistant","content":[]},` + output + `]`, want: `"input":` + pair, rules: []string{"deepseek_empty_tool_separator"}},
+		{name: "empty output text separator", responses: true, fields: `"input":[` + call + `,{"role":"assistant","content":[{"type":"output_text","text":""}]},` + output + `]`, want: `"input":` + pair, rules: []string{"deepseek_empty_tool_separator"}},
+		{name: "whitespace assistant is meaningful", responses: true, fields: `"input":[` + call + `,{"role":"assistant","content":" "},` + output + `]`},
+		{name: "identified assistant stays intact", responses: true, fields: `"input":[` + call + `,{"role":"assistant","content":"","id":"msg1"},` + output + `]`},
+		{name: "null assistant stays intact", responses: true, fields: `"input":[` + call + `,{"role":"assistant","content":null},` + output + `]`},
+		{name: "missing content stays intact", responses: true, fields: `"input":[` + call + `,{"role":"assistant"},` + output + `]`},
+		{name: "unknown content fields stay intact", responses: true, fields: `"input":[` + call + `,{"role":"assistant","content":[{"type":"output_text","text":"","annotations":[]}]},` + output + `]`},
+		{name: "duplicate call remains ambiguous", responses: true, fields: `"input":[` + call + `,{"role":"assistant","content":""},` + output + `,` + call + `]`},
+		{name: "duplicate output remains ambiguous", responses: true, fields: `"input":[` + call + `,{"role":"assistant","content":""},` + output + `,` + output + `]`},
+		{name: "mismatched tool remains unchanged", responses: true, fields: `"input":[` + call + `,{"role":"assistant","content":""},{"type":"function_call_output","call_id":"c2","output":"Result"}]`},
+		{name: "numeric output id is not an association", responses: true, fields: `"input":[{"type":"function_call","call_id":"1","name":"lookup","arguments":"{}"},{"role":"assistant","content":[{"type":"output_text","text":""}]},{"type":"function_call_output","call_id":1,"output":"Result"}]`},
+		{name: "off mode untouched", fields: `"reasoning_effort":"off","thinking":false,"messages":[{"role":"user","content":"Hello"}]`},
+		{name: "responses off untouched", responses: true, fields: `"reasoning":{"effort":"off"},"input":[]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const prefix = `{"model":"deepseek-flash","max_tokens":4096,"max_completion_tokens":0,"max_output_tokens":128,"n":0,"temperature":0.0,"top_p":0,"stream":false,"parallel_tool_calls":false,"vendor":{"value":9007199254740993},"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],`
+			raw := []byte(prefix + tc.fields + `}`)
+			original := append([]byte(nil), raw...)
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek, ChannelId: 2}}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			format := types.RelayFormatOpenAI
+			if tc.responses {
+				format = types.RelayFormatOpenAIResponses
+			}
+			got := deepseek.RectifyRequest(c, info, raw, format)
+			assert.Equal(t, original, raw, "the replay input is never mutated")
+			if tc.want == "" {
+				assert.Equal(t, original, got)
+			} else {
+				assert.JSONEq(t, prefix+tc.want+`}`, string(got))
+				for _, field := range []string{"model", "max_tokens", "max_completion_tokens", "max_output_tokens", "n", "temperature", "top_p", "stream", "parallel_tool_calls", "vendor", "tools"} {
+					assert.Equal(t, gjson.GetBytes(original, field).Raw, gjson.GetBytes(got, field).Raw, field)
+				}
+			}
+			var rules []string
+			for _, event := range service.RequestPolicy(c).Events() {
+				rules = append(rules, event.Rule)
+			}
+			assert.Equal(t, tc.rules, rules, "the audit records rule names only")
+			assert.Equal(t, got, deepseek.RectifyRequest(nil, info, got, format), "rectification is idempotent")
+			if tc.responses && tc.want != "" {
+				assert.Equal(t, call, gjson.GetBytes(got, "input.0").Raw)
+				assert.Equal(t, output, gjson.GetBytes(got, "input.1").Raw)
+			}
+		})
+	}
+}
+
+func TestDeepSeekRectificationBypass(t *testing.T) {
+	const request = `{"messages":[{"role":"user","content":["Hello"]}]}`
+	for _, tc := range []struct {
+		name                          string
+		channel                       int
+		format                        types.RelayFormat
+		raw                           string
+		passthrough, canceled, noInfo bool
+	}{
+		{name: "other provider", channel: constant.ChannelTypeOpenAI},
+		{name: "missing metadata", noInfo: true},
+		{name: "channel passthrough", passthrough: true},
+		{name: "canceled request", canceled: true},
+		{name: "different format", format: types.RelayFormatClaude},
+		{name: "invalid JSON", raw: `{"messages":[{"content":["Hello"]}]`},
+		{name: "duplicate top level field", raw: `{"messages":[{"role":"user","content":["Hello"]}],"messages":[]}`},
+		{name: "over budget body", raw: `{"padding":"` + strings.Repeat("x", 2<<20) + `","messages":[{"role":"user","content":["Hello"]}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			channel := tc.channel
+			if channel == 0 {
+				channel = constant.ChannelTypeDeepSeek
+			}
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: channel, ChannelSetting: dto.ChannelSettings{PassThroughBodyEnabled: tc.passthrough}}}
+			if tc.noInfo {
+				info = nil
+			}
+			format := tc.format
+			if format == "" {
+				format = types.RelayFormatOpenAI
+			}
+			raw := tc.raw
+			if raw == "" {
+				raw = request
+			}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			if tc.canceled {
+				ctx, cancel := context.WithCancel(c.Request.Context())
+				cancel()
+				c.Request = c.Request.WithContext(ctx)
+			}
+			assert.Equal(t, []byte(raw), deepseek.RectifyRequest(c, info, []byte(raw), format))
+			assert.Empty(t, service.RequestPolicy(c).Events())
+		})
+	}
+}
+
+// Reproduce the structure of a long tool conversation without any user data.
+// Both routes must retain the same assistant/tool associations and summaries.
+func TestDeepSeekRectificationLongToolHistory(t *testing.T) {
+	const summary = `{"type":"reasoning","summary":[{"type":"summary_text","signature":"","text":"review\\path\n摘要"}]}`
+	messages := []string{`{"role":"system","content":"Review"}`, `{"role":"user","content":"Check"}`}
+	for i := range 71 {
+		content := `"done"`
+		if i < 54 {
+			content = "[" + summary + "]"
+		} else if i < 60 {
+			content = "[" + summary + `,{"type":"text","text":"ok"}]`
+		}
+		messages = append(messages, fmt.Sprintf(`{"role":"assistant","content":%s,"tool_calls":[{"id":"c%d","type":"function","function":{"name":"check","arguments":"{}"}}]}`, content, i),
+			fmt.Sprintf(`{"role":"tool","tool_call_id":"c%d","content":"%s"}`, i, strings.Repeat(`line\n`, 1150)))
+	}
+	messages = append(messages, `{"role":"user","content":"One more"}`, `{"role":"assistant","content":"ok"}`)
+	raw := `{"model":"deepseek-flash","messages":[` + strings.Join(messages, ",") + `],"stream":true,"temperature":0}`
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek, ChannelId: 2, UpstreamModelName: "deepseek-flash"}, RelayMode: relayconstant.RelayModeChatCompletions, RelayFormat: types.RelayFormatOpenAI}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	var source dto.GeneralOpenAIRequest
+	require.NoError(t, common.UnmarshalJsonStr(raw, &source))
+	require.Len(t, source.Messages, 146)
+	req, err := common.DeepCopy(&source)
+	require.NoError(t, err)
+	converted, err := (&deepseek.Adaptor{}).ConvertOpenAIRequest(c, info, req)
+	require.NoError(t, err)
+	before, err := common.Marshal(converted)
+	require.NoError(t, err)
+	policy := service.RequestPolicy(c)
+	policy.AddEvent(service.PolicyEvent{Decision: service.PolicyDecision{Action: "attempt"}})
+	require.True(t, deepseek.RectifyChatMessages(c, info, req))
+	after, err := common.Marshal(converted)
+	require.NoError(t, err)
+	require.JSONEq(t, string(deepseek.RectifyRequest(nil, info, before, types.RelayFormatOpenAI)), string(after))
+	events := policy.Events()
+	require.Len(t, events, 2)
+	require.NotNil(t, events[0].Rectification)
+	assert.Equal(t, "messages", events[0].Rectification.Path)
+	assert.Equal(t, 60, events[0].Rectification.Summaries)
+	assert.Empty(t, events[0].Rectification.SkipReason)
+	assert.Equal(t, "deepseek_plain_reasoning_summary", events[1].Rule)
+	assert.Equal(t, "0", gjson.GetBytes(after, "temperature").Raw)
+	for i := range 60 {
+		msg := req.Messages[2+2*i]
+		assert.Equal(t, "review\\path\n摘要", msg.GetReasoningContent())
+		assert.Equal(t, source.Messages[2+2*i].ToolCalls, msg.ToolCalls)
+		assert.Equal(t, source.Messages[3+2*i].Content, req.Messages[3+2*i].Content)
+		if i < 54 {
+			assert.Equal(t, []any{}, msg.Content)
+		} else {
+			assert.Len(t, msg.Content, 1)
+		}
+	}
+	assert.Nil(t, source.Messages[2].ReasoningContent)
+	assert.Len(t, source.Messages[2].Content, 1)
+	require.True(t, deepseek.RectifyChatMessages(nil, info, req))
+	again, err := common.Marshal(req)
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(after, again))
+}
+
+func TestDeepSeekRectificationProtectedHistory(t *testing.T) {
+	const raw = `{"messages":[
+ {"role":"assistant","content":[{"type":"reasoning","summary":[{"type":"summary_text","text":"signed","signature":"opaque"}]}]},
+ {"role":"assistant","content":[{"type":"reasoning","summary":[{"type":"summary_text","text":"protected"}],"encrypted_content":"opaque"}]},
+ {"role":"assistant","reasoning_content":"existing","content":[{"type":"reasoning","summary":[{"type":"summary_text","text":"new"}]}]},
+ {"role":"assistant","content":[{"type":"reasoning","summary":[{"type":"summary_text","text":"one"}]},{"type":"reasoning","summary":[{"type":"summary_text","text":"two"}]}]},
+ {"role":"user","content":[{"type":"reasoning","summary":[{"type":"summary_text","text":"quoted"}]}]}
+ ]}`
+	var req dto.GeneralOpenAIRequest
+	require.NoError(t, common.UnmarshalJsonStr(raw, &req))
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	policy := service.RequestPolicy(c)
+	policy.AddEvent(service.PolicyEvent{Decision: service.PolicyDecision{Action: "attempt"}})
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}}
+	before, err := common.Marshal(req)
+	require.NoError(t, err)
+	require.True(t, deepseek.RectifyChatMessages(c, info, &req))
+	after, err := common.Marshal(req)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(before), string(after))
+	events := policy.Events()
+	require.Len(t, events, 1)
+	require.NotNil(t, events[0].Rectification)
+	assert.Equal(t, 5, events[0].Rectification.Preserved)
+	assert.Equal(t, "ambiguous_or_protected", events[0].Rectification.SkipReason)
+}
+
+func TestDeepSeekRectificationFinalChatWire(t *testing.T) {
+	service.InitHttpClient()
+	settings := model_setting.GetGlobalSettings()
+	previous := *settings
+	t.Cleanup(func() { *settings = previous })
+	settings.ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{}
+	const raw = `{"model":"deepseek-flash","stream":true,"max_tokens":256,"temperature":0,"messages":[{"role":"assistant","content":[{"type":"text","text":"First"},"Second",{"type":"reasoning","summary":[{"type":"summary_text","text":"Known summary"}]}]}]}`
+	for _, tc := range []struct {
+		name                              string
+		channel                           int
+		globalPass, channelPass, override bool
+	}{
+		{name: "DeepSeek final wire", channel: constant.ChannelTypeDeepSeek},
+		{name: "DeepSeek override before rectification", channel: constant.ChannelTypeDeepSeek, override: true},
+		{name: "other channel unchanged", channel: constant.ChannelTypeOpenAI},
+		{name: "global passthrough unchanged", channel: constant.ChannelTypeDeepSeek, globalPass: true},
+		{name: "channel passthrough unchanged", channel: constant.ChannelTypeDeepSeek, channelPass: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			received := make(chan []byte, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				wire, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				received <- wire
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"message":"fixture stops before accounting","type":"invalid_request_error"}}`)
+			}))
+			t.Cleanup(server.Close)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(raw))
+			c.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			common.SetContextKey(c, constant.ContextKeyChannelType, tc.channel)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "deepseek-flash")
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.channelPass})
+			request := &dto.GeneralOpenAIRequest{}
+			require.NoError(t, common.UnmarshalJsonStr(raw, request))
+			info := &relaycommon.RelayInfo{IsStream: true, OriginModelName: "deepseek-flash", RelayFormat: types.RelayFormatOpenAI, RelayMode: relayconstant.RelayModeChatCompletions, RequestURLPath: "/v1/chat/completions", Request: request}
+			if tc.override {
+				common.SetContextKey(c, constant.ContextKeyChannelParamOverride, map[string]any{"operations": []any{
+					map[string]any{"path": "messages.0.content.2.summary.0.text", "mode": "set", "value": "Changed by override"},
+				}})
+			}
+			service.RequestPolicy(c).AddEvent(service.PolicyEvent{Decision: service.PolicyDecision{Action: "attempt"}})
+			settings.PassThroughRequestEnabled = tc.globalPass
+			apiErr := TextHelper(c, info)
+			require.NotNil(t, apiErr)
+			require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+			var wire []byte
+			select {
+			case wire = <-received:
+			default:
+				t.Fatal("isolated fixture did not receive request")
+			}
+			want := gjson.Get(raw, "messages").Raw
+			if tc.channel == constant.ChannelTypeDeepSeek && !tc.globalPass && !tc.channelPass {
+				want = `[{"role":"assistant","content":[{"type":"text","text":"First"},{"type":"text","text":"Second"}],"reasoning_content":"Known summary"}]`
+			}
+			stats := service.RequestPolicy(c).Events()[0].Rectification
+			switch {
+			case tc.override:
+				require.NotNil(t, stats)
+				assert.Equal(t, "wire", stats.Path)
+				assert.Equal(t, 1, stats.Summaries)
+				want = strings.Replace(want, "Known summary", "Changed by override", 1)
+			case tc.channel == constant.ChannelTypeDeepSeek && !tc.globalPass && !tc.channelPass:
+				require.NotNil(t, stats)
+				assert.Equal(t, "messages", stats.Path)
+				assert.Equal(t, 1, stats.Summaries)
+				assert.Equal(t, 1, stats.Strings)
+			default:
+				assert.Nil(t, stats)
+			}
+			assert.JSONEq(t, want, gjson.GetBytes(wire, "messages").Raw)
+			assert.Equal(t, "256", gjson.GetBytes(wire, "max_tokens").Raw)
+			assert.Equal(t, "0", gjson.GetBytes(wire, "temperature").Raw)
+			after, err := common.Marshal(request)
+			require.NoError(t, err)
+			assert.JSONEq(t, gjson.Get(raw, "messages.0.content").Raw, gjson.GetBytes(after, "messages.0.content").Raw)
+		})
+	}
+}
+
+func TestDeepSeekRectificationResponsesWire(t *testing.T) {
+	settings := model_setting.GetGlobalSettings()
+	previous := settings.PassThroughRequestEnabled
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
+	settings.PassThroughRequestEnabled = false
+	const call = `{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"}`
+	const output = `{"type":"function_call_output","call_id":"c1","output":"Result"}`
+	const history = `[` + call + `,{"role":"assistant","content":""},` + output + `]`
+	for _, tc := range []struct {
+		name                string
+		converted, override bool
+	}{
+		{name: "direct"}, {name: "converted", converted: true}, {name: "effective override", override: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"model":"deepseek-flash","reasoning":{"effort":"none"},"max_output_tokens":256,"temperature":0,"input":` + history + `}`
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+			c.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "deepseek-flash")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeDeepSeek)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://api.deepseek.com")
+			if tc.override {
+				var value any
+				require.NoError(t, common.Unmarshal([]byte(history), &value))
+				common.SetContextKey(c, constant.ContextKeyChannelParamOverride, map[string]any{"operations": []any{map[string]any{"path": "input", "mode": "set", "value": value}}})
+			}
+			var request dto.OpenAIResponsesRequest
+			require.NoError(t, common.Unmarshal([]byte(raw), &request))
+			if tc.override {
+				request.Input = []byte(`"Hello"`)
+			}
+			original := string(request.Input)
+			info := relaycommon.GenRelayInfoResponses(c, &request)
+			var wire []byte
+			if tc.converted {
+				info.InitChannelMeta(c)
+				adaptor := &deepSeekResponsesCaptureAdaptor{}
+				adaptor.Init(info)
+				_, apiErr := relayResponsesRequest(c, info, adaptor, &request, false)
+				require.NotNil(t, apiErr)
+				require.Equal(t, types.ErrorCodeDoRequestFailed, apiErr.GetErrorCode())
+				wire = adaptor.body
+			} else {
+				_, body, closer, apiErr := PrepareResponsesRequest(c, info, &request)
+				require.Nil(t, apiErr)
+				t.Cleanup(func() { require.NoError(t, closer.Close()) })
+				var err error
+				wire, err = io.ReadAll(body)
+				require.NoError(t, err)
+			}
+			assert.JSONEq(t, `[`+call+`,`+output+`]`, gjson.GetBytes(wire, "input").Raw)
+			assert.Equal(t, "256", gjson.GetBytes(wire, "max_output_tokens").Raw)
+			assert.Equal(t, "0", gjson.GetBytes(wire, "temperature").Raw)
+			assert.Equal(t, "none", gjson.GetBytes(wire, "reasoning.effort").String())
+			assert.Equal(t, original, string(request.Input))
+		})
+	}
 }

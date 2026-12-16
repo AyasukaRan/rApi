@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +26,8 @@ import (
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -60,6 +64,8 @@ func TestMain(m *testing.M) {
 		&model.UserSubscription{},
 		&model.SystemTask{},
 		&model.SystemTaskLock{},
+		&model.TaskSettlement{},
+		&model.SatelliteLogReceipt{},
 	); err != nil {
 		panic("failed to migrate: " + err.Error())
 	}
@@ -74,6 +80,8 @@ func TestMain(m *testing.M) {
 func truncate(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {
+		model.DB.Exec("DELETE FROM task_settlements")
+		model.DB.Exec("DELETE FROM satellite_log_receipts")
 		model.DB.Exec("DELETE FROM tasks")
 		model.DB.Exec("DELETE FROM users")
 		model.DB.Exec("DELETE FROM tokens")
@@ -1808,5 +1816,298 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 			assert.Equal(t, testCase.wantSettled, settled)
 			assert.Equal(t, testCase.wantQuota, task.Quota)
 		})
+	}
+}
+
+// Every dialect uses dedicated databases supplied by the isolated test runner.
+func taskSettlementDatabase(t *testing.T) (*gorm.DB, *gorm.DB) {
+	t.Helper()
+	dialect := common.DatabaseType(os.Getenv("TEST_TASK_DB_DIALECT"))
+	var mainDriver, logDriver gorm.Dialector
+	switch dialect {
+	case "", common.DatabaseTypeSQLite:
+		dialect = common.DatabaseTypeSQLite
+		mainDriver, logDriver = sqlite.Open(":memory:"), sqlite.Open(":memory:")
+	case common.DatabaseTypeMySQL:
+		require.NotEmpty(t, os.Getenv("TEST_MYSQL_DSN"))
+		require.NotEmpty(t, os.Getenv("TEST_MYSQL_LOG_DSN"))
+		mainDriver, logDriver = mysql.Open(os.Getenv("TEST_MYSQL_DSN")), mysql.Open(os.Getenv("TEST_MYSQL_LOG_DSN"))
+	case common.DatabaseTypePostgreSQL:
+		require.NotEmpty(t, os.Getenv("TEST_POSTGRES_DSN"))
+		require.NotEmpty(t, os.Getenv("TEST_POSTGRES_LOG_DSN"))
+		mainDriver = postgres.New(postgres.Config{DSN: os.Getenv("TEST_POSTGRES_DSN"), PreferSimpleProtocol: true})
+		logDriver = postgres.New(postgres.Config{DSN: os.Getenv("TEST_POSTGRES_LOG_DSN"), PreferSimpleProtocol: true})
+	default:
+		t.Fatalf("unsupported task test dialect %q", dialect)
+	}
+	mainDB, err := gorm.Open(mainDriver, &gorm.Config{})
+	require.NoError(t, err)
+	logDB, err := gorm.Open(logDriver, &gorm.Config{})
+	require.NoError(t, err)
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+	previousCache, previousRedis, previousBatch, previousExport := common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled
+	model.DB, model.LOG_DB = mainDB, logDB
+	common.SetDatabaseTypes(dialect, dialect)
+	common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled = false, false, false, false
+	t.Setenv("SATELLITE_ROLE", "")
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.SetDatabaseTypes(previousMain, previousLog)
+		common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled = previousCache, previousRedis, previousBatch, previousExport
+	})
+	for _, db := range []*gorm.DB{mainDB, logDB} {
+		connection, err := db.DB()
+		require.NoError(t, err)
+		if dialect == common.DatabaseTypeSQLite {
+			connection.SetMaxOpenConns(1)
+		}
+		t.Cleanup(func() { require.NoError(t, connection.Close()) })
+	}
+	base := []any{&model.Task{}, &model.Midjourney{}, &model.User{}, &model.Token{}, &model.Channel{}, &model.UserSubscription{}, &model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.DailyQuotaHistoryState{}}
+	require.NoError(t, mainDB.AutoMigrate(base...))
+	require.NoError(t, logDB.AutoMigrate(&model.Log{}))
+	t.Cleanup(func() {
+		require.NoError(t, mainDB.Migrator().DropTable(&model.TaskSettlement{}, &model.SatelliteLogReceipt{}))
+		require.NoError(t, mainDB.Migrator().DropTable(base...))
+		require.NoError(t, logDB.Migrator().DropTable(&model.Log{}, &model.SatelliteLogReceipt{}))
+	})
+	var version string
+	query := "SELECT version()"
+	if dialect == common.DatabaseTypeSQLite {
+		query = "SELECT sqlite_version()"
+	}
+	require.NoError(t, mainDB.Raw(query).Scan(&version).Error)
+	t.Logf("task settlement database %s: %s; separate log database", dialect, version)
+	return mainDB, logDB
+}
+
+func TestTaskSettlementRecovery(t *testing.T) {
+	db, logDB := taskSettlementDatabase(t)
+	ctx := context.Background()
+	seedUser(t, 900, 10000)
+	seedToken(t, 900, 900, "task-settlement-test", 8000)
+	seedChannel(t, 900)
+	seedChargedAccounting(t, 900, 900, 900, 2000, 1)
+	task := makeTask(900, 900, 2000, 900, BillingSourceWallet, 0)
+	require.NoError(t, db.Create(task).Error)
+	// Upgrade a database containing a pre-existing live task, then repeat startup.
+	require.NoError(t, model.InitTaskSettlementStore())
+	require.NoError(t, model.InitTaskSettlementStore())
+	require.Equal(t, 2000, getTaskQuota(t, task.ID))
+	task.Status = model.TaskStatusSuccess
+	log := model.NewTaskBillingLog(model.RecordTaskBillingLogParams{UserId: 900, ChannelId: 900, TokenId: 900, LogType: model.LogTypeConsume, Quota: 1000, ModelName: "test-model", Other: model.NewLogOther()})
+	won, err := model.CommitTaskTerminal(ctx, task, model.TaskStatusInProgress, 3000, log, true)
+	require.NoError(t, err)
+	require.True(t, won)
+	// Simulated process exit immediately after terminal CAS: only intent is durable.
+	require.Equal(t, 10000, getUserQuota(t, 900))
+	pending, err := model.PendingTaskSettlements(ctx, 64)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+
+	// A failure after funding writes must roll the entire financial transaction back.
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail-task-settlement", func(tx *gorm.DB) {
+		if tx.Statement.Schema != nil && tx.Statement.Schema.Table == "task_settlements" {
+			tx.AddError(errors.New("injected settlement commit failure"))
+		}
+	}))
+	_, err = model.ApplyTaskSettlement(ctx, "task", task.ID)
+	require.Error(t, err)
+	require.Equal(t, 10000, getUserQuota(t, 900))
+	require.Equal(t, 8000, getTokenRemainQuota(t, 900))
+	require.NoError(t, db.Callback().Update().Remove("test:fail-task-settlement"))
+
+	// Overlapping old/new workers settle exactly once.
+	var workers sync.WaitGroup
+	results := make(chan int, 2)
+	failures := make(chan error, 2)
+	for range 2 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			amount, err := model.ApplyTaskSettlement(ctx, "task", task.ID)
+			results <- amount
+			failures <- err
+		}()
+	}
+	workers.Wait()
+	close(results)
+	close(failures)
+	for err := range failures {
+		require.NoError(t, err)
+	}
+	total := 0
+	for amount := range results {
+		total += amount
+	}
+	assert.Equal(t, 1000, total)
+	assert.Equal(t, 9000, getUserQuota(t, 900))
+	assert.Equal(t, 7000, getTokenRemainQuota(t, 900))
+	assert.Equal(t, 3000, getTokenUsedQuota(t, 900))
+	assert.Equal(t, 3000, getTaskQuota(t, task.ID))
+	used, count := getUserUsageAccounting(t, 900)
+	assert.Equal(t, 3000, used)
+	assert.Equal(t, 1, count)
+	assert.EqualValues(t, 3000, getChannelUsedQuota(t, 900))
+	var daily []model.DailyQuotaOutbox
+	require.NoError(t, db.Find(&daily).Error)
+	require.Len(t, daily, 1)
+	assert.EqualValues(t, 1000, daily[0].Amount)
+
+	// Log commits, then the main DB ACK fails. Re-delivery must reuse its receipt.
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail-task-log-ack", func(tx *gorm.DB) {
+		if tx.Statement.Schema != nil && tx.Statement.Schema.Table == "task_settlements" {
+			tx.AddError(errors.New("injected log ACK failure"))
+		}
+	}))
+	require.Error(t, model.DeliverTaskSettlementLog(ctx, "task", task.ID))
+	var countLogs int64
+	require.NoError(t, logDB.Model(&model.Log{}).Count(&countLogs).Error)
+	require.EqualValues(t, 1, countLogs)
+	require.NoError(t, db.Callback().Update().Remove("test:fail-task-log-ack"))
+	for range 2 {
+		require.NoError(t, model.DeliverTaskSettlementLog(ctx, "task", task.ID))
+	}
+	claimed, err := model.ClaimTaskSettlementReport(ctx, "task", task.ID)
+	require.NoError(t, err)
+	assert.True(t, claimed)
+	claimed, err = model.ClaimTaskSettlementReport(ctx, "task", task.ID)
+	require.NoError(t, err)
+	assert.False(t, claimed)
+	require.NoError(t, logDB.Model(&model.Log{}).Count(&countLogs).Error)
+	assert.EqualValues(t, 1, countLogs)
+	pending, err = model.PendingTaskSettlements(ctx, 64)
+	require.NoError(t, err)
+	assert.Empty(t, pending)
+	var receipt model.TaskSettlement
+	require.NoError(t, db.First(&receipt, "task_id = ?", task.ID).Error)
+	assert.Empty(t, receipt.Payload, "delivered bodies do not grow the jobs database")
+
+	// Legacy Midjourney uses the same settlement guarantees without colliding
+	// with a plugin task that has the same numerical primary key.
+	require.NoError(t, db.Create(&model.User{Id: 901, Username: "mj-settlement-user", AffCode: "mjledger", Quota: 5000, Status: common.UserStatusEnabled}).Error)
+	seedToken(t, 901, 901, "mj-settlement-test", 4000)
+	seedChargedAccounting(t, 901, 900, 901, 500, 1)
+	mj := &model.Midjourney{Id: int(task.ID), UserId: 901, TokenId: 901, ChannelId: 900, Quota: 500, Status: "IN_PROGRESS", Progress: "50%", SubmitTime: time.Now().UnixMilli()}
+	require.NoError(t, db.Create(mj).Error)
+	mj.Status, mj.Progress = "FAILURE", "100%"
+	mjLog := model.NewTaskBillingLog(model.RecordTaskBillingLogParams{UserId: 901, ChannelId: 900, TokenId: 901, LogType: model.LogTypeRefund, Quota: 500, Other: model.NewLogOther()})
+	won, err = model.CommitMidjourneyTerminal(ctx, mj, "IN_PROGRESS", mjLog, true)
+	require.NoError(t, err)
+	require.True(t, won)
+	for range 2 {
+		_, err = model.ApplyTaskSettlement(ctx, "midjourney", int64(mj.Id))
+		require.NoError(t, err)
+		require.NoError(t, model.DeliverTaskSettlementLog(ctx, "midjourney", int64(mj.Id)))
+		_, err = model.ClaimTaskSettlementReport(ctx, "midjourney", int64(mj.Id))
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 5500, getUserQuota(t, 901))
+	assert.Equal(t, 4500, getTokenRemainQuota(t, 901))
+	assert.Zero(t, getTokenUsedQuota(t, 901))
+	assert.Equal(t, 3000, getTaskQuota(t, task.ID), "the unrelated plugin task is unchanged")
+	var mjStored model.Midjourney
+	require.NoError(t, db.First(&mjStored, mj.Id).Error)
+	assert.Zero(t, mjStored.Quota)
+	won, err = model.CommitMidjourneyTerminal(ctx, mj, "IN_PROGRESS", mjLog, true)
+	require.NoError(t, err)
+	assert.False(t, won)
+
+	// Subscription adjustments, token usage and task quota commit together.
+	require.NoError(t, db.Create(&model.User{Id: 902, Username: "sub-settlement-user", AffCode: "subledger", Quota: 8000, Status: common.UserStatusEnabled}).Error)
+	seedToken(t, 902, 902, "sub-settlement-test", 4000)
+	seedChargedAccounting(t, 902, 900, 902, 500, 1)
+	seedSubscription(t, 902, 902, 10000, 500)
+	subTask := makeTask(902, 900, 500, 902, BillingSourceSubscription, 902)
+	subTask.TaskID = "sub-settlement-task"
+	require.NoError(t, db.Create(subTask).Error)
+	subTask.Status = model.TaskStatusSuccess
+	won, err = model.CommitTaskTerminal(ctx, subTask, model.TaskStatusInProgress, 800, nil, true)
+	require.NoError(t, err)
+	require.True(t, won)
+	for range 2 {
+		_, err = model.ApplyTaskSettlement(ctx, "task", subTask.ID)
+		require.NoError(t, err)
+	}
+	var sub model.UserSubscription
+	require.NoError(t, db.First(&sub, 902).Error)
+	assert.EqualValues(t, 800, sub.AmountUsed)
+	assert.Equal(t, 8000, getUserQuota(t, 902), "subscription settlement does not debit the wallet")
+	assert.Equal(t, 3700, getTokenRemainQuota(t, 902))
+	assert.Equal(t, 800, getTaskQuota(t, subTask.ID))
+	require.NoError(t, model.DeliverTaskSettlementLog(ctx, "task", subTask.ID))
+	_, err = model.ClaimTaskSettlementReport(ctx, "task", subTask.ID)
+	require.NoError(t, err)
+}
+
+func TestSystemTaskRunnerStopsClaimsAfterPendingRead(t *testing.T) {
+	truncate(t)
+	handler := &stubScheduledHandler{taskType: "test_cancel_before_claim", onRun: func(context.Context, *model.SystemTask, string) {
+		t.Error("cancelled runner claimed a new task")
+	}}
+	withSystemTaskRegistry(t, handler)
+	task, err := model.CreateSystemTask(handler.Type(), nil, nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, model.DB.Callback().Query().After("gorm:query").Register("test:cancel-before-claim", func(tx *gorm.DB) {
+		if tx.Statement.Schema != nil && tx.Statement.Schema.Table == "system_tasks" {
+			cancel()
+		}
+	}))
+	defer model.DB.Callback().Query().Remove("test:cancel-before-claim")
+	var running sync.WaitGroup
+	runSystemTaskClaimPass(ctx, "cancelled-runner", &running)
+	running.Wait()
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.NoError(t, model.DB.Callback().Query().Remove("test:cancel-before-claim"))
+	reloaded, err := model.GetSystemTaskByTaskID(task.TaskID)
+	require.NoError(t, err)
+	assert.Equal(t, model.SystemTaskStatusPending, reloaded.Status)
+}
+
+func TestSystemTaskRunnerDrainsClaimedHandlers(t *testing.T) {
+	truncate(t)
+	previousMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = previousMaster })
+	started, cancelled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	handler := &stubScheduledHandler{taskType: "test_runner_drain", onRun: func(ctx context.Context, task *model.SystemTask, owner string) {
+		close(started)
+		<-ctx.Done()
+		close(cancelled)
+		<-release
+		_ = model.FinishSystemTask(task.TaskID, owner, model.SystemTaskStatusSucceeded, nil, "")
+	}}
+	withSystemTaskRegistry(t, handler)
+	_, err := model.CreateSystemTask(handler.Type(), nil, nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- RunSystemTaskRunner(ctx) }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not claim task")
+	}
+	cancel()
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not receive cancellation")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("runner returned before handler exit: %v", err)
+	default:
+	}
+	close(release)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not join handler")
 	}
 }

@@ -16,10 +16,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import type { GatewayCalendarPeriod } from '@/features/performance-metrics/api'
+import { getRelativeLogTimeRange } from '@/features/usage-logs/lib/time-range'
+import { dateToUnixTimestamp } from '@/lib/time'
 
 import { OverviewFinancialSummary } from '../models/financial-summary'
 import {
@@ -28,10 +31,44 @@ import {
   ResponsePerformancePanel,
 } from './performance-health-panel'
 
+function gatewayPeriod(
+  preset: GatewayCalendarPeriod['preset']
+): GatewayCalendarPeriod {
+  const { start, end } = getRelativeLogTimeRange(preset)
+  return {
+    preset,
+    start_timestamp: dateToUnixTimestamp(start),
+    end_timestamp: dateToUnixTimestamp(end),
+  }
+}
+
 export default function GatewayDiagnostics(props: { overview?: boolean }) {
   const { t } = useTranslation()
-  const [hours, setHours] = useState<24 | 168>(24)
+  const [selected, setSelected] = useState(() => gatewayPeriod('today'))
+  const period = props.overview ? selected : undefined
   const title = t('Gateway activity')
+
+  useEffect(() => {
+    if (!period) return
+    const refresh = () => {
+      if (document.hidden) return
+      const next = gatewayPeriod(period.preset)
+      if (
+        next.start_timestamp !== period.start_timestamp ||
+        next.end_timestamp - period.end_timestamp >= 60
+      ) {
+        setSelected(next)
+      }
+    }
+    const midnight = new Date()
+    midnight.setHours(24, 0, 0, 0)
+    const timer = window.setTimeout(refresh, midnight.getTime() - Date.now())
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [period])
 
   return (
     <section className='space-y-2' aria-label={title}>
@@ -41,24 +78,31 @@ export default function GatewayDiagnostics(props: { overview?: boolean }) {
           <ToggleGroup
             size='sm'
             variant='outline'
-            value={[String(hours)]}
+            value={[selected.preset]}
             aria-label={t('Gateway monitoring period')}
             onValueChange={([value]) => {
-              if (value === '24' || value === '168') {
-                setHours(value === '24' ? 24 : 168)
+              if (
+                value === 'today' ||
+                value === 'yesterday' ||
+                value === '7d'
+              ) {
+                setSelected(gatewayPeriod(value))
               }
             }}
           >
-            <ToggleGroupItem value='24'>{t('Last 24 hours')}</ToggleGroupItem>
-            <ToggleGroupItem value='168'>{t('Last 7 days')}</ToggleGroupItem>
+            <ToggleGroupItem value='today'>{t('Today')}</ToggleGroupItem>
+            <ToggleGroupItem value='yesterday'>
+              {t('Yesterday')}
+            </ToggleGroupItem>
+            <ToggleGroupItem value='7d'>{t('Last 7 days')}</ToggleGroupItem>
           </ToggleGroup>
         </div>
       )}
       <div className='grid grid-cols-1 items-stretch gap-3 lg:grid-cols-2'>
-        <PerformanceHealthPanel hours={hours} timelineOnly={props.overview} />
-        {props.overview && <GatewayModelHotspotsPanel hours={hours} />}
-        <ResponsePerformancePanel hours={hours} />
-        {props.overview && <OverviewFinancialSummary hours={hours} />}
+        <PerformanceHealthPanel period={period} timelineOnly={props.overview} />
+        {period && <GatewayModelHotspotsPanel period={period} />}
+        <ResponsePerformancePanel period={period} />
+        {period && <OverviewFinancialSummary period={period} />}
       </div>
     </section>
   )

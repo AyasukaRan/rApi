@@ -1,7 +1,14 @@
 import { createParser, type EventSourceMessage } from "eventsource-parser";
 import { api } from "@/lib/http-client";
 import { requireServerSuccess } from "@/lib/server-error-message";
-import type { DashboardConfig, DashboardEnvelope, Dimension } from "./dashboard-config";
+import {
+  withCacheHitPercentiles,
+  withMonitoringTotals,
+  withNetThroughputPanels,
+  type DashboardConfig,
+  type DashboardEnvelope,
+  type Dimension,
+} from "./dashboard-config";
 import type { MetricQueryRequest } from "./metrics";
 import { parseMetricBatch } from "./metrics";
 import { migrateLedgerBillingTotals } from "./ledger-billing-migration";
@@ -13,7 +20,14 @@ export async function loadDashboard(signal?: AbortSignal): Promise<DashboardEnve
   });
   const envelope = requireServerSuccess(response.data).data;
   return envelope.dashboard
-    ? { ...envelope, dashboard: migrateLedgerBillingTotals(envelope.dashboard) }
+    ? {
+        ...envelope,
+        dashboard: withNetThroughputPanels(
+          withCacheHitPercentiles(
+            withMonitoringTotals(migrateLedgerBillingTotals(envelope.dashboard)),
+          ),
+        ),
+      }
     : envelope;
 }
 
@@ -23,7 +37,7 @@ export async function saveDashboard(
 ): Promise<DashboardEnvelope> {
   const response = await api.put<{ success: boolean; data: DashboardEnvelope }>("/api/dashboard", {
     revision,
-    dashboard: migrateLedgerBillingTotals(dashboard),
+    dashboard: withCacheHitPercentiles(withMonitoringTotals(migrateLedgerBillingTotals(dashboard))),
   });
   return requireServerSuccess(response.data).data;
 }
@@ -60,7 +74,7 @@ export async function streamMetrics(
     "/api/dashboard/stream",
     { ...request, point_deltas: true },
     {
-      headers: { Accept: "text/event-stream" },
+      headers: { Accept: "text/event-stream", "X-Dashboard-Progressive": "1" },
       timeout: 0,
       adapter: "fetch",
       responseType: "stream",

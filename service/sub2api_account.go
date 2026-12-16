@@ -579,6 +579,9 @@ func sub2APILoadAccount(accountID int64) (*model.Sub2APIAccount, string, Sub2API
 }
 
 func RefreshSub2APIAccount(ctx context.Context, accountID int64, expectedRevision int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	account, err := model.GetSub2APIAccount(accountID)
@@ -589,6 +592,9 @@ func RefreshSub2APIAccount(ctx context.Context, accountID int64, expectedRevisio
 		expectedRevision = account.Revision
 	}
 	return model.WithSub2APIAccountLock(ctx, accountID, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		account, proxy, credential, err := sub2APILoadAccount(accountID)
 		if err != nil {
 			return err
@@ -611,7 +617,11 @@ func RefreshSub2APIAccount(ctx context.Context, accountID int64, expectedRevisio
 		}
 		account.Revision++
 		var next Sub2APICredential
-		err = sub2APIRequest(ctx, account.Origin, proxy, "", http.MethodPost, "/api/v1/auth/refresh", nil, map[string]string{"refresh_token": credential.RefreshToken}, &next, false)
+		// This rotation is already admitted and serialized. Finish it on graceful
+		// shutdown rather than losing a single-use token midway through the reply.
+		rotationCtx, finishRotation := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer finishRotation()
+		err = sub2APIRequest(rotationCtx, account.Origin, proxy, "", http.MethodPost, "/api/v1/auth/refresh", nil, map[string]string{"refresh_token": credential.RefreshToken}, &next, false)
 		if err != nil || next.AccessToken == "" || next.RefreshToken == "" || next.ExpiresIn <= 0 || next.ExpiresIn > 365*86400 {
 			// The upstream may already have consumed this token. Do not replay it.
 			account.NeedsLogin, account.LastError = true, "SUB2API_LOGIN_REQUIRED"
@@ -622,8 +632,11 @@ func RefreshSub2APIAccount(ctx context.Context, accountID int64, expectedRevisio
 		if err != nil {
 			return err
 		}
+		// Once rotation returned, cancellation must not discard the new credential.
+		completionCtx, complete := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer complete()
 		var refreshedUser sub2APIUser
-		if err := sub2APIRequest(ctx, account.Origin, proxy, next.AccessToken, http.MethodGet, "/api/v1/auth/me", nil, nil, &refreshedUser, false); err != nil || refreshedUser.ID != account.UpstreamUserID {
+		if err := sub2APIRequest(completionCtx, account.Origin, proxy, next.AccessToken, http.MethodGet, "/api/v1/auth/me", nil, nil, &refreshedUser, false); err != nil || refreshedUser.ID != account.UpstreamUserID {
 			account.NeedsLogin, account.LastError = true, "SUB2API_LOGIN_REQUIRED"
 			_, _ = model.UpdateSub2APICredential(account, account.Revision)
 			return sub2APIError("SUB2API_LOGIN_REQUIRED")

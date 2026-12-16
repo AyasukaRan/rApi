@@ -529,6 +529,9 @@ export interface LogStatistics {
   quota: number
   rpm: number
   tpm: number
+  input_tpm?: number
+  output_tpm?: number
+  cache_tpm?: number
   finance?: DashboardFinance
 }
 

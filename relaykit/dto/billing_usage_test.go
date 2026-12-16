@@ -177,3 +177,75 @@ func TestBillingUsageJSONUsesProtocolNamedFields(t *testing.T) {
 	assert.Nil(t, clone.ClaudeUsage.BillingUsage)
 	assert.Nil(t, clone.GeminiUsageMetadata.BillingUsage)
 }
+
+func TestBillingUsageLocalProvenance(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		newUsage func() *BillingUsage
+	}{
+		{"chat", func() *BillingUsage { return NewOpenAIChatBillingUsage(&Usage{PromptTokens: 10, CompletionTokens: 2}) }},
+		{"responses", func() *BillingUsage { return NewOpenAIResponsesBillingUsage(&Usage{InputTokens: 10, OutputTokens: 2}) }},
+		{"claude", func() *BillingUsage {
+			return NewClaudeMessagesBillingUsage(&ClaudeUsage{InputTokens: 10, OutputTokens: 2})
+		}},
+		{"gemini", func() *BillingUsage {
+			return NewGeminiChatBillingUsage(&GeminiUsageMetadata{PromptTokenCount: 10, CandidatesTokenCount: 2})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := tc.newUsage()
+			require.True(t, original.IsLocallyConstructed())
+			assert.True(t, CloneBillingUsage(original).IsLocallyConstructed())
+			canonical, ok := original.CanonicalUsage()
+			require.True(t, ok)
+			assert.True(t, canonical.BillingUsage.IsLocallyConstructed())
+			encoded, err := kitutil.Marshal(original)
+			require.NoError(t, err)
+			assert.NotContains(t, string(encoded), "locallyConstructed")
+			assert.NotContains(t, string(encoded), "locally_constructed")
+			var decoded BillingUsage
+			require.NoError(t, kitutil.Unmarshal(encoded, &decoded))
+			assert.False(t, decoded.IsLocallyConstructed(), "wire source names are not local provenance")
+			assert.False(t, CloneBillingUsage(&decoded).IsLocallyConstructed())
+
+			for _, payload := range []string{`{"locallyConstructed":true,"locally_constructed":true}`, `null`, `{"source":123}`} {
+				reused := tc.newUsage()
+				previous := reused.Source
+				err := kitutil.Unmarshal([]byte(payload), reused)
+				if payload == `{"source":123}` {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+					assert.Equal(t, previous, reused.Source, "partial updates and null retain ordinary public-field decoding")
+				}
+				assert.False(t, reused.IsLocallyConstructed(), "decoding into a previously trusted object must revoke trust")
+			}
+		})
+	}
+	assert.False(t, (*BillingUsage)(nil).IsLocallyConstructed())
+
+	trusted := NewOpenAIChatBillingUsage(&Usage{PromptTokens: 10})
+	var wire BillingUsage
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"source":"oai_chat","semantic":"openai","openai_usage":{"prompt_tokens":30}}`), &wire))
+	assert.False(t, MergeBillingUsageNonZero(trusted, &wire).IsLocallyConstructed())
+	assert.False(t, MergeBillingUsageNonZero(&wire, trusted).IsLocallyConstructed())
+	assert.True(t, MergeBillingUsageNonZero(trusted, nil).IsLocallyConstructed())
+	assert.True(t, MergeBillingUsageNonZero(trusted, NewOpenAIChatBillingUsage(&Usage{CompletionTokens: 2})).IsLocallyConstructed())
+	estimated := CloneBillingUsageWithEstimatedCompletion(trusted, 2)
+	require.True(t, estimated.Estimated)
+	assert.False(t, estimated.IsLocallyConstructed())
+	assert.False(t, NewEstimatedGeminiChatBillingUsage(&Usage{PromptTokens: 10}).IsLocallyConstructed())
+
+	// A constructor owns its native facts; a nested wire sidecar is never a
+	// second trusted source and pointer details cannot mutate the saved facts.
+	safety := 1
+	raw := &Usage{PromptTokens: 10, CompletionTokens: 2, BillingUsage: &wire,
+		OutputTokensDetails: &OutputTokenDetails{ReasoningTokens: 1, SafetyTokens: &safety}}
+	snapshot := NewOpenAIChatBillingUsage(raw)
+	require.True(t, snapshot.IsLocallyConstructed())
+	assert.Nil(t, snapshot.OpenAIUsage.BillingUsage)
+	raw.OutputTokensDetails.ReasoningTokens = 2
+	safety = 2
+	assert.Equal(t, 1, snapshot.OpenAIUsage.OutputTokensDetails.ReasoningTokens)
+	assert.Equal(t, 1, *snapshot.OpenAIUsage.OutputTokensDetails.SafetyTokens)
+}

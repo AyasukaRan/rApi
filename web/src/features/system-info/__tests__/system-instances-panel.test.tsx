@@ -112,6 +112,12 @@ let responseInstances = instances
 beforeEach(() => {
   responseInstances = instances
   vi.spyOn(Date, 'now').mockReturnValue(1730650000 * 1000)
+  vi.spyOn(globalThis, 'fetch').mockImplementation(
+    async () =>
+      new Response('<html></html>', {
+        headers: { 'content-type': 'text/html' },
+      })
+  )
   useAuthStore
     .getState()
     .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
@@ -597,4 +603,164 @@ test('a completed local initialization stays compact in the table while its conf
     '100'
   )
   expect(detail).toHaveTextContent('Daily usage awaiting sync0')
+})
+
+test('lists separate process versions, drain counts and confirmed stops under the logical node', async () => {
+  const legacy = instance('old-node', 'online', false)
+  const starting = instance('node-1/gateway/new', 'online', false)
+  starting.info = {
+    node: { name: 'node-1' },
+    component: {
+      name: 'gateway',
+      instance: 'new',
+      state: 'starting',
+      state_changed_at: 1730649998,
+      active_requests: 0,
+    },
+    runtime: { version: 'gateway-v2' },
+  }
+  const draining = instance('node-1/gateway/old', 'online', false)
+  draining.info = {
+    node: { name: 'node-1' },
+    component: {
+      name: 'gateway',
+      instance: 'old',
+      state: 'draining',
+      active_requests: 2,
+    },
+    runtime: { version: 'gateway-v1' },
+  }
+  const stopped = instance('node-1/sync/logs', 'stale', false)
+  stopped.info = {
+    node: { name: 'node-1' },
+    component: {
+      name: 'sync',
+      lane: 'logs',
+      instance: 'stopped-sync',
+      state: 'stopped',
+      active_requests: 0,
+    },
+    runtime: { version: 'sync-v1' },
+  }
+  responseInstances = [legacy, stopped, starting, draining]
+  vi.mocked(fetch).mockImplementation(async () =>
+    Response.json({
+      success: true,
+      data: {
+        version: 'web-v2',
+        previous_version: 'web-v1',
+        published_at: 1730648000,
+      },
+    })
+  )
+  renderPanel()
+  const first = await screen.findByRole('row', { name: /gateway-v2/ })
+  const old = screen.getByRole('row', { name: /gateway-v1/ })
+  const finished = screen.getByRole('row', { name: /sync-v1/ })
+  const activeIndex = screen
+    .getAllByRole('columnheader')
+    .findIndex((header) => header.textContent === 'Active requests')
+  expect(first).toHaveTextContent('node-1')
+  expect(first).toHaveTextContent('Starting')
+  expect(first).toHaveTextContent(formatTimestampToDate(1730649998))
+  expect(within(first).getAllByRole('cell')[activeIndex]).toHaveTextContent(
+    /^0$/
+  )
+  expect(old).toHaveTextContent('Draining')
+  expect(within(old).getAllByRole('cell')[activeIndex]).toHaveTextContent(/^2$/)
+  expect(finished).toHaveTextContent('sync / logs')
+  expect(finished).toHaveTextContent('Stopped')
+  expect(within(finished).getAllByRole('cell')[activeIndex]).toHaveTextContent(
+    /^—$/
+  )
+  expect(screen.getByRole('row', { name: /old-node/ })).toHaveTextContent(
+    'Not reported'
+  )
+  expect(screen.getByText('Auto-refreshing every 5s')).toBeInTheDocument()
+  const release = await screen.findByLabelText('Web release for this site')
+  expect(release).toHaveTextContent('web-v2')
+  expect(release).toHaveTextContent('web-v1')
+  expect(release).toHaveTextContent(formatTimestampToDate(1730648000))
+  expect(first).not.toHaveTextContent('web-v2')
+})
+
+test.each(['online', 'stale'] as const)(
+  'an %s satellite keeps each component heartbeat independent',
+  async (status) => {
+    const satellite = instance('satellite-west', status, false)
+    satellite.info = {
+      role: { is_satellite: true },
+      components: [
+        {
+          component: {
+            name: 'gateway',
+            instance: 'new-gateway',
+            state: 'ready',
+            active_requests: 5,
+          },
+          runtime: { version: 'gw-local-v2' },
+          last_seen_at: 1730649998,
+        },
+        {
+          component: {
+            name: 'sync',
+            lane: 'logs',
+            instance: 'missing-sync',
+            state: 'draining',
+            active_requests: 3,
+          },
+          runtime: { version: 'sync-local-v1' },
+          last_seen_at: 1730649800,
+        },
+        {
+          component: { name: 'jobs', instance: 'old-jobs', state: 'stopped' },
+          runtime: { version: 'jobs-local-v1' },
+          last_seen_at: 1730649800,
+        },
+        {
+          component: { name: 'trace', instance: 'unreported' },
+          runtime: { version: 'trace-local-v1' },
+          last_seen_at: 1730649999,
+        },
+      ],
+    }
+    responseInstances = [satellite]
+    renderPanel()
+    const table = await screen.findByRole('table', {
+      name: 'Components on satellite-west',
+    })
+    const rows = within(table)
+    const gateway = rows.getByRole('row', { name: /gw-local-v2/ })
+    const missing = rows.getByRole('row', { name: /missing-sync/ })
+    expect(gateway).toHaveTextContent(status === 'online' ? 'Ready' : 'stale')
+    expect(within(gateway).getAllByRole('cell')[3]).toHaveTextContent(
+      status === 'online' ? /^5$/ : /^—$/
+    )
+    expect(missing).toHaveTextContent('stale')
+    expect(missing).not.toHaveTextContent('Draining')
+    expect(within(missing).getAllByRole('cell')[3]).toHaveTextContent(/^—$/)
+    expect(rows.getByRole('row', { name: /old-jobs/ })).toHaveTextContent(
+      'Stopped'
+    )
+    expect(rows.getByRole('row', { name: /unreported/ })).toHaveTextContent(
+      status === 'online' ? 'Not reported' : 'stale'
+    )
+    expect(
+      await screen.findByLabelText('Web release for this site')
+    ).toHaveTextContent('Not reported')
+  }
+)
+
+test('a version-only web manifest works independently of a legacy server', async () => {
+  vi.mocked(fetch).mockImplementation(async () =>
+    Response.json({ success: true, data: { version: 'web-only' } })
+  )
+  renderPanel()
+  const release = await screen.findByLabelText('Web release for this site')
+  expect(release).toHaveTextContent('web-only')
+  expect(release).not.toHaveTextContent('Published at')
+  expect(release).not.toHaveTextContent('Previous version')
+  expect(
+    screen.queryByRole('columnheader', { name: 'Active requests' })
+  ).not.toBeInTheDocument()
 })

@@ -23,17 +23,28 @@ type PolicyDecision struct {
 	Source string `json:"source"`
 }
 
+// RectificationStats contains counts and timings only, never message data.
+type RectificationStats struct {
+	Path       string `json:"path"`
+	DurationUS int64  `json:"duration_us"`
+	Summaries  int    `json:"summaries"`
+	Strings    int    `json:"strings"`
+	Preserved  int    `json:"preserved,omitempty"`
+	SkipReason string `json:"skip_reason,omitempty"`
+}
+
 type PolicyEvent struct {
-	Attempt     int            `json:"attempt"`
-	ChannelID   int            `json:"channel_id,omitempty"`
-	Group       string         `json:"group,omitempty"`
-	Rule        string         `json:"rule,omitempty"`
-	Status      int            `json:"status,omitempty"`
-	ErrorCode   string         `json:"error_code,omitempty"`
-	ErrorSource string         `json:"error_source,omitempty"`
-	ElapsedMS   int64          `json:"elapsed_ms"`
-	Decision    PolicyDecision `json:"decision"`
-	Health      string         `json:"health,omitempty"`
+	Rectification *RectificationStats `json:"rectification,omitempty"`
+	Attempt       int                 `json:"attempt"`
+	ChannelID     int                 `json:"channel_id,omitempty"`
+	Group         string              `json:"group,omitempty"`
+	Rule          string              `json:"rule,omitempty"`
+	Status        int                 `json:"status,omitempty"`
+	ErrorCode     string              `json:"error_code,omitempty"`
+	ErrorSource   string              `json:"error_source,omitempty"`
+	ElapsedMS     int64               `json:"elapsed_ms"`
+	Decision      PolicyDecision      `json:"decision"`
+	Health        string              `json:"health,omitempty"`
 }
 
 // RequestPolicyState records how one request was routed so administrators can
@@ -78,6 +89,23 @@ func (s *RequestPolicyState) AddEvent(event PolicyEvent) {
 	defer s.mu.Unlock()
 	if len(s.events) < 512 {
 		s.events = append(s.events, event)
+	}
+}
+
+// Attach the measurements to this attempt without inventing a policy action
+// for an intentionally untouched message or logging another event per turn.
+func (s *RequestPolicyState) RecordRectification(stats RectificationStats) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.events) - 1; i >= 0; i-- {
+		e := &s.events[i]
+		if e.Attempt != s.Attempts {
+			break
+		}
+		if e.Decision.Action == "attempt" {
+			e.Rectification = &stats
+			return
+		}
 	}
 }
 

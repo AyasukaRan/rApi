@@ -112,18 +112,25 @@ func projectRequestOriginSync(instances []*model.SystemInstance, primaryNodeID s
 	if err := common.UnmarshalJsonStr(operation_setting.RequestOriginTopologyJSONString(), &topology); err != nil {
 		return result, err
 	}
-	nodeIDs := make(map[string]string, len(topology.Nodes))
+	nodes := make(map[string]operation_setting.RequestOriginTopologyNode, len(topology.Nodes))
+	nodeIDs := make(map[string][]string, len(topology.Nodes))
 	for _, node := range topology.Nodes {
-		nodeIDs[node.ID] = node.NodeID
+		nodes[node.ID] = node
+		if node.NodeID != "" {
+			nodeIDs[node.NodeID] = append(nodeIDs[node.NodeID], node.ID)
+		}
+	}
+	primary := nodeIDs[primaryNodeID]
+	if len(primary) != 1 || nodes[primary[0]].Kind != "processor" {
+		return result, nil
 	}
 	peers := make(map[string]bool)
-	for _, edge := range topology.Edges {
-		source, target := nodeIDs[edge.Source], nodeIDs[edge.Target]
-		if edge.Kind == "config_sync" && source == primaryNodeID && target != "" && target != primaryNodeID {
-			peers[target] = true
+	for _, node := range topology.Nodes {
+		if node.Kind != "processor" || node.NodeID == "" || node.NodeID == primaryNodeID || len(nodeIDs[node.NodeID]) != 1 {
+			continue
 		}
-		if edge.Kind == "usage_sync" && target == primaryNodeID && source != "" && source != primaryNodeID {
-			peers[source] = true
+		if hasUniqueRequestOriginSyncPath(nodes, topology.Edges, primary[0], node.ID, "config_sync") || hasUniqueRequestOriginSyncPath(nodes, topology.Edges, node.ID, primary[0], "usage_sync") {
+			peers[node.NodeID] = true
 		}
 	}
 	for _, instance := range instances {
@@ -153,6 +160,54 @@ func projectRequestOriginSync(instances []*model.SystemInstance, primaryNodeID s
 		})
 	}
 	return result, nil
+}
+
+func hasUniqueRequestOriginSyncPath(nodes map[string]operation_setting.RequestOriginTopologyNode, edges []operation_setting.RequestOriginTopologyEdge, source, target, kind string) bool {
+	outgoing, incoming := make(map[string][]string), make(map[string][]string)
+	for _, edge := range edges {
+		from, sourceExists := nodes[edge.Source]
+		_, targetExists := nodes[edge.Target]
+		if edge.Kind != kind || !sourceExists || !targetExists || edge.Source == target || from.Kind == "processor" && edge.Source != source {
+			continue
+		}
+		outgoing[edge.Source] = append(outgoing[edge.Source], edge.Target)
+		incoming[edge.Target] = append(incoming[edge.Target], edge.Source)
+	}
+	// Ignore dead ends, but never guess between transit paths or traverse a cycle.
+	reachable := map[string]bool{target: true}
+	pending := []string{target}
+	for len(pending) > 0 {
+		current := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		for _, previous := range incoming[current] {
+			if !reachable[previous] {
+				reachable[previous] = true
+				pending = append(pending, previous)
+			}
+		}
+	}
+	visited := make(map[string]bool)
+	for current := source; current != target; {
+		if visited[current] {
+			return false
+		}
+		visited[current] = true
+		next := ""
+		for _, candidate := range outgoing[current] {
+			if !reachable[candidate] {
+				continue
+			}
+			if next != "" {
+				return false
+			}
+			next = candidate
+		}
+		if next == "" {
+			return false
+		}
+		current = next
+	}
+	return true
 }
 
 type requestOriginResolver interface {

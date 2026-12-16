@@ -473,21 +473,52 @@ func TestDashboardFinanceDatabaseMatrix(t *testing.T) {
 			mainDB, _ := newAuditTestDatabase(t, mainName, mainDSN)
 			logDB, logDSN := newAuditTestDatabase(t, dialect.name, os.Getenv(dialect.env))
 			useLogExportDatabases(t, mainDB, logDB, mainKind, dialect.kind)
-			require.NoError(t, mainDB.AutoMigrate(&model.QuotaData{}, &model.Channel{}, &model.Token{}))
-			if dialect.kind == common.DatabaseTypeClickHouse {
-				previousMaster := common.IsMasterNode
-				common.IsMasterNode = true
-				t.Cleanup(func() { common.IsMasterNode = previousMaster })
-				t.Setenv("LOG_SQL_DSN", logDSN)
-				t.Setenv("LOG_SQL_CLICKHOUSE_TTL_DAYS", "0")
-				require.NoError(t, model.InitLogDB())
-				logDB = model.LOG_DB
-				conn, err := logDB.DB()
-				require.NoError(t, err)
-				t.Cleanup(func() { _ = conn.Close() })
-			} else {
+			require.NoError(t, mainDB.AutoMigrate(&model.User{}, &model.QuotaData{}, &model.Channel{}, &model.Token{}))
+			previousMaster, previousSQLite := common.IsMasterNode, common.SQLitePath
+			t.Cleanup(func() { common.IsMasterNode, common.SQLitePath = previousMaster, previousSQLite })
+			common.IsMasterNode = dialect.kind == common.DatabaseTypeClickHouse
+			if dialect.name == "sqlite" {
+				common.SQLitePath, logDSN = logDSN, "local"
+			}
+			t.Setenv("LOG_SQL_DSN", logDSN)
+			t.Setenv("LOG_SQL_CLICKHOUSE_TTL_DAYS", "0")
+			// Initialize dialect quoting and the separate log handle as startup does.
+			require.NoError(t, model.InitLogDB())
+			logDB = model.LOG_DB
+			conn, err := logDB.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+			if dialect.kind != common.DatabaseTypeClickHouse {
 				require.NoError(t, logDB.AutoMigrate(&model.Log{}))
 				require.NoError(t, model.MigrateDashboardFinance())
+				require.True(t, model.DashboardFinanceRollupEnabled())
+				workerCtx, stopWorker := context.WithCancel(context.Background())
+				workerDone := make(chan struct{})
+				go func() {
+					defer close(workerDone)
+					model.WarmDashboardFinanceHours(workerCtx)
+				}()
+				t.Cleanup(func() { stopWorker(); <-workerDone })
+			}
+			awaitLedger := func(start, end int64, wantQuota, wantCount int) {
+				t.Helper()
+				if dialect.kind == common.DatabaseTypeClickHouse {
+					return // This log dialect retains the legacy reporting path.
+				}
+				// Reads queue missing hours; only the real background projector may
+				// publish them. A late append must advance both money and count.
+				require.Eventually(t, func() bool {
+					rows, err := model.GetAllQuotaDates(start, end, "")
+					if err != nil {
+						return false
+					}
+					var quota, count int
+					for _, row := range rows {
+						quota += row.Quota
+						count += row.Count
+					}
+					return quota == wantQuota && count == wantCount
+				}, 20*time.Second, 50*time.Millisecond, "ledger hour %d must contain quota=%d count=%d", start, wantQuota, wantCount)
 			}
 			var version string
 			versionSQL := "SELECT version()"
@@ -496,12 +527,15 @@ func TestDashboardFinanceDatabaseMatrix(t *testing.T) {
 			}
 			require.NoError(t, logDB.Raw(versionSQL).Scan(&version).Error)
 			t.Logf("log database: %s %s", dialect.name, version)
+			for i, username := range []string{"alice", "bob", "former-3", "former-4", "batch", "ambiguous", "allowance"} {
+				require.NoError(t, mainDB.Create(&model.User{Id: i + 1, Username: username, AffCode: fmt.Sprintf("dashboard-owner-%d", i+1)}).Error)
+			}
 			require.NoError(t, mainDB.Create(&model.Channel{Id: 1, Name: "primary"}).Error)
 			quotaRows := []model.QuotaData{
 				{UserID: 1, Username: "alice", ModelName: "gpt-a", CreatedAt: 3600, UseGroup: "default", TokenID: 11, ChannelID: 1, NodeName: "node-a", ClientTool: "curl", Count: 4, Quota: 430},
 				{UserID: 1, Username: "alice", ModelName: "gpt-a", CreatedAt: 7200, UseGroup: "default", TokenID: 11, ChannelID: 1, NodeName: "node-a", ClientTool: "curl", Count: 1, Quota: 30},
 				{UserID: 2, Username: "bob", ModelName: "gpt-b", CreatedAt: 3600, UseGroup: "vip", TokenID: 22, ChannelID: 1, NodeName: "node-b", Count: 1, Quota: 70},
-				{UserID: 1, Username: "alice", ModelName: "invalid", CreatedAt: 3600, UseGroup: "default", TokenID: 11, ChannelID: 1, NodeName: "node-a", Count: 7, Quota: 70},
+				{UserID: 1, Username: "alice", ModelName: "invalid", CreatedAt: 3600, UseGroup: "default", TokenID: 11, ChannelID: 1, Count: 7, Quota: 70},
 			}
 			require.NoError(t, mainDB.Create(&quotaRows).Error)
 			actual := `{"client_tool":"curl","admin_info":{"cost":{"cost_ratio":1.3,"base_quota":50,"cost_quota":65.25,"revenue_quota":100,"profit_quota":34.75,"estimated":false,"source":"upstream_bill"}}}`
@@ -509,10 +543,10 @@ func TestDashboardFinanceDatabaseMatrix(t *testing.T) {
 			loss := `{"client_tool":"curl","admin_info":{"cost":{"cost_ratio":2,"base_quota":25,"cost_quota":50,"revenue_quota":30,"profit_quota":-20,"estimated":true}}}`
 			bob := `{"admin_info":{"cost":{"cost_ratio":0,"base_quota":70,"cost_quota":0,"revenue_quota":70,"profit_quota":70,"estimated":true}}}`
 			logs := []model.Log{
-				{UserId: 1, Username: "alice", CreatedAt: 3610, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 1, TokenId: 11, Group: "default", Quota: 100, RequestId: "actual", Other: actual},
+				{UserId: 1, Username: "alice", CreatedAt: 3610, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 1, TokenId: 11, Group: "default", Quota: 100, RequestId: "actual", Other: `{"root_info":{"node_name":"node-a"},` + actual[1:]},
 				{UserId: 1, Username: "alice", CreatedAt: 3620, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 1, TokenId: 11, Group: "default", Quota: 200, RequestId: "estimated", Other: estimated},
-				{UserId: 1, Username: "alice", CreatedAt: 3630, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 1, TokenId: 11, Group: "default", Quota: 30, RequestId: "loss", Other: loss},
-				{UserId: 1, Username: "alice", CreatedAt: 3640, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 1, TokenId: 11, Group: "default", Quota: 100, RequestId: "unknown"},
+				{UserId: 1, Username: "alice", CreatedAt: 3630, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 1, TokenId: 11, Group: "default", Quota: 30, RequestId: "loss", Other: `{"root_info":{"node_name":"node-a"},` + loss[1:]},
+				{UserId: 1, Username: "alice", CreatedAt: 3640, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 1, TokenId: 11, Group: "default", Quota: 100, RequestId: "unknown", Other: `{"client_tool":"curl","root_info":{"node_name":"node-a"}}`},
 				{UserId: 1, Username: "alice", CreatedAt: 7210, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 1, TokenId: 11, Group: "default", Quota: 30, RequestId: "next-hour", Other: loss},
 				{UserId: 2, Username: "bob", CreatedAt: 3610, Type: model.LogTypeConsume, ModelName: "gpt-b", ChannelId: 1, TokenId: 22, Group: "vip", Quota: 70, RequestId: "zero-cost", Other: bob},
 				{UserId: 1, Username: "alice", CreatedAt: 3610, Type: model.LogTypeTestConsume, ModelName: "gpt-a", ChannelId: 1, TokenId: 11, Group: "default", Quota: 100, RequestId: "probe", Other: actual},
@@ -530,22 +564,25 @@ func TestDashboardFinanceDatabaseMatrix(t *testing.T) {
 				logs = append(logs, model.Log{UserId: 1, Username: "alice", CreatedAt: 3650, Type: model.LogTypeConsume, ModelName: "invalid", ChannelId: 1, TokenId: 11, Group: "default", Quota: 10, RequestId: fmt.Sprintf("invalid-%d", i), Other: invalid})
 			}
 			require.NoError(t, logDB.Create(&logs).Error)
+			awaitLedger(3600, 7199, 570, 12)
+			awaitLedger(7200, 10799, 30, 1)
 			wantFirst := model.DashboardFinance{CostQuota: 245.25, ProfitQuota: 84.75, CoveredRevenueQuota: 330, RecordedCount: 3, ActualCount: 1, EstimatedCount: 2, UnrecordedCount: 1}
 			for _, endpoint := range []struct {
-				name    string
-				handler gin.HandlerFunc
-				query   string
-				role    int
-				target  string
-				want    model.DashboardFinance
+				name         string
+				handler      gin.HandlerFunc
+				query        string
+				role         int
+				target       string
+				want         model.DashboardFinance
+				quota, count int
 			}{
-				{"model", GetAllQuotaDates, "", common.RoleAdminUser, "gpt-a", wantFirst},
-				{"model username", GetAllQuotaDates, "&username=alice", common.RoleRootUser, "gpt-a", wantFirst},
-				{"user", GetQuotaDatesByUser, "", common.RoleAdminUser, "alice", model.DashboardFinance{CostQuota: 245.25, ProfitQuota: 84.75, CoveredRevenueQuota: 330, RecordedCount: 3, ActualCount: 1, EstimatedCount: 2, UnrecordedCount: 8}},
-				{"source", GetAllSourceQuotaDates, "&time_series=true", common.RoleAdminUser, "curl", wantFirst},
-				{"source summary", GetAllSourceQuotaDates, "", common.RoleRootUser, "curl", wantFirst},
-				{"admin flow", GetAllFlowQuotaDates, "&username=alice", common.RoleAdminUser, "gpt-a", wantFirst},
-				{"root flow", GetAllFlowQuotaDates, "&username=alice", common.RoleRootUser, "gpt-a", wantFirst},
+				{"model", GetAllQuotaDates, "", common.RoleAdminUser, "gpt-a", wantFirst, 430, 4},
+				{"model username", GetAllQuotaDates, "&username=alice", common.RoleRootUser, "gpt-a", wantFirst, 430, 4},
+				{"user", GetQuotaDatesByUser, "", common.RoleAdminUser, "alice", model.DashboardFinance{CostQuota: 245.25, ProfitQuota: 84.75, CoveredRevenueQuota: 330, RecordedCount: 3, ActualCount: 1, EstimatedCount: 2, UnrecordedCount: 8}, 500, 11},
+				{"source", GetAllSourceQuotaDates, "&time_series=true", common.RoleAdminUser, "curl", wantFirst, 430, 4},
+				{"source summary", GetAllSourceQuotaDates, "", common.RoleRootUser, "curl", wantFirst, 430, 4},
+				{"admin flow", GetAllFlowQuotaDates, "&username=alice", common.RoleAdminUser, "gpt-a", wantFirst, 430, 4},
+				{"root flow", GetAllFlowQuotaDates, "&username=alice", common.RoleRootUser, "gpt-a", wantFirst, 430, 4},
 			} {
 				t.Run(endpoint.name, func(t *testing.T) {
 					recorder := httptest.NewRecorder()
@@ -562,6 +599,8 @@ func TestDashboardFinanceDatabaseMatrix(t *testing.T) {
 							Username   string                  `json:"username"`
 							ClientTool string                  `json:"client_tool"`
 							Finance    *model.DashboardFinance `json:"finance"`
+							Quota      int                     `json:"quota"`
+							Count      int                     `json:"count"`
 						} `json:"data"`
 					}
 					require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
@@ -570,6 +609,8 @@ func TestDashboardFinanceDatabaseMatrix(t *testing.T) {
 					for _, row := range payload.Data {
 						if row.ModelName == endpoint.target || row.Username == endpoint.target || row.ClientTool == endpoint.target {
 							found = true
+							assert.Equal(t, endpoint.quota, row.Quota)
+							assert.Equal(t, endpoint.count, row.Count)
 							require.NotNil(t, row.Finance)
 							assert.Equal(t, endpoint.want, *row.Finance)
 						}
@@ -588,19 +629,40 @@ func TestDashboardFinanceDatabaseMatrix(t *testing.T) {
 			require.Len(t, later, 1)
 			assert.Equal(t, model.DashboardFinance{CostQuota: 50, ProfitQuota: -20, CoveredRevenueQuota: 30, RecordedCount: 1, EstimatedCount: 1}, *later[0].Finance)
 
-			// Two historical users may share a username after deletion/recreation.
-			// Filtered model reports retain their distinct user_id rows.
+			// With no current owner of a historical label, both immutable user IDs
+			// remain visible. The ledger does not require a statistics-cache row.
 			for _, userID := range []int{3, 4} {
-				require.NoError(t, mainDB.Create(&model.QuotaData{UserID: userID, Username: "reused", ModelName: "same", CreatedAt: 3600, Count: 1, Quota: 100}).Error)
+				if dialect.kind == common.DatabaseTypeClickHouse {
+					require.NoError(t, mainDB.Create(&model.QuotaData{UserID: userID, Username: "reused", ModelName: "same", CreatedAt: 3600, Count: 1, Quota: 100}).Error)
+				}
 				require.NoError(t, logDB.Create(&model.Log{UserId: userID, Username: "reused", ModelName: "same", CreatedAt: 3800, Type: model.LogTypeConsume, Quota: 100, Other: actual}).Error)
 			}
+			awaitLedger(3600, 7199, 770, 14)
 			reused, err := model.GetAllQuotaDates(3600, 7199, "reused")
 			require.NoError(t, err)
 			require.NoError(t, model.AttachQuotaFinance(context.Background(), reused, 3600, 7199, "reused", false))
 			require.Len(t, reused, 2)
+			owners := make([]int, 0, len(reused))
 			for _, row := range reused {
+				owners = append(owners, row.UserID)
+				assert.Equal(t, 100, row.Quota)
+				assert.Equal(t, 1, row.Count)
 				require.NotNil(t, row.Finance)
 				assert.Equal(t, model.DashboardFinance{CostQuota: 65.25, ProfitQuota: 34.75, CoveredRevenueQuota: 100, RecordedCount: 1, ActualCount: 1}, *row.Finance)
+			}
+			assert.ElementsMatch(t, []int{3, 4}, owners)
+			if dialect.kind != common.DatabaseTypeClickHouse {
+				// Reusing that name selects only its current owner, never the other
+				// account's historical charges. No new ledger projection is needed.
+				require.NoError(t, mainDB.Model(&model.User{}).Where("id = ?", 4).Update("username", "reused").Error)
+				current, err := model.GetAllQuotaDates(3600, 7199, "reused")
+				require.NoError(t, err)
+				require.NoError(t, model.AttachQuotaFinance(t.Context(), current, 3600, 7199, "reused", false))
+				require.Len(t, current, 1)
+				assert.Equal(t, 4, current[0].UserID)
+				assert.Equal(t, 100, current[0].Quota)
+				assert.Equal(t, 1, current[0].Count)
+				assert.Equal(t, &model.DashboardFinance{CostQuota: 65.25, ProfitQuota: 34.75, CoveredRevenueQuota: 100, RecordedCount: 1, ActualCount: 1}, current[0].Finance)
 			}
 
 			// Imported events can share both a timestamp and an empty request ID.
@@ -611,10 +673,15 @@ func TestDashboardFinanceDatabaseMatrix(t *testing.T) {
 			}
 			require.NoError(t, logDB.Create(&batch).Error)
 			require.NoError(t, mainDB.Create(&model.QuotaData{UserID: 5, Username: "batch", ModelName: "batch", CreatedAt: 3600, Count: 128, Quota: 12800}).Error)
+			awaitLedger(3600, 7199, 13670, 143)
 			batchRows, err := model.GetAllQuotaDates(3600, 7199, "batch")
 			require.NoError(t, err)
 			require.NoError(t, model.AttachQuotaFinance(context.Background(), batchRows, 3600, 7199, "batch", false))
 			require.Len(t, batchRows, 1)
+			if dialect.kind != common.DatabaseTypeClickHouse {
+				assert.Equal(t, 12900, batchRows[0].Quota)
+				assert.Equal(t, 129, batchRows[0].Count)
+			}
 			assert.Equal(t, model.DashboardFinance{CostQuota: 8417.25, ProfitQuota: 4482.75, CoveredRevenueQuota: 12900, RecordedCount: 129, ActualCount: 129}, *batchRows[0].Finance)
 
 			ambiguousLogs := []model.Log{
@@ -626,21 +693,43 @@ func TestDashboardFinanceDatabaseMatrix(t *testing.T) {
 			for _, node := range []string{"node-a", "node-b", ""} {
 				require.NoError(t, mainDB.Create(&model.QuotaData{UserID: 6, Username: "ambiguous", ModelName: "ambiguous", CreatedAt: 3600, Count: 1, Quota: 200, UseGroup: "default", ChannelID: 1, NodeName: node}).Error)
 			}
+			awaitLedger(3600, 7199, 14070, 146)
 			flowRows, err := model.GetFlowQuotaData(3600, 7199, "ambiguous", 0, common.RoleRootUser)
 			require.NoError(t, err)
 			require.NoError(t, model.AttachFlowFinance(context.Background(), flowRows, 3600, 7199, "ambiguous", common.RoleRootUser))
 			require.Len(t, flowRows, 3)
+			var flowQuota, flowCount int
 			for _, row := range flowRows {
+				flowQuota += row.Quota
+				flowCount += row.Count
 				switch row.NodeName {
 				case "node-a":
-					assert.Equal(t, int64(1), row.Finance.EstimatedCount)
-					assert.Equal(t, float64(130), row.Finance.CostQuota)
+					assert.Equal(t, 200, row.Quota)
+					assert.Equal(t, 1, row.Count)
+					assert.Equal(t, &model.DashboardFinance{CostQuota: 130, ProfitQuota: 70, CoveredRevenueQuota: 200, RecordedCount: 1, EstimatedCount: 1}, row.Finance)
 				case "":
-					assert.Equal(t, int64(1), row.Finance.ActualCount)
-					assert.Equal(t, 65.25, row.Finance.CostQuota)
+					want := model.DashboardFinance{CostQuota: 65.25, ProfitQuota: 34.75, CoveredRevenueQuota: 100, RecordedCount: 1, ActualCount: 1}
+					if dialect.kind != common.DatabaseTypeClickHouse {
+						assert.Equal(t, 200, row.Quota)
+						assert.Equal(t, 2, row.Count)
+						want.UnrecordedCount = 1
+					}
+					assert.Equal(t, &want, row.Finance)
 				case "node-b":
-					assert.Equal(t, model.DashboardFinance{UnrecordedCount: 1}, *row.Finance)
+					want := model.DashboardFinance{UnrecordedCount: 1}
+					if dialect.kind != common.DatabaseTypeClickHouse {
+						assert.Zero(t, row.Quota, "a cache-only node cannot invent ledger charges")
+						assert.Zero(t, row.Count)
+						want.UnrecordedCount = 0
+					}
+					assert.Equal(t, &want, row.Finance)
+				default:
+					t.Errorf("unexpected ledger node %q", row.NodeName)
 				}
+			}
+			if dialect.kind != common.DatabaseTypeClickHouse {
+				assert.Equal(t, 400, flowQuota)
+				assert.Equal(t, 3, flowCount)
 			}
 
 			for _, handler := range []gin.HandlerFunc{GetUserQuotaDates, GetUserFlowQuotaDates, GetUserSourceQuotaDates} {
@@ -650,6 +739,22 @@ func TestDashboardFinanceDatabaseMatrix(t *testing.T) {
 				ctx.Set("id", 1)
 				ctx.Request = httptest.NewRequest(http.MethodGet, "/api/data/self?start_timestamp=3600&end_timestamp=7199&username=bob&finance=true", nil)
 				handler(ctx)
+				var payload struct {
+					Success bool `json:"success"`
+					Data    []struct {
+						Quota int `json:"quota"`
+						Count int `json:"count"`
+					} `json:"data"`
+				}
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+				require.True(t, payload.Success, recorder.Body.String())
+				var quota, count int
+				for _, row := range payload.Data {
+					quota += row.Quota
+					count += row.Count
+				}
+				assert.Equal(t, 500, quota, "self endpoint ignores the supplied username=bob")
+				assert.Equal(t, 11, count)
 				assert.NotContains(t, recorder.Body.String(), `"finance"`, "self APIs never expose finance even to an administrator")
 				assert.NotContains(t, recorder.Body.String(), "cost_quota")
 			}
@@ -677,6 +782,7 @@ func TestDashboardFinanceDatabaseMatrix(t *testing.T) {
 			}
 			require.NoError(t, logDB.Create(&allowanceLogs).Error)
 			require.NoError(t, mainDB.Create(&model.QuotaData{UserID: 7, Username: "allowance", ModelName: "deepseek-flash", CreatedAt: allowanceHour, UseGroup: "deepseek", TokenID: 11, ChannelID: 1, NodeName: "allowance-node", ClientTool: "curl", Count: 4, Quota: 400}).Error)
+			awaitLedger(allowanceHour, allowanceHour+3599, 400, 4)
 			wantAllowance := model.DashboardFinance{FreeQuota: 185, CostQuota: 20, CoveredRevenueQuota: 140, ProfitQuota: 120, RecordedCount: 3, EstimatedCount: 3, UnrecordedCount: 1}
 			filter := model.LogFilter{StartTimestamp: allowanceHour, EndTimestamp: allowanceHour + 3599}
 			pending, err := model.SumUsedQuota(t.Context(), filter, nil, true)
@@ -710,6 +816,7 @@ func TestDashboardFinanceDatabaseMatrix(t *testing.T) {
 				lateAllowance := allowanceLogs[2]
 				lateAllowance.Id = 0
 				require.NoError(t, logDB.Create(&lateAllowance).Error)
+				awaitLedger(allowanceHour, allowanceHour+3599, 500, 5)
 				wantAllowance.FreeQuota += 25
 				wantAllowance.UnrecordedCount++
 				mixedAllowance, err := model.SumUsedQuota(t.Context(), filter, nil, true)
@@ -717,6 +824,7 @@ func TestDashboardFinanceDatabaseMatrix(t *testing.T) {
 				assert.Equal(t, 500, mixedAllowance.Quota)
 				assert.Equal(t, &wantAllowance, mixedAllowance.Finance)
 				require.NoError(t, logDB.Model(&allowanceLogs[0]).Update("other", paid).Error)
+				awaitLedger(allowanceHour, allowanceHour+3599, 500, 5)
 				wantAllowance.FreeQuota -= 100
 				wantAllowance.CostQuota += 10
 				wantAllowance.CoveredRevenueQuota += 100
@@ -786,8 +894,8 @@ func TestLogStatFinanceDatabaseMatrix(t *testing.T) {
 				{UserId: 1, Username: "alice", CreatedAt: start + 1, Type: model.LogTypeError, Quota: 999, RequestId: "error"},
 				{UserId: 1, Username: "alice", CreatedAt: start + 1, Type: model.LogTypeTestConsume, Quota: 100, RequestId: "probe", Other: actual},
 				{UserId: 1, Username: "alice", CreatedAt: start + 1, Type: model.LogTypeConsume, Quota: 100, RequestId: "legacy-probe", TokenName: "模型测试", Content: "模型测试", Other: actual},
-				{UserId: 1, Username: "alice", CreatedAt: now - 10, Type: model.LogTypeConsume, ModelName: "model-a", ChannelId: 1, TokenId: 11, TokenName: "token-a", Group: "default", Quota: 40, PromptTokens: 10, CompletionTokens: 2, RequestId: "recent", UpstreamRequestId: "up-recent"},
-				{UserId: 2, Username: "alice", CreatedAt: now - 10, Type: model.LogTypeConsume, Quota: 50, PromptTokens: 20, CompletionTokens: 3, RequestId: "other-user-recent"},
+				{UserId: 1, Username: "alice", CreatedAt: now - 10, Type: model.LogTypeConsume, ModelName: "model-a", ChannelId: 1, TokenId: 11, TokenName: "token-a", Group: "default", Quota: 40, PromptTokens: 10, CompletionTokens: 2, RequestId: "recent", UpstreamRequestId: "up-recent", Other: `{"cache_tokens":6,"cache_write_tokens":1,"cache_creation_tokens_12h":1}`},
+				{UserId: 2, Username: "alice", CreatedAt: now - 10, Type: model.LogTypeConsume, Quota: 50, PromptTokens: 20, CompletionTokens: 3, RequestId: "other-user-recent", Other: `{"usage_semantic":"anthropic","cache_tokens":8,"cache_write_tokens":5,"cache_creation_tokens":5,"cache_creation_tokens_5m":2,"cache_creation_tokens_1h":3}`},
 				{UserId: 1, Username: "alice", CreatedAt: now - 120, Type: model.LogTypeConsume, Quota: 10, PromptTokens: 90, RequestId: "old-rate"},
 				{UserId: 1, Username: "alice", CreatedAt: now + 60, Type: model.LogTypeConsume, Quota: 20, PromptTokens: 90, RequestId: "future"},
 			}
@@ -796,26 +904,26 @@ func TestLogStatFinanceDatabaseMatrix(t *testing.T) {
 			modelFinance := &model.DashboardFinance{CostQuota: 325, ProfitQuota: -25, CoveredRevenueQuota: 300, RecordedCount: 2, ActualCount: 1, EstimatedCount: 1, UnrecordedCount: 1}
 			query := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", start, start+4)
 			for _, tc := range []struct {
-				name, extra     string
-				quota, rpm, tpm int
-				finance         *model.DashboardFinance
+				name, extra                           string
+				quota, rpm, tpm, input, output, cache int
+				finance                               *model.DashboardFinance
 			}{
-				{"all results ignore pagination", "&p=2&page_size=1", 420, 2, 35, allFinance},
-				{"consume type", "&type=2", 420, 2, 35, allFinance},
-				{"error type", "&type=5", 0, 0, 0, &model.DashboardFinance{}},
-				{"exact model", "&model_name=model-a", 340, 1, 12, modelFinance},
-				{"model wildcard", "&model_name=model-%25", 420, 1, 12, allFinance},
-				{"username wildcard", "&username=bo%25", 50, 0, 0, &model.DashboardFinance{ProfitQuota: 50, CoveredRevenueQuota: 50, RecordedCount: 1, EstimatedCount: 1}},
-				{"exact username", "&username=alice", 370, 2, 35, &model.DashboardFinance{CostQuota: 325, ProfitQuota: -25, CoveredRevenueQuota: 300, RecordedCount: 2, ActualCount: 1, EstimatedCount: 1, UnrecordedCount: 2}},
-				{"token", "&token_name=token-a", 340, 1, 12, modelFinance},
-				{"channel", "&channel=1", 340, 1, 12, modelFinance},
-				{"group", "&group=default", 340, 1, 12, modelFinance},
-				{"request", "&request_id=actual", 100, 0, 0, &model.DashboardFinance{CostQuota: 65, ProfitQuota: 35, CoveredRevenueQuota: 100, RecordedCount: 1, ActualCount: 1}},
-				{"upstream request", "&upstream_request_id=up-b", 200, 0, 0, &model.DashboardFinance{CostQuota: 260, ProfitQuota: -60, CoveredRevenueQuota: 200, RecordedCount: 1, EstimatedCount: 1}},
-				{"combined", "&type=2&model_name=model-a&username=alice&channel=1&token_name=token-a&group=default&request_id=actual&upstream_request_id=up-a", 100, 0, 0, &model.DashboardFinance{CostQuota: 65, ProfitQuota: 35, CoveredRevenueQuota: 100, RecordedCount: 1, ActualCount: 1}},
-				{"test records", "&source=test&type=2", 200, 0, 0, nil},
-				{"rolling rates retain request filter", "&request_id=recent", 0, 1, 12, &model.DashboardFinance{}},
-				{"rolling rates retain upstream filter", "&upstream_request_id=up-recent", 0, 1, 12, &model.DashboardFinance{}},
+				{"all results ignore pagination", "&p=2&page_size=1", 420, 2, 48, 23, 5, 20, allFinance},
+				{"consume type", "&type=2", 420, 2, 48, 23, 5, 20, allFinance},
+				{"error type", "&type=5", 0, 0, 0, 0, 0, 0, &model.DashboardFinance{}},
+				{"exact model", "&model_name=model-a", 340, 1, 12, 3, 2, 7, modelFinance},
+				{"model wildcard", "&model_name=model-%25", 420, 1, 12, 3, 2, 7, allFinance},
+				{"username wildcard", "&username=bo%25", 50, 0, 0, 0, 0, 0, &model.DashboardFinance{ProfitQuota: 50, CoveredRevenueQuota: 50, RecordedCount: 1, EstimatedCount: 1}},
+				{"exact username", "&username=alice", 370, 2, 48, 23, 5, 20, &model.DashboardFinance{CostQuota: 325, ProfitQuota: -25, CoveredRevenueQuota: 300, RecordedCount: 2, ActualCount: 1, EstimatedCount: 1, UnrecordedCount: 2}},
+				{"token", "&token_name=token-a", 340, 1, 12, 3, 2, 7, modelFinance},
+				{"channel", "&channel=1", 340, 1, 12, 3, 2, 7, modelFinance},
+				{"group", "&group=default", 340, 1, 12, 3, 2, 7, modelFinance},
+				{"request", "&request_id=actual", 100, 0, 0, 0, 0, 0, &model.DashboardFinance{CostQuota: 65, ProfitQuota: 35, CoveredRevenueQuota: 100, RecordedCount: 1, ActualCount: 1}},
+				{"upstream request", "&upstream_request_id=up-b", 200, 0, 0, 0, 0, 0, &model.DashboardFinance{CostQuota: 260, ProfitQuota: -60, CoveredRevenueQuota: 200, RecordedCount: 1, EstimatedCount: 1}},
+				{"combined", "&type=2&model_name=model-a&username=alice&channel=1&token_name=token-a&group=default&request_id=actual&upstream_request_id=up-a", 100, 0, 0, 0, 0, 0, &model.DashboardFinance{CostQuota: 65, ProfitQuota: 35, CoveredRevenueQuota: 100, RecordedCount: 1, ActualCount: 1}},
+				{"test records", "&source=test&type=2", 200, 0, 0, 0, 0, 0, nil},
+				{"rolling rates retain request filter", "&request_id=recent", 0, 1, 12, 3, 2, 7, &model.DashboardFinance{}},
+				{"rolling rates retain upstream filter", "&upstream_request_id=up-recent", 0, 1, 12, 3, 2, 7, &model.DashboardFinance{}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					recorder := httptest.NewRecorder()
@@ -830,20 +938,20 @@ func TestLogStatFinanceDatabaseMatrix(t *testing.T) {
 					}
 					require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
 					require.True(t, payload.Success, recorder.Body.String())
-					assert.Equal(t, model.Stat{Quota: tc.quota, Rpm: tc.rpm, Tpm: tc.tpm, Finance: tc.finance}, payload.Data)
+					assert.Equal(t, model.Stat{Quota: tc.quota, Rpm: tc.rpm, Tpm: tc.tpm, InputTpm: tc.input, OutputTpm: tc.output, CacheTpm: tc.cache, Finance: tc.finance}, payload.Data)
 					if tc.finance == nil {
 						assert.NotContains(t, recorder.Body.String(), `"finance"`)
 					}
 				})
 			}
 			for _, tc := range []struct {
-				name                      string
-				id, role, quota, rpm, tpm int
+				name                                            string
+				id, role, quota, rpm, tpm, input, output, cache int
 			}{
-				{"normal self", 1, common.RoleCommonUser, 340, 1, 12},
-				{"admin self", 1, common.RoleAdminUser, 340, 1, 12},
-				{"same historical username", 2, common.RoleCommonUser, 80, 1, 23},
-				{"missing identity", 0, common.RoleCommonUser, 0, 0, 0},
+				{"normal self", 1, common.RoleCommonUser, 340, 1, 12, 3, 2, 7},
+				{"admin self", 1, common.RoleAdminUser, 340, 1, 12, 3, 2, 7},
+				{"same historical username", 2, common.RoleCommonUser, 80, 1, 36, 20, 3, 13},
+				{"missing identity", 0, common.RoleCommonUser, 0, 0, 0, 0, 0, 0},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					recorder := httptest.NewRecorder()
@@ -859,14 +967,33 @@ func TestLogStatFinanceDatabaseMatrix(t *testing.T) {
 					}
 					require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
 					require.True(t, payload.Success, recorder.Body.String())
-					assert.Equal(t, model.Stat{Quota: tc.quota, Rpm: tc.rpm, Tpm: tc.tpm}, payload.Data)
+					assert.Equal(t, model.Stat{Quota: tc.quota, Rpm: tc.rpm, Tpm: tc.tpm, InputTpm: tc.input, OutputTpm: tc.output, CacheTpm: tc.cache}, payload.Data)
 					assert.NotContains(t, recorder.Body.String(), `"finance"`)
 				})
 			}
 			// A report must include pending logs alongside already indexed ones. The
 			// same filter remains exact after an operator revises a historical bill.
 			hour := start - start%3600
-			require.NoError(t, model.AttachQuotaFinance(context.Background(), nil, hour, hour+7199, "", false))
+			require.True(t, model.DashboardFinanceRollupEnabled())
+			// Start the real projector after the rolling-rate checks so preparation
+			// time cannot move their recent requests outside the 60-second window.
+			awaitFinanceReport := func() {
+				t.Helper()
+				workerCtx, stopWorker := context.WithCancel(context.Background())
+				workerDone := make(chan struct{})
+				go func() {
+					defer close(workerDone)
+					model.WarmDashboardFinanceHours(workerCtx)
+				}()
+				// Do not let a worker race the pending-tail assertions below.
+				defer func() { stopWorker(); <-workerDone }()
+				// A read queues missing/invalidated hours; the background worker
+				// must publish them before the report becomes readable.
+				require.Eventually(t, func() bool {
+					return model.AttachQuotaFinance(t.Context(), nil, hour, hour+7199, "", false) == nil
+				}, 20*time.Second, 50*time.Millisecond)
+			}
+			awaitFinanceReport()
 			filter := model.LogFilter{StartTimestamp: start, EndTimestamp: start + 4}
 			warm, err := model.SumUsedQuota(context.Background(), filter, nil, true)
 			require.NoError(t, err)
@@ -879,7 +1006,7 @@ func TestLogStatFinanceDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, 470, mixed.Quota)
 			assert.Equal(t, &model.DashboardFinance{CostQuota: 65, CoveredRevenueQuota: 200, ProfitQuota: 135, RecordedCount: 3, ActualCount: 1, EstimatedCount: 2, UnrecordedCount: 3}, mixed.Finance)
 			require.NoError(t, logDB.Delete(&late).Error)
-			require.NoError(t, model.AttachQuotaFinance(context.Background(), nil, hour, hour+7199, "", false))
+			awaitFinanceReport()
 			repaired, err := model.SumUsedQuota(context.Background(), filter, nil, true)
 			require.NoError(t, err)
 			assert.Equal(t, 420, repaired.Quota)

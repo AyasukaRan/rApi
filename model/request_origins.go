@@ -2,8 +2,10 @@ package model
 
 import (
 	"context"
+	"database/sql"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -87,6 +89,9 @@ func BackfillRequestOriginIngressHosts(ctx context.Context, start, end int64, be
 // WarmRequestOriginIngressHosts keeps legacy fallback off the regular map path.
 // Each batch commits separately, so cancellation and restart resume at NULLs.
 func WarmRequestOriginIngressHosts(ctx context.Context) {
+	if common.UsingLogDatabase(common.DatabaseTypePostgreSQL) && !common.IsSatellite() {
+		warmRecentOriginNodes(ctx)
+	}
 	var cursor *RequestOriginBackfillCursor
 	var start int64
 	for {
@@ -128,6 +133,102 @@ type RequestOriginRow struct {
 	CreatedAt   int64
 	RequestId   string
 	IngressHost string
+	NodeName    string
+	RowVersion  int64 `json:"-"`
+}
+
+// PostgreSQL parsing the full log metadata for every refresh dominates the
+// map read. Cache only the processor name, never IPs, users or query results.
+// xmin changes on UPDATE, even if the request ID and timestamp do not.
+type originNodeEntry struct {
+	ID         int
+	RowVersion int64
+	NodeName   string
+}
+
+var originNodes struct {
+	sync.RWMutex
+	db    *gorm.DB
+	slots []originNodeEntry
+}
+
+const originNodeVersion = "logs.xmin::text::bigint AS row_version"
+
+func rememberOriginNodes(entries []originNodeEntry) {
+	originNodes.Lock()
+	defer originNodes.Unlock()
+	if originNodes.db != LOG_DB {
+		originNodes.db = LOG_DB
+		originNodes.slots = make([]originNodeEntry, 2*RequestOriginsSampleLimit)
+	}
+	for _, entry := range entries {
+		if entry.ID > 0 && len(entry.NodeName) <= 128 {
+			originNodes.slots[entry.ID%len(originNodes.slots)] = entry
+		}
+	}
+}
+
+// The existing management worker warms just one map window, in short,
+// cancellable reads. Cold or evicted entries always fall back to the database.
+func warmRecentOriginNodes(ctx context.Context) {
+	const batch = 384
+	var before int
+	for n := 0; n < RequestOriginsSampleLimit; n += batch {
+		work, cancel := context.WithTimeout(ctx, time.Second)
+		tx := LOG_DB.WithContext(work).Model(&Log{}).Where("logs.type IN ?", []int{LogTypeConsume, LogTypeError})
+		if before > 0 {
+			tx = tx.Where("logs.id < ?", before)
+		}
+		var entries []originNodeEntry
+		err := tx.Select("logs.id, " + originNodeVersion + ", " + logRequestOriginNodeSQL() + " AS node_name").
+			Order("logs.id desc").Limit(batch).Find(&entries).Error
+		cancel()
+		if err != nil || len(entries) == 0 {
+			return
+		}
+		rememberOriginNodes(entries)
+		before = entries[len(entries)-1].ID
+		if len(entries) < batch || before <= 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func loadOriginNodes(tx *gorm.DB, rows []RequestOriginRow) error {
+	missing := make(map[int]int)
+	var ids []int
+	originNodes.RLock()
+	for i := range rows {
+		row := &rows[i]
+		if row.Id > 0 && originNodes.db == LOG_DB {
+			entry := originNodes.slots[row.Id%len(originNodes.slots)]
+			if entry.ID == row.Id && entry.RowVersion == row.RowVersion {
+				row.NodeName = entry.NodeName
+				continue
+			}
+		}
+		missing[row.Id] = i
+		ids = append(ids, row.Id)
+	}
+	originNodes.RUnlock()
+	for batch := range slices.Chunk(ids, 512) {
+		var entries []originNodeEntry
+		err := tx.Session(&gorm.Session{}).Select("logs.id, "+originNodeVersion+", "+logRequestOriginNodeSQL()+" AS node_name").
+			Where("logs.id IN ?", batch).Find(&entries).Error
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			rows[missing[entry.ID]].NodeName = entry.NodeName
+		}
+		rememberOriginNodes(entries)
+	}
+	return nil
 }
 
 func GetRequestOriginRows(ctx context.Context, filter LogFilter, userID int, refs []LiveLogRef, includeIngress bool) ([]RequestOriginRow, bool, error) {
@@ -146,11 +247,28 @@ func GetRequestOriginRows(ctx context.Context, filter LogFilter, userID int, ref
 		return nil, false, err
 	}
 	columns := "logs.id, logs.user_id, logs.ip, logs.created_at, logs.request_id"
+	order := "logs.created_at desc, logs.id desc"
+	if includeIngress && refs == nil && common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+		// Reapply the entire filter to the live rows. The second read sees
+		// exactly the same row versions, including across concurrent edits.
+		var rows []RequestOriginRow
+		err := tx.Transaction(func(read *gorm.DB) error {
+			err := read.Session(&gorm.Session{}).Select(columns + ", " + logIngressHostSQL() + " AS ingress_host, " + originNodeVersion).
+				Order(order).Limit(RequestOriginsSampleLimit + 1).Find(&rows).Error
+			if err != nil {
+				return err
+			}
+			return loadOriginNodes(read, rows[:min(len(rows), RequestOriginsSampleLimit)])
+		}, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+		if err != nil {
+			return nil, false, err
+		}
+		return rows[:min(len(rows), RequestOriginsSampleLimit)], len(rows) > RequestOriginsSampleLimit, nil
+	}
 	if includeIngress {
-		columns += ", " + logIngressHostSQL() + " AS ingress_host"
+		columns += ", " + logIngressHostSQL() + " AS ingress_host, " + logRequestOriginNodeSQL() + " AS node_name"
 	}
 	tx = tx.Select(columns)
-	order := "logs.created_at desc, logs.id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
 	}
@@ -196,6 +314,29 @@ func GetRequestOriginRows(ctx context.Context, filter LogFilter, userID int, ref
 
 func logIngressHostSQL() string {
 	return "CASE WHEN logs.ingress_host IS NOT NULL THEN logs.ingress_host ELSE " + legacyLogIngressHostSQL() + " END"
+}
+
+func logRequestOriginNodeSQL() string {
+	if common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+		// The existing safe Host extractor guards casts without reading log bodies
+		// into memory; a row without a recorded ingress cannot identify a map route.
+		const root = "new_api_log_text_v1((logs.other::json -> 'root_info')::text, 'node_name')"
+		const admin = "new_api_log_text_v1((logs.other::json -> 'admin_info')::text, 'node_name')"
+		return "CASE WHEN new_api_log_ingress_host_v1(logs.other) IS NOT NULL THEN COALESCE(NULLIF(" + root + ", ''), " + admin + ", '') ELSE '' END"
+	}
+	root := logTransportFact("string", "root_info", "node_name")
+	admin := logTransportFact("string", "admin_info", "node_name")
+	if common.UsingLogDatabase(common.DatabaseTypeSQLite) {
+		const doc = "(CASE WHEN json_valid(logs.other) THEN logs.other ELSE '{}' END)"
+		root = "CASE WHEN json_type(" + doc + ", '$.root_info.node_name') = 'text' THEN json_extract(" + doc + ", '$.root_info.node_name') ELSE '' END"
+		admin = "CASE WHEN json_type(" + doc + ", '$.admin_info.node_name') = 'text' THEN json_extract(" + doc + ", '$.admin_info.node_name') ELSE '' END"
+	}
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		const doc = "ifNull(logs.other, '')"
+		root = "if(JSONType(" + doc + ", 'root_info', 'node_name') = 'String', " + root + ", '')"
+		admin = "if(JSONType(" + doc + ", 'admin_info', 'node_name') = 'String', " + admin + ", '')"
+	}
+	return "COALESCE(NULLIF(TRIM(" + root + "), ''), TRIM(" + admin + "), '')"
 }
 
 func legacyLogIngressHostSQL() string {

@@ -417,6 +417,74 @@ it.each([false, true])(
   }
 )
 
+it.each(['unique', 'ambiguous', 'cycle'])(
+  'draws only an unambiguous relay synchronization path: %s',
+  async (shape) => {
+    useAuthStore
+      .getState()
+      .auth.setUser({ id: 1, username: 'admin', role: 10, quota: 0 })
+    sharedTopology = syncTopology()
+    sharedTopology.nodes.push({
+      id: 'relay-node',
+      name: 'Relay',
+      kind: 'relay',
+      hosts: [],
+      nodeId: '',
+      locationMode: 'manual',
+      location: {
+        country_code: 'JP',
+        country: 'Japan',
+        region: '',
+        city: '',
+        latitude: 35,
+        longitude: 140,
+      },
+    })
+    const directEdges = sharedTopology.edges
+    sharedTopology.edges = directEdges.flatMap((edge) => [
+      { ...edge, target: 'relay-node' },
+      { ...edge, id: `${edge.id}-relay`, source: 'relay-node' },
+    ])
+    if (shape !== 'unique') {
+      sharedTopology.edges.push(
+        ...directEdges.map((edge) => ({
+          ...edge,
+          id: `${edge.id}-extra`,
+          source: shape === 'cycle' ? 'relay-node' : edge.source,
+          target: shape === 'cycle' ? edge.source : edge.target,
+        }))
+      )
+    }
+    mockOrigins({ ...snapshot, points: [], geoip_available: false })
+    const { container } = renderMap()
+    await screen.findByText('Live')
+    for (const transferredAt of [initialTimestamp - 30, initialTimestamp + 1]) {
+      await act(async () => {
+        streams[0].enqueue(
+          encoder.encode(
+            `event: sync\ndata: ${JSON.stringify(syncSnapshot(transferredAt))}\n\n`
+          )
+        )
+      })
+    }
+    expect(container.querySelectorAll('[data-origin-sync-pulse]')).toHaveLength(
+      shape === 'unique' ? 3 : 0
+    )
+    if (shape !== 'unique') return
+    const relay = projectRequestOrigin({ latitude: 35, longitude: 140 })
+    for (const kind of ['config', 'logs', 'traces']) {
+      const pulse = container.querySelector(`[data-sync-kind="${kind}"]`)
+      const path = pulse?.querySelector('path')?.getAttribute('d')
+      expect(path?.match(/Q/g)).toHaveLength(2)
+      expect(path).toContain(`${relay.x} ${relay.y} Q `)
+      expect(pulse).toHaveAttribute(
+        'data-sync-source',
+        kind === 'config' ? 'ran-110' : 'ran-us2'
+      )
+    }
+  }
+)
+
 it('renders independent transfer ages from one heartbeat without restarting their animation phases', async () => {
   useAuthStore
     .getState()

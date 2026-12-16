@@ -1,11 +1,18 @@
 package service
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,12 +30,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func TestDeepSeekOfficialLogCost(t *testing.T) {
@@ -382,7 +391,7 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 		{common.DatabaseTypePostgreSQL, "TEST_FIXED_POSTGRES_DSN", "TEST_FIXED_POSTGRES_LOG_DSN"},
 	} {
 		t.Run(string(dialect.name), func(t *testing.T) {
-			var driver gorm.Dialector = sqlite.Open(":memory:")
+			var driver gorm.Dialector = sqlite.Open(filepath.Join(t.TempDir(), "billing.sqlite"))
 			if dialect.env != "" {
 				dsn := os.Getenv(dialect.env)
 				if dsn == "" {
@@ -419,6 +428,15 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
 			model.DB, model.LOG_DB = db, logDB
 			common.SetDatabaseTypes(dialect.name, dialect.name)
+			// Initialize model SQL identifiers through the normal non-migrating
+			// log setup before exercising token queries from the service layer.
+			previousComponent := common.AppComponent
+			common.AppComponent = common.ComponentGateway
+			t.Setenv("LOG_SQL_DSN", "")
+			initErr := model.InitLogDB()
+			common.AppComponent = previousComponent
+			model.LOG_DB = logDB
+			require.NoError(t, initErr)
 			t.Cleanup(func() { model.DB, model.LOG_DB = oldDB, oldLogDB; common.SetDatabaseTypes(oldMainType, oldLogType) })
 			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.UserSubscription{}))
 			require.NoError(t, logDB.AutoMigrate(&model.Log{}))
@@ -430,6 +448,11 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 			t.Logf("database: %s", version)
 			runFixedPriceAccountingCases(t, db, logDB)
+			t.Run("durable_requests", func(t *testing.T) { runDurableRequestAccountingCases(t, db, logDB) })
+			t.Run("recovery_cursor", func(t *testing.T) { runRequestSettlementRecoveryCases(t, db) })
+			t.Run("admission_cache_fallback", func(t *testing.T) { runAdmissionCacheFallbackCases(t, db, logDB) })
+			t.Run("observed_terminal", func(t *testing.T) { runObservedTerminalAccountingCases(t, db, logDB) })
+			t.Run("realtime_cumulative", func(t *testing.T) { runRealtimeCumulativeCases(t, db, logDB) })
 			runUpstreamCostAccountingCases(t, db, logDB)
 			runMeteredAccountingCases(t, db, logDB)
 			runDailyBalanceReferenceCases(t, db, logDB)
@@ -2967,4 +2990,1283 @@ func TestPostTextConsumeQuotaLogsMissingUsageAsStructuredContent(t *testing.T) {
 	assert.Equal(t, []any{
 		map[string]any{"key": "Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"},
 	}, other["content_parts"])
+}
+
+type requestAdmissionWork struct {
+	gorm.ConnPool
+	logger.Interface
+	queries atomic.Int64
+	begins  atomic.Int64
+	commits atomic.Int64
+}
+
+func (work *requestAdmissionWork) Trace(ctx context.Context, begin time.Time, query func() (string, int64), err error) {
+	work.queries.Add(1)
+	work.Interface.Trace(ctx, begin, query, err)
+}
+
+func (work *requestAdmissionWork) BeginTx(ctx context.Context, options *sql.TxOptions) (gorm.ConnPool, error) {
+	work.begins.Add(1)
+	tx, err := work.ConnPool.(gorm.TxBeginner).BeginTx(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	return &requestAdmissionTx{Tx: tx, work: work}, nil
+}
+
+type requestAdmissionTx struct {
+	*sql.Tx
+	work *requestAdmissionWork
+}
+
+func (tx *requestAdmissionTx) Commit() error {
+	err := tx.Tx.Commit()
+	if err == nil {
+		tx.work.commits.Add(1)
+	}
+	return err
+}
+
+type blockedRefundFunding struct {
+	FundingSource
+	entered chan struct{}
+	release chan struct{}
+	failure error
+	calls   atomic.Int64
+}
+
+func (funding *blockedRefundFunding) Refund() error {
+	funding.calls.Add(1)
+	close(funding.entered)
+	<-funding.release
+	if funding.failure != nil {
+		return funding.failure
+	}
+	return funding.FundingSource.Refund()
+}
+
+func runLegacyRefundShutdownCases(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	t.Setenv("REQUEST_SETTLEMENT_ENABLED", "false")
+	t.Setenv("SATELLITE_ROLE", "primary")
+	oldBatch, oldInterval := common.BatchUpdateEnabled, common.BatchUpdateInterval
+	common.BatchUpdateEnabled, common.BatchUpdateInterval = true, 3600
+	t.Cleanup(func() { common.BatchUpdateEnabled, common.BatchUpdateInterval = oldBatch, oldInterval })
+	require.NoError(t, db.AutoMigrate(&model.QuotaBatch{}))
+	for _, fails := range []bool{false, true} {
+		name := "committed"
+		if fails {
+			name = "failed_funding"
+		}
+		t.Run(name, func(t *testing.T) {
+			id := "refund-shutdown-" + common.GetUUID()
+			user := model.User{Username: id, AffCode: id[len(id)-12:], Quota: 90, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: id, RemainQuota: 90, UsedQuota: 10, Status: common.TokenStatusEnabled, ExpiredTime: -1}
+			require.NoError(t, db.Create(&token).Error)
+			funding := &blockedRefundFunding{FundingSource: &WalletFunding{userId: user.Id, consumed: 10}, entered: make(chan struct{}), release: make(chan struct{})}
+			if fails {
+				funding.failure = errors.New("refund database unavailable")
+			}
+			session := &BillingSession{relayInfo: &relaycommon.RelayInfo{RequestId: id, UserId: user.Id, TokenId: token.Id, TokenKey: token.Key}, funding: funding, preConsumedQuota: 10, tokenConsumed: 10}
+			stopBatch := model.InitBatchUpdater()
+			released := false
+			t.Cleanup(func() {
+				if !released {
+					close(funding.release)
+				}
+				require.NoError(t, WaitBillingRefunds(context.Background()))
+				require.NoError(t, stopBatch(context.Background()))
+			})
+			handler := TrackSystemComponentRequests(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				ctx, _ := gin.CreateTestContext(writer)
+				ctx.Request = request
+				session.Refund(ctx)
+				session.Refund(ctx)
+				writer.WriteHeader(http.StatusNoContent)
+			}))
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+			assert.Equal(t, http.StatusNoContent, recorder.Code)
+			<-funding.entered
+			require.NoError(t, WaitSystemComponentRequests(t.Context()), "the HTTP handler has already finished")
+			canceled, cancel := context.WithCancel(context.Background())
+			cancel()
+			require.ErrorIs(t, WaitBillingRefunds(canceled), context.Canceled, "financial shutdown remains pending after HTTP reaches zero")
+			require.NoError(t, db.First(&user, user.Id).Error)
+			assert.Equal(t, 90, user.Quota, "blocked refund cannot have reached the final batch")
+			close(funding.release)
+			released = true
+			require.NoError(t, WaitBillingRefunds(t.Context()))
+			require.NoError(t, stopBatch(t.Context()), "the final batch must include completed refund work")
+			require.NoError(t, stopBatch(t.Context()))
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			wantWallet := 100
+			if fails {
+				wantWallet = 90
+			}
+			assert.Equal(t, wantWallet, user.Quota)
+			assert.Equal(t, 100, token.RemainQuota)
+			assert.Zero(t, token.UsedQuota)
+			assert.EqualValues(t, 1, funding.calls.Load(), "duplicate cancellation must not refund twice")
+			assert.False(t, session.settled, "finishing an asynchronous refund is not a successful settlement")
+			assert.False(t, session.fundingSettled)
+		})
+	}
+}
+
+func runObservedTerminalAccountingCases(t *testing.T, db, logDB *gorm.DB) {
+	t.Helper()
+	t.Setenv("REQUEST_SETTLEMENT_ENABLED", "true")
+	t.Setenv("SATELLITE_ROLE", "primary")
+	oldRedis, oldBatch, oldExport, oldLogging := common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled
+	oldDaily := dailyQuotaAccounting.Load()
+	common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled = false, false, false, true
+	dailyQuotaAccounting.Store(false)
+	t.Cleanup(func() {
+		common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled = oldRedis, oldBatch, oldExport, oldLogging
+		dailyQuotaAccounting.Store(oldDaily)
+	})
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}, &model.SatelliteAccountingState{}))
+	require.NoError(t, logDB.AutoMigrate(&model.Log{}, &model.SatelliteLogOutbox{}))
+	require.NoError(t, model.InitRequestSettlementStore())
+	operation_setting.SetToolPriceForTest("observed_terminal_tool", 1000/common.QuotaPerUnit)
+	t.Cleanup(func() { operation_setting.DeleteToolPriceForTest("observed_terminal_tool") })
+
+	// Keep the committed financial payload available until its marker has
+	// been read from SQL; normal delivery otherwise clears that payload.
+	var holdCleanup, failStage atomic.Bool
+	const callback = "test:observed-terminal-owner"
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table != "request_settlements" {
+			return
+		}
+		if failStage.Load() {
+			tx.AddError(errors.New("observed terminal SQL unavailable"))
+			return
+		}
+		if values, ok := tx.Statement.Dest.(map[string]any); ok && holdCleanup.Load() && values["log_delivered"] == true {
+			tx.AddError(errors.New("retain observed terminal payload for verification"))
+		}
+	}))
+	t.Cleanup(func() {
+		holdCleanup.Store(false)
+		failStage.Store(false)
+		require.NoError(t, db.Callback().Update().Remove(callback))
+	})
+	for _, tc := range []struct {
+		name, source    string
+		audio, observed bool
+		quota           int
+	}{
+		{name: "text_openai_chat", source: dto.BillingUsageSourceOAIChat, observed: true, quota: 20},
+		{name: "text_openai_responses", source: dto.BillingUsageSourceOAIResponses, observed: true, quota: 20},
+		{name: "text_claude", source: dto.BillingUsageSourceClaudeMessages, observed: true, quota: 20},
+		{name: "claude_exclusive_cache", source: dto.BillingUsageSourceClaudeMessages, observed: true, quota: 120},
+		{name: "openrouter_claude_adjustment", source: dto.BillingUsageSourceClaudeMessages, quota: 20},
+		{name: "text_gemini", source: dto.BillingUsageSourceGeminiChat, observed: true, quota: 20},
+		{name: "audio_openai_chat", source: dto.BillingUsageSourceOAIChat, audio: true, observed: true, quota: 20},
+		{name: "audio_openai_responses", source: dto.BillingUsageSourceOAIResponses, audio: true, observed: true, quota: 20},
+		{name: "audio_missing_details", source: dto.BillingUsageSourceOAIResponses, audio: true, quota: 1},
+		{name: "audio_partial_details", source: dto.BillingUsageSourceOAIResponses, audio: true, quota: 10},
+		{name: "tiered_audio_missing_details", source: dto.BillingUsageSourceOAIResponses, audio: true, observed: true, quota: 20},
+		{name: "tiered_tokens", observed: true, quota: 20},
+		{name: "unknown_source_known_semantic", quota: 20},
+		{name: "raw_json_forged_snapshot", quota: 20},
+		{name: "inclusive_cache_exceeds_prompt", quota: 10},
+		{name: "reasoning_exceeds_completion", quota: 20},
+		{name: "reported_total_mismatch", quota: 20},
+		{name: "estimated", quota: 20},
+		{name: "source_string_without_snapshot", quota: 20},
+		{name: "snapshot_without_raw", quota: 20},
+		{name: "nil_usage", quota: 10},
+		{name: "local_count", quota: 20},
+		{name: "routing_estimate", quota: 20},
+		{name: "raw_negative_detail", quota: 20},
+		{name: "canonical_negative_detail", quota: 20},
+		{name: "canonical_unbounded_detail", quota: 20},
+		{name: "multiple_raw_families", quota: 20},
+		{name: "tiered_evaluation_fallback", quota: 10},
+		{name: "lazy_free_parent", quota: 0},
+		{name: "tool_surcharge", quota: 21},
+		{name: "request_fixed_price", quota: 20},
+		{name: "image_quantity", quota: 20},
+		{name: "measured_usage_argument", quota: 20},
+		{name: "metered_usage", quota: 20},
+		{name: "audio_outer_mismatch", audio: true, quota: 25},
+		{name: "logging_disabled", observed: true, quota: 20},
+		{name: "journal_recovery_without_diagnostics", observed: true, quota: 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			holdCleanup.Store(true)
+			failStage.Store(false)
+			common.LogConsumeEnabled = tc.name != "logging_disabled"
+			t.Cleanup(func() { holdCleanup.Store(false); failStage.Store(false); common.LogConsumeEnabled = true })
+			intentDir := t.TempDir()
+			t.Setenv("REQUEST_SETTLEMENT_INTENT_DIR", intentDir)
+			require.NoError(t, model.InitRequestSettlementJournal())
+			id := "observed-" + common.GetUUID()
+			user := model.User{Username: id, AffCode: id[len(id)-12:], Quota: 100, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: id, RemainQuota: 100, Status: common.TokenStatusEnabled, ExpiredTime: -1}
+			require.NoError(t, db.Create(&token).Error)
+			channel := model.Channel{Name: id, Key: "unused", Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&channel).Error)
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			ctx.Set(common.RequestIdKey, id)
+			ctx.Set("username", user.Username)
+			ctx.Set("id", user.Id)
+			ctx.Set("token_id", token.Id)
+			info := &relaycommon.RelayInfo{RequestId: id, UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, OriginModelName: "observed-token-model", RelayFormat: types.RelayFormatOpenAI, StartTime: time.Now(), ForcePreConsume: true, UsingGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, PriceData: hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, AudioRatio: 1, AudioCompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+			info.SetEstimatePromptTokens(10)
+			if tc.name != "lazy_free_parent" {
+				require.Nil(t, PreConsumeBilling(ctx, 10, info))
+				require.True(t, info.Billing.(*BillingSession).durable)
+			}
+			usage := &dto.Usage{PromptTokens: 10, CompletionTokens: 10, TotalTokens: 20, PromptTokensDetails: dto.InputTokenDetails{TextTokens: 10}, CompletionTokenDetails: dto.OutputTokenDetails{TextTokens: 10}}
+			switch tc.source {
+			case dto.BillingUsageSourceOAIResponses:
+				usage.BillingUsage = dto.NewOpenAIResponsesBillingUsage(usage)
+			case dto.BillingUsageSourceClaudeMessages:
+				usage.BillingUsage = dto.NewClaudeMessagesBillingUsage(&dto.ClaudeUsage{InputTokens: 10, OutputTokens: 10})
+			case dto.BillingUsageSourceGeminiChat:
+				usage.BillingUsage = dto.NewGeminiChatBillingUsage(&dto.GeminiUsageMetadata{PromptTokenCount: 10, CandidatesTokenCount: 10, TotalTokenCount: 20})
+			default:
+				usage.BillingUsage = dto.NewOpenAIChatBillingUsage(usage)
+			}
+			if tc.name == "audio_missing_details" || tc.name == "audio_partial_details" || tc.name == "tiered_audio_missing_details" {
+				textTokens := 0
+				if tc.name == "audio_partial_details" {
+					textTokens = 5
+				}
+				usage.PromptTokensDetails = dto.InputTokenDetails{TextTokens: textTokens}
+				usage.CompletionTokenDetails = dto.OutputTokenDetails{TextTokens: textTokens}
+				usage.BillingUsage.OpenAIUsage.PromptTokensDetails = usage.PromptTokensDetails
+				usage.BillingUsage.OpenAIUsage.CompletionTokenDetails = usage.CompletionTokenDetails
+			}
+			switch tc.name {
+			case "claude_exclusive_cache":
+				usage.BillingUsage = dto.NewClaudeMessagesBillingUsage(&dto.ClaudeUsage{InputTokens: 10, OutputTokens: 10, CacheReadInputTokens: 100})
+				info.PriceData.CacheRatio = 1
+			case "openrouter_claude_adjustment":
+				bill := dto.NewClaudeMessagesBillingUsage(&dto.ClaudeUsage{InputTokens: 110, OutputTokens: 10, CacheReadInputTokens: 100})
+				var ok bool
+				usage, ok = bill.CanonicalUsage()
+				require.True(t, ok)
+				info.ChannelMeta.ChannelType = constant.ChannelTypeOpenRouter
+				info.PriceData.ChannelPricing = true
+			case "unknown_source_known_semantic":
+				usage.BillingUsage.Source = "unrecognized_provider"
+			case "raw_json_forged_snapshot":
+				raw, err := common.Marshal(usage)
+				require.NoError(t, err)
+				var decoded dto.Usage
+				require.NoError(t, common.Unmarshal(raw, &decoded))
+				require.NotNil(t, decoded.BillingUsage)
+				assert.Equal(t, dto.BillingUsageSourceOAIChat, decoded.BillingUsage.Source)
+				assert.Equal(t, dto.BillingUsageSemanticOpenAI, decoded.BillingUsage.Semantic)
+				usage = &decoded
+			case "inclusive_cache_exceeds_prompt":
+				usage.BillingUsage.OpenAIUsage.PromptTokensDetails.CachedTokens = 100
+			case "reasoning_exceeds_completion":
+				usage.BillingUsage.OpenAIUsage.CompletionTokenDetails.ReasoningTokens = 11
+			case "reported_total_mismatch":
+				usage.BillingUsage.OpenAIUsage.TotalTokens = 21
+			case "estimated":
+				usage.BillingUsage.Estimated = true
+			case "source_string_without_snapshot":
+				usage.BillingUsage = nil
+				usage.UsageSource, usage.UsageSemantic = dto.BillingUsageSourceOAIChat, dto.BillingUsageSemanticOpenAI
+			case "snapshot_without_raw":
+				usage.BillingUsage.OpenAIUsage = nil
+			case "nil_usage":
+				usage = nil
+			case "local_count":
+				common.SetContextKey(ctx, constant.ContextKeyLocalCountTokens, true)
+			case "routing_estimate":
+				ctx.Set(keyRoutingEstimatedTokensContext, true)
+			case "raw_negative_detail":
+				usage.BillingUsage.OpenAIUsage.InputTokensDetails = &dto.InputTokenDetails{TextTokens: -1}
+			case "canonical_negative_detail":
+				usage.BillingUsage.OpenAIUsage.PromptTokensDetails.TextTokens = -1
+			case "canonical_unbounded_detail":
+				usage.BillingUsage.OpenAIUsage.PromptTokensDetails.TextTokens = common.MaxQuota + 1
+			case "multiple_raw_families":
+				usage.BillingUsage.ClaudeUsage = &dto.ClaudeUsage{InputTokens: 10, OutputTokens: 10}
+			case "tiered_tokens", "tiered_evaluation_fallback", "tiered_audio_missing_details":
+				expression := "tier(\"token\", p * 2 + c * 2)"
+				if tc.name == "tiered_evaluation_fallback" {
+					expression = "tier(\"invalid\", param(\"missing\") * p)"
+				}
+				info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: expression, ExprHash: billingexpr.ExprHashString(expression), GroupRatio: 1, QuotaPerUnit: common.QuotaPerUnit, EstimatedQuotaAfterGroup: 10, EstimatedBillingUnit: billingexpr.BillingUnitToken}
+			case "lazy_free_parent":
+				info.PriceData.FreeModel, info.PriceData.ModelRatio = true, 0
+			case "tool_surcharge":
+				info.ResponsesUsageInfo = &relaycommon.ResponsesUsageInfo{BuiltInTools: map[string]*relaycommon.BuildInToolInfo{"observed_terminal_tool": {CallCount: 1}}}
+			case "request_fixed_price":
+				info.PriceData.UsePrice, info.PriceData.ModelPrice = true, 20/common.QuotaPerUnit
+			case "image_quantity":
+				info.BillingImageCount = common.GetPointer(1)
+			case "metered_usage":
+				info.BillingMeteredUsage = &billingexpr.MeteredUsage{Unit: billingexpr.BillingUnitPage, Count: 1}
+			case "audio_outer_mismatch":
+				usage.PromptTokens, usage.TotalTokens, usage.PromptTokensDetails.TextTokens = 15, 25, 15
+			case "journal_recovery_without_diagnostics":
+				failStage.Store(true)
+			}
+			ctx.Writer.WriteHeader(http.StatusOK)
+			_, err := ctx.Writer.WriteString("completed upstream response")
+			require.NoError(t, err)
+			if tc.audio {
+				PostAudioConsumeQuota(ctx, info, usage, nil)
+			} else if tc.name == "measured_usage_argument" {
+				PostTextConsumeQuota(ctx, info, usage, nil, nil)
+			} else {
+				PostTextConsumeQuota(ctx, info, usage, nil)
+			}
+			assert.Equal(t, http.StatusOK, recorder.Code)
+			assert.Equal(t, "completed upstream response", recorder.Body.String())
+			var journalHash string
+			if tc.name == "journal_recovery_without_diagnostics" {
+				var reserved model.RequestSettlement
+				require.NoError(t, db.First(&reserved, "request_id = ?", id).Error)
+				assert.Equal(t, "reserved", reserved.State)
+				paths, err := filepath.Glob(filepath.Join(intentDir, "*", "*.json"))
+				require.NoError(t, err)
+				require.Len(t, paths, 1)
+				raw, err := os.ReadFile(paths[0])
+				require.NoError(t, err)
+				var record struct {
+					Intent model.RequestSettlementIntent
+					Hash   string
+				}
+				require.NoError(t, common.Unmarshal(raw, &record))
+				require.Len(t, record.Hash, 64)
+				journalHash = record.Hash
+				assert.Equal(t, id, record.Intent.RequestID)
+				assert.Equal(t, 2, record.Intent.Version)
+				assert.True(t, record.Intent.ActualObserved)
+				// Recovery has only the immutable disk owner; discard the live
+				// session and input whose diagnostic fields could later change.
+				info.Billing, usage = nil, nil
+				ctx = nil
+				failStage.Store(false)
+				t.Setenv("REQUEST_SETTLEMENT_ENABLED", "false")
+				require.NoError(t, model.InitRequestSettlementJournal())
+				cursor := model.RequestIntentCursor{}
+				for range 16 {
+					cursor = model.RecoverRequestSettlementIntents(t.Context(), cursor)
+				}
+				_ = recoverRequestSettlements(t.Context(), model.RequestSettlementCursor{})
+			}
+			var settled model.RequestSettlement
+			require.NoError(t, db.First(&settled, "request_id = ?", id).Error)
+			require.Equal(t, "settled", settled.State)
+			require.NotEmpty(t, settled.Payload)
+			if journalHash != "" {
+				assert.Equal(t, journalHash, settled.PayloadHash, "recovery must retain the exact financial intent")
+			}
+			var payload model.RequestSettlementPayload
+			require.NoError(t, common.UnmarshalJsonStr(settled.Payload, &payload))
+			version := 1
+			if tc.observed {
+				version = 2
+			}
+			assert.Equal(t, version, payload.Version)
+			assert.Equal(t, tc.observed, payload.ActualObserved)
+			assert.Equal(t, tc.quota, payload.Actual)
+			if tc.name == "logging_disabled" {
+				assert.Nil(t, payload.Log)
+			}
+			if tc.name == "text_openai_chat" {
+				session, ok := info.Billing.(*BillingSession)
+				require.True(t, ok)
+				changed := model.RecordConsumeLogParams{ChannelId: channel.Id, PromptTokens: 11, CompletionTokens: 9, ModelName: info.OriginModelName, Quota: tc.quota, TokenId: token.Id, Group: info.UsingGroup}
+				require.ErrorIs(t, session.settleConsumption(ctx, changed, true, true), model.ErrRequestSettlementConflict, "equal money does not authorize different observed token facts")
+				missing := payload
+				missing.ObservedUsage = nil
+				require.ErrorIs(t, session.finishDurableRequest(missing), model.ErrRequestSettlementConflict, "observed usage cannot disappear on a terminal replay")
+				var unchanged model.RequestSettlement
+				require.NoError(t, db.First(&unchanged, "request_id = ?", id).Error)
+				assert.Equal(t, settled.PayloadHash, unchanged.PayloadHash)
+				assert.Equal(t, settled.Payload, unchanged.Payload)
+			}
+			// Exercise durable replay rather than re-derive a charge from
+			// mutable presentation metadata after the fact.
+			for range 2 {
+				_, err := model.ApplyRequestSettlement(t.Context(), id)
+				require.NoError(t, err)
+			}
+			holdCleanup.Store(false)
+			for range 2 {
+				require.NoError(t, model.DeliverRequestSettlementLog(t.Context(), id))
+			}
+			require.Eventually(t, func() bool {
+				var row model.RequestSettlement
+				return db.First(&row, "request_id = ?", id).Error == nil && row.LogDelivered
+			}, 2*time.Second, 5*time.Millisecond)
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			require.NoError(t, db.First(&channel, channel.Id).Error)
+			assert.Equal(t, 100-tc.quota, user.Quota)
+			assert.Equal(t, tc.quota, user.UsedQuota)
+			assert.Equal(t, 1, user.RequestCount)
+			assert.Equal(t, 100-tc.quota, token.RemainQuota)
+			assert.Equal(t, tc.quota, token.UsedQuota)
+			assert.EqualValues(t, tc.quota, channel.UsedQuota)
+			var logs []model.Log
+			require.NoError(t, logDB.Where("request_id = ?", id).Find(&logs).Error)
+			wantLogs := 1
+			if tc.name == "logging_disabled" {
+				wantLogs = 0
+			}
+			require.Len(t, logs, wantLogs)
+			if wantLogs == 1 {
+				assert.Equal(t, tc.quota, logs[0].Quota)
+			}
+			var receipts int64
+			require.NoError(t, logDB.Model(&model.SatelliteLogReceipt{}).Where("source_node = ? AND kind = ? AND source_id = ?", "request-settlement", "request_settle", id).Count(&receipts).Error)
+			assert.EqualValues(t, wantLogs, receipts)
+		})
+	}
+}
+
+func runDurableRequestAccountingCases(t *testing.T, db, logDB *gorm.DB) {
+	t.Helper()
+	t.Setenv("REQUEST_SETTLEMENT_ENABLED", "true")
+	t.Setenv("SATELLITE_ROLE", "primary")
+	oldRedis, oldBatch, oldLog, oldExport := common.RedisEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
+	oldDaily := dailyQuotaAccounting.Load()
+	oldErrorLog := constant.ErrorLogEnabled
+	common.RedisEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = false, false, true, false
+	constant.ErrorLogEnabled = true
+	dailyQuotaAccounting.Store(false)
+	t.Cleanup(func() {
+		common.RedisEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = oldRedis, oldBatch, oldLog, oldExport
+		dailyQuotaAccounting.Store(oldDaily)
+		constant.ErrorLogEnabled = oldErrorLog
+	})
+	require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}))
+	require.NoError(t, model.InitRequestSettlementStore())
+	t.Run("refund_shutdown", func(t *testing.T) { runLegacyRefundShutdownCases(t, db) })
+	for _, scenario := range []string{"wallet", "subscription", "free_allowance", "audio", "cancelled", "refund", "token_failure", "log_failure", "legacy_session", "legacy_subscription", "legacy_free_allowance", "intent_sql_failure", "intent_double_failure", "logging_disabled"} {
+		t.Run(scenario, func(t *testing.T) {
+			intentDir := t.TempDir()
+			t.Setenv("REQUEST_SETTLEMENT_INTENT_DIR", intentDir)
+			require.NoError(t, model.InitRequestSettlementJournal())
+			if scenario == "logging_disabled" {
+				common.LogConsumeEnabled = false
+				t.Cleanup(func() { common.LogConsumeEnabled = true })
+			}
+			id := "durable-" + common.GetUUID()
+			user := model.User{Username: id, AffCode: id[len(id)-12:], Quota: 100, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: id, RemainQuota: 100, Status: common.TokenStatusEnabled, ExpiredTime: -1}
+			require.NoError(t, db.Create(&token).Error)
+			channel := model.Channel{Name: "durable-fixture", Key: "unused", Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&channel).Error)
+			preference := "wallet_only"
+			var subscription model.UserSubscription
+			fundingKind := strings.TrimPrefix(scenario, "legacy_")
+			if fundingKind == "subscription" || fundingKind == "free_allowance" {
+				free := fundingKind == "free_allowance"
+				plan := model.SubscriptionPlan{Title: "durable", TotalAmount: 100, QuotaResetPeriod: "never", FreeAllowance: free, ApplicableModels: "durable-*"}
+				if free {
+					plan.TotalAmount = 12
+				} else {
+					preference = "subscription_only"
+				}
+				require.NoError(t, db.Create(&plan).Error)
+				subscription = model.UserSubscription{UserId: user.Id, PlanId: plan.Id, AmountTotal: plan.TotalAmount, StartTime: common.GetTimestamp() - 1, EndTime: common.GetTimestamp() + 3600, Status: "active", FreeAllowance: free, ApplicableModels: "durable-*", AllowWalletOverflow: true}
+				require.NoError(t, db.Create(&subscription).Error)
+			}
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			ctx.Set(common.RequestIdKey, id)
+			ctx.Set("username", user.Username)
+			ctx.Set("id", user.Id)
+			ctx.Set("token_id", token.Id)
+			cost := 0.5
+			info := &relaycommon.RelayInfo{RequestId: id, UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, OriginModelName: "durable-model", RelayFormat: types.RelayFormatOpenAI, StartTime: time.Now(), ForcePreConsume: true, UsingGroup: "default", UserSetting: dto.UserSetting{BillingPreference: preference}, UpstreamCostRatio: &cost, PriceData: hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, AudioRatio: 1, AudioCompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+			legacy := strings.HasPrefix(scenario, "legacy_")
+			if legacy {
+				t.Setenv("REQUEST_SETTLEMENT_ENABLED", "false")
+			}
+			arrived := make(chan time.Time, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				arrived <- time.Now()
+				writer.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(upstream.Close)
+			work := &requestAdmissionWork{ConnPool: db.ConnPool, Interface: db.Logger}
+			observed := db.Session(&gorm.Session{Logger: work, NewDB: true})
+			observed.ConnPool, observed.Statement.ConnPool = work, work
+			model.DB = observed
+			t.Cleanup(func() { model.DB = db })
+			started := time.Now()
+			require.Nil(t, PreConsumeBilling(ctx, 10, info))
+			reservationElapsed := time.Since(started)
+			model.DB = db
+			response, err := upstream.Client().Get(upstream.URL)
+			require.NoError(t, err)
+			require.NoError(t, response.Body.Close())
+			require.Equal(t, http.StatusNoContent, response.StatusCode)
+			t.Logf("request admission: reserve=%s upstream_received=%s SQL_statements=%d BEGIN=%d COMMIT=%d", reservationElapsed, (<-arrived).Sub(started), work.queries.Load(), work.begins.Load(), work.commits.Load())
+			session := info.Billing.(*BillingSession)
+			if legacy {
+				t.Setenv("REQUEST_SETTLEMENT_ENABLED", "true")
+				require.False(t, session.durable, "an old reservation must never become a second durable reservation")
+			} else {
+				require.True(t, session.durable)
+			}
+			if scenario == "wallet" || scenario == "subscription" || scenario == "free_allowance" {
+				// A retry may select a channel with a different pricing alias.
+				// Replaying its cumulative reserve cannot change the funding owner
+				// or charge the additional reservation twice.
+				info.BillingModelName = "repriced-model"
+				require.NoError(t, session.ReserveBeforeSubmit(15))
+				require.NoError(t, session.ReserveBeforeSubmit(15))
+				var reserved model.RequestSettlement
+				require.NoError(t, db.First(&reserved, "request_id = ?", id).Error)
+				assert.Equal(t, "durable-model", reserved.ModelName)
+				assert.Equal(t, 15, reserved.ReservedQuota)
+			}
+			if scenario == "refund" {
+				session.Refund(ctx)
+				session.Refund(ctx)
+				failure := types.NewErrorWithStatusCode(context.Canceled, types.ErrorCodeDoRequestFailed, 499)
+				RecordRelayErrorLog(ctx, channel.Id, failure, info)
+				RecordFinalRelayErrorLog(ctx, failure, info)
+			} else {
+				if scenario == "cancelled" {
+					cancelled, cancel := context.WithCancel(ctx.Request.Context())
+					cancel()
+					ctx.Request = ctx.Request.WithContext(cancelled)
+				}
+				const fault = "test:durable-settlement"
+				var logFailure atomic.Bool
+				if scenario == "token_failure" {
+					require.NoError(t, db.Callback().Update().Before("gorm:update").Register(fault, func(tx *gorm.DB) {
+						if tx.Statement.Table == "tokens" {
+							tx.AddError(errors.New("terminal token write failed"))
+						}
+					}))
+					t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove(fault)) })
+				}
+				if scenario == "log_failure" {
+					logFailure.Store(true)
+					require.NoError(t, logDB.Callback().Create().Before("gorm:create").Register(fault, func(tx *gorm.DB) {
+						if tx.Statement.Table == "logs" && logFailure.Load() {
+							tx.AddError(errors.New("log database write failed"))
+						}
+					}))
+					t.Cleanup(func() { require.NoError(t, logDB.Callback().Create().Remove(fault)) })
+				}
+				intentFailure := scenario == "intent_sql_failure" || scenario == "intent_double_failure"
+				if intentFailure {
+					require.NoError(t, db.Callback().Update().Before("gorm:update").Register(fault, func(tx *gorm.DB) {
+						if tx.Statement.Table == "request_settlements" {
+							tx.AddError(errors.New("terminal SQL unavailable"))
+						}
+					}))
+					if scenario == "intent_double_failure" {
+						require.NoError(t, os.Rename(intentDir, intentDir+"-unavailable"))
+						t.Cleanup(func() { _ = os.RemoveAll(intentDir + "-unavailable") })
+					}
+				}
+				ctx.Writer.WriteHeader(http.StatusOK)
+				_, writeErr := ctx.Writer.WriteString("completed upstream response")
+				require.NoError(t, writeErr)
+				usage := &dto.Usage{PromptTokens: 10, CompletionTokens: 10, TotalTokens: 20, PromptTokensDetails: dto.InputTokenDetails{TextTokens: 10}, CompletionTokenDetails: dto.OutputTokenDetails{TextTokens: 10}}
+				started = time.Now()
+				if scenario == "audio" {
+					PostAudioConsumeQuota(ctx, info, usage, nil)
+				} else {
+					PostTextConsumeQuota(ctx, info, usage, nil)
+				}
+				t.Logf("terminal settlement: %s", time.Since(started))
+				assert.Equal(t, http.StatusOK, recorder.Code)
+				assert.Equal(t, "completed upstream response", recorder.Body.String(), "financial observation failure must not alter the completed response")
+				if intentFailure {
+					require.NoError(t, db.Callback().Update().Remove(fault))
+					var pending model.RequestSettlement
+					require.NoError(t, db.First(&pending, "request_id = ?", id).Error)
+					assert.Equal(t, "reserved", pending.State)
+					require.NoError(t, db.First(&user, user.Id).Error)
+					assert.Equal(t, 90, user.Quota)
+					assert.Zero(t, user.UsedQuota)
+					assert.False(t, info.BillingFundingCommitted)
+					t.Setenv("REQUEST_SETTLEMENT_ENABLED", "false")
+					if scenario == "intent_double_failure" {
+						require.NoError(t, os.MkdirAll(intentDir, 0700))
+						require.NoError(t, model.InitRequestSettlementJournal())
+						cursor := model.RequestIntentCursor{}
+						for range 16 {
+							cursor = model.RecoverRequestSettlementIntents(t.Context(), cursor)
+						}
+						_ = recoverRequestSettlements(t.Context(), model.RequestSettlementCursor{})
+						require.NoError(t, db.First(&pending, "request_id = ?", id).Error)
+						assert.Equal(t, "reserved", pending.State, "recovery cannot invent an unpersisted actual charge")
+						return
+					}
+					require.NoError(t, model.InitRequestSettlementJournal())
+					cursor := model.RequestIntentCursor{}
+					for range 16 {
+						cursor = model.RecoverRequestSettlementIntents(t.Context(), cursor)
+					}
+					_ = recoverRequestSettlements(t.Context(), model.RequestSettlementCursor{})
+				}
+				if scenario == "cancelled" || scenario == "token_failure" || scenario == "log_failure" {
+					failure := types.NewErrorWithStatusCode(context.Canceled, types.ErrorCodeDoRequestFailed, 499)
+					RecordRelayErrorLog(ctx, channel.Id, failure, info)
+					RecordFinalRelayErrorLog(ctx, failure, info)
+				}
+				if scenario == "token_failure" {
+					var current model.User
+					require.NoError(t, db.First(&current, user.Id).Error)
+					require.Equal(t, 90, current.Quota, "wallet must roll back with token failure")
+					require.Zero(t, current.UsedQuota)
+					require.NoError(t, db.Callback().Update().Remove(fault))
+				}
+				if scenario == "log_failure" {
+					require.ErrorContains(t, model.DeliverRequestSettlementLog(t.Context(), id), "log database write failed")
+					// The outbox may be executing the callback concurrently. Switch
+					// the injected fault off without mutating GORM's callback registry.
+					logFailure.Store(false)
+				}
+				if scenario == "token_failure" || scenario == "log_failure" {
+					t.Setenv("REQUEST_SETTLEMENT_ENABLED", "false")
+					_ = recoverRequestSettlements(t.Context(), model.RequestSettlementCursor{})
+				}
+			}
+			if session.durable {
+				require.Eventually(t, func() bool {
+					var row model.RequestSettlement
+					return db.First(&row, "request_id = ?", id).Error == nil && row.State == "settled" && row.LogDelivered
+				}, 2*time.Second, 5*time.Millisecond)
+				require.NoError(t, model.DeliverRequestSettlementLog(t.Context(), id))
+			}
+			wantQuota, wantUsed, wantCount, wantLogs := 80, 20, 1, int64(1)
+			if scenario == "logging_disabled" {
+				wantLogs = 0
+				require.NotNil(t, session.terminalIntent.ObservedUsage)
+				assert.Equal(t, 10, session.terminalIntent.ObservedUsage.PromptTokens)
+				assert.Equal(t, 10, session.terminalIntent.ObservedUsage.CompletionTokens)
+			}
+			if fundingKind == "subscription" {
+				wantQuota = 100
+			}
+			if fundingKind == "free_allowance" {
+				wantQuota = 92
+			}
+			if scenario == "refund" {
+				wantQuota, wantUsed, wantCount, wantLogs = 100, 0, 0, 1
+			}
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, wantQuota, user.Quota)
+			assert.Equal(t, wantUsed, user.UsedQuota)
+			assert.Equal(t, wantCount, user.RequestCount)
+			assert.Equal(t, 100-wantUsed, token.RemainQuota)
+			assert.Equal(t, wantUsed, token.UsedQuota)
+			var logs []model.Log
+			require.NoError(t, logDB.Where("request_id = ?", id).Find(&logs).Error)
+			assert.Len(t, logs, int(wantLogs))
+			if scenario == "refund" && len(logs) == 1 {
+				assert.Equal(t, model.LogTypeError, logs[0].Type, "an unbilled failure must retain its error log")
+			}
+			if fundingKind == "free_allowance" && len(logs) == 1 {
+				var metadata map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &metadata))
+				assert.Equal(t, float64(12), metadata["free_quota"])
+				assert.Equal(t, float64(8), metadata["wallet_quota_deducted"])
+				admin := metadata["admin_info"].(map[string]any)["cost"].(map[string]any)
+				assert.Equal(t, float64(8), admin["revenue_quota"])
+			}
+		})
+	}
+}
+
+func runRequestSettlementRecoveryCases(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	t.Setenv("REQUEST_SETTLEMENT_ENABLED", "false")
+	t.Setenv("SATELLITE_ROLE", "primary")
+	oldRedis, oldExport := common.RedisEnabled, common.DataExportEnabled
+	common.RedisEnabled, common.DataExportEnabled = false, false
+	t.Cleanup(func() { common.RedisEnabled, common.DataExportEnabled = oldRedis, oldExport })
+	require.NoError(t, model.InitRequestSettlementStore())
+	for _, scenario := range []string{"continuous_arrivals", "cancellation_keeps_remaining_page"} {
+		t.Run(scenario, func(t *testing.T) {
+			user := model.User{Username: "cursor-" + scenario, AffCode: scenario[:8], Quota: 1000, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: "cursor-" + scenario, RemainQuota: 1000, Status: common.TokenStatusEnabled, ExpiredTime: -1}
+			require.NoError(t, db.Create(&token).Error)
+			var ids []string
+			seed := func() string {
+				t.Helper()
+				id := fmt.Sprintf("zz-cursor-%s-%03d", scenario, len(ids)+1)
+				_, err := model.ReserveRequestSettlement(t.Context(), model.RequestReservation{RequestID: id, UserID: user.Id, TokenID: token.Id, Funding: "wallet", StartedAt: common.GetTimestamp(), Target: 10, RequireQuota: true})
+				require.NoError(t, err)
+				require.NoError(t, model.StageRequestSettlement(t.Context(), id, model.RequestSettlementPayload{Version: 1, Actual: 20, CountUsage: true}))
+				ids = append(ids, id)
+				return id
+			}
+			first := seed()
+			cursor := model.RequestSettlementCursor{}
+			if scenario == "continuous_arrivals" {
+				const callback = "test:request-cursor-failure"
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+					if tx.Statement.Table == "users" {
+						tx.AddError(errors.New("temporary settlement failure"))
+					}
+				}))
+				cursor = recoverRequestSettlements(t.Context(), cursor)
+				require.NoError(t, db.Callback().Update().Remove(callback))
+				var failed model.RequestSettlement
+				require.NoError(t, db.First(&failed, "request_id = ?", first).Error)
+				require.Equal(t, "pending", failed.State)
+				for range 2 {
+					seed()
+					cursor = recoverRequestSettlements(t.Context(), cursor)
+				}
+				require.NoError(t, db.First(&failed, "request_id = ?", first).Error)
+				require.Equal(t, "settled", failed.State, "new arrivals must not indefinitely postpone the failed older request")
+			} else {
+				seed()
+				seed()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				const callback = "test:request-cursor-cancel"
+				var canceled atomic.Bool
+				require.NoError(t, db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+					row, ok := tx.Statement.Dest.(*model.RequestSettlement)
+					if ok && row.RequestID == first && row.State == "settled" && canceled.CompareAndSwap(false, true) {
+						cancel()
+					}
+				}))
+				cursor = recoverRequestSettlements(ctx, cursor)
+				require.NoError(t, db.Callback().Query().Remove(callback))
+				require.True(t, canceled.Load())
+				cursor = recoverRequestSettlements(t.Context(), cursor)
+				for _, id := range ids[1:] {
+					var row model.RequestSettlement
+					require.NoError(t, db.First(&row, "request_id = ?", id).Error)
+					require.Equal(t, "settled", row.State, "cancellation must not skip the rest of the selected page")
+				}
+				cursor = recoverRequestSettlements(t.Context(), cursor)
+				cursor = recoverRequestSettlements(t.Context(), cursor)
+			}
+			for _, id := range ids {
+				var row model.RequestSettlement
+				require.NoError(t, db.First(&row, "request_id = ?", id).Error)
+				require.Equal(t, "settled", row.State)
+				require.True(t, row.LogDelivered)
+				_, err := model.ApplyRequestSettlement(t.Context(), id)
+				require.NoError(t, err)
+			}
+			_ = recoverRequestSettlements(t.Context(), cursor)
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, 1000-len(ids)*20, user.Quota)
+			assert.Equal(t, len(ids)*20, user.UsedQuota)
+			assert.Equal(t, len(ids), user.RequestCount)
+			assert.Equal(t, user.Quota, token.RemainQuota)
+			assert.Equal(t, user.UsedQuota, token.UsedQuota)
+		})
+	}
+}
+
+func runAdmissionCacheFallbackCases(t *testing.T, db, logDB *gorm.DB) {
+	t.Helper()
+	address := os.Getenv("TEST_REQUEST_REDIS_ADDR")
+	require.NotEmpty(t, address, "dedicated real Redis is required")
+	client := redis.NewClient(&redis.Options{Addr: address, MaxRetries: -1})
+	require.NoError(t, client.Ping(t.Context()).Err())
+	require.NoError(t, client.FlushDB(t.Context()).Err())
+	oldRedis, oldClient, oldBatch := common.RedisEnabled, common.RDB, common.BatchUpdateEnabled
+	common.RedisEnabled, common.RDB, common.BatchUpdateEnabled = true, client, false
+	oldDaily := dailyQuotaAccounting.Load()
+	dailyQuotaAccounting.Store(false)
+	oldTrustQuota := operation_setting.GetQuotaSetting().TrustQuotaUSD
+	operation_setting.GetQuotaSetting().TrustQuotaUSD = 1 / common.QuotaPerUnit
+	t.Cleanup(func() {
+		common.RedisEnabled, common.RDB, common.BatchUpdateEnabled = oldRedis, oldClient, oldBatch
+		dailyQuotaAccounting.Store(oldDaily)
+		operation_setting.GetQuotaSetting().TrustQuotaUSD = oldTrustQuota
+		require.NoError(t, client.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}, &model.SatelliteAccountingState{}))
+	require.NoError(t, logDB.AutoMigrate(&model.SatelliteLogOutbox{}))
+	require.NoError(t, model.InitRequestSettlementStore())
+	t.Setenv("REQUEST_SETTLEMENT_INTENT_DIR", t.TempDir())
+	require.NoError(t, model.InitRequestSettlementJournal())
+	for _, mode := range []string{"satellite_disabled", "satellite_enabled", "primary_enabled", "primary_compatible"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("SATELLITE_ROLE", "satellite")
+			t.Setenv("SATELLITE_NODE_ID", "admission-fixture")
+			t.Setenv("REQUEST_SETTLEMENT_ENABLED", "true")
+			t.Setenv("REQUEST_QUOTA_SQL_AUTHORITY", "false")
+			if mode == "satellite_disabled" {
+				t.Setenv("REQUEST_SETTLEMENT_ENABLED", "false")
+			}
+			if mode == "primary_enabled" || mode == "primary_compatible" {
+				t.Setenv("SATELLITE_ROLE", "primary")
+			}
+			if mode == "primary_compatible" {
+				t.Setenv("REQUEST_SETTLEMENT_ENABLED", "false")
+				t.Setenv("REQUEST_QUOTA_SQL_AUTHORITY", "true")
+			}
+			for _, kind := range []string{"ordinary", "image", "task"} {
+				t.Run(kind, func(t *testing.T) {
+					id := "admission-" + common.GetUUID()
+					user := model.User{Username: id, AffCode: id[len(id)-12:], Quota: 100, Status: common.UserStatusEnabled, Group: "default"}
+					require.NoError(t, db.Create(&user).Error)
+					token := model.Token{UserId: user.Id, Key: id, RemainQuota: 100, Status: common.TokenStatusEnabled, ExpiredTime: -1}
+					require.NoError(t, db.Create(&token).Error)
+					_, err := model.GetUserCache(user.Id)
+					require.NoError(t, err)
+					_, err = model.GetTokenByKey(token.Key, true)
+					require.NoError(t, err)
+					require.NoError(t, client.HSet(t.Context(), fmt.Sprintf("user:%d", user.Id), "Quota", -10).Err())
+					require.NoError(t, client.HSet(t.Context(), "token:"+common.GenerateHMAC(token.Key), "RemainQuota", -10).Err())
+					checked, err := model.ValidateUserToken(token.Key)
+					require.NoError(t, err)
+					require.Equal(t, 100, checked.RemainQuota)
+					ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+					ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+					ctx.Set("token_quota", checked.RemainQuota)
+					info := &relaycommon.RelayInfo{RequestId: id, UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, OriginModelName: "fallback-model", RelayFormat: types.RelayFormatOpenAI, StartTime: time.Now(), UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}}
+					if kind == "image" {
+						info.ImageRequestCount = 1
+					}
+					if kind == "task" {
+						info.TaskRelayInfo = &relaycommon.TaskRelayInfo{}
+					}
+					session, apiErr := NewBillingSession(ctx, info, 10)
+					require.Nil(t, apiErr)
+					require.NotNil(t, session)
+					require.Equal(t, (mode == "satellite_enabled" || mode == "primary_enabled") && kind == "ordinary", session.durable)
+					assert.Equal(t, 10, info.FinalPreConsumedQuota, "SQL authority must not trust cached balances to bypass reservation")
+					var stored model.User
+					require.NoError(t, db.First(&stored, user.Id).Error)
+					assert.Equal(t, 90, stored.Quota)
+					session.Refund(ctx)
+					session.Refund(ctx)
+					require.NoError(t, WaitBillingRefunds(t.Context()))
+					if session.durable {
+						require.Eventually(t, func() bool {
+							var row model.RequestSettlement
+							return db.First(&row, "request_id = ?", id).Error == nil && row.LogDelivered
+						}, 2*time.Second, 5*time.Millisecond)
+					}
+					require.NoError(t, db.First(&stored, user.Id).Error)
+					assert.Equal(t, 100, stored.Quota)
+					var saved model.Token
+					require.NoError(t, db.First(&saved, token.Id).Error)
+					assert.Equal(t, 100, saved.RemainQuota)
+				})
+			}
+		})
+	}
+	t.Run("auth_and_cache_boundaries", func(t *testing.T) {
+		t.Setenv("SATELLITE_ROLE", "primary")
+		t.Setenv("REQUEST_SETTLEMENT_ENABLED", "false")
+		t.Setenv("REQUEST_QUOTA_SQL_AUTHORITY", "true")
+		id := "auth-fallback-" + common.GetUUID()
+		user := model.User{Username: id, AffCode: id[len(id)-12:], Quota: 100, Status: common.UserStatusEnabled, Group: "default"}
+		require.NoError(t, db.Create(&user).Error)
+		token := model.Token{UserId: user.Id, Key: id, RemainQuota: 100, Status: common.TokenStatusEnabled, ExpiredTime: -1}
+		require.NoError(t, db.Create(&token).Error)
+		_, err := model.GetUserCache(user.Id)
+		require.NoError(t, err)
+		_, err = model.GetTokenByKey(token.Key, true)
+		require.NoError(t, err)
+		var reads atomic.Int64
+		const callback = "test:admission-cache-query"
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) { reads.Add(1) }))
+		defer db.Callback().Query().Remove(callback)
+		quota, err := model.GetUserQuotaForAdmission(user.Id, 10)
+		require.NoError(t, err)
+		assert.Equal(t, 100, quota)
+		_, err = model.ValidateUserToken(token.Key)
+		require.NoError(t, err)
+		assert.Zero(t, reads.Load(), "funded caches must keep the SQL-free admission precheck")
+		key := "token:" + common.GenerateHMAC(token.Key)
+		require.NoError(t, client.HSet(t.Context(), key, "RemainQuota", 0).Err())
+		for _, test := range []struct {
+			name   string
+			values map[string]any
+		}{
+			{"revoked", map[string]any{"status": common.TokenStatusDisabled}},
+			{"expired", map[string]any{"status": common.TokenStatusEnabled, "expired_time": 1}},
+			{"owner changed", map[string]any{"expired_time": -1, "user_id": user.Id + 1}},
+			{"truly exhausted", map[string]any{"user_id": user.Id, "remain_quota": 0}},
+			{"key rotated", map[string]any{"remain_quota": 100, "key": id + "-rotated"}},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).Updates(test.values).Error)
+				_, err := model.ValidateUserToken(token.Key)
+				assert.ErrorIs(t, err, model.ErrTokenInvalid)
+			})
+		}
+		require.NoError(t, client.HSet(t.Context(), fmt.Sprintf("user:%d", user.Id), "Quota", 0).Err())
+		require.NoError(t, model.SetUserAuthVersionFence(user.Id, user.AuthVersion+1))
+		_, err = model.GetUserQuotaForAdmission(user.Id, 10)
+		assert.ErrorIs(t, err, model.ErrUserAuthCachePending, "quota refresh must not bypass a restrictive auth mutation")
+		// Use a separate account for the primary cache-first boundary.
+		oldUser := model.User{Username: id + "-batch", AffCode: "batch-" + id[len(id)-8:], Quota: 100, Status: common.UserStatusEnabled, Group: "default"}
+		require.NoError(t, db.Create(&oldUser).Error)
+		_, err = model.GetUserCache(oldUser.Id)
+		require.NoError(t, err)
+		require.NoError(t, client.HSet(t.Context(), fmt.Sprintf("user:%d", oldUser.Id), "Quota", 0).Err())
+		t.Setenv("SATELLITE_ROLE", "primary")
+		t.Setenv("REQUEST_QUOTA_SQL_AUTHORITY", "false")
+		common.BatchUpdateEnabled = true
+		before := reads.Load()
+		quota, err = model.GetUserQuotaForAdmission(oldUser.Id, 10)
+		require.NoError(t, err)
+		assert.Zero(t, quota)
+		assert.Equal(t, before, reads.Load(), "primary legacy batch writers retain their unflushed Redis debit")
+	})
+}
+
+func runRealtimeCumulativeCases(t *testing.T, db, logDB *gorm.DB) {
+	t.Helper()
+	oldRedis, oldBatch, oldExport, oldLogging := common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled
+	oldDaily := dailyQuotaAccounting.Load()
+	common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled = false, false, false, true
+	dailyQuotaAccounting.Store(true)
+	t.Cleanup(func() {
+		common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled = oldRedis, oldBatch, oldExport, oldLogging
+		dailyQuotaAccounting.Store(oldDaily)
+	})
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	t.Setenv("REQUEST_SETTLEMENT_ENABLED", "true")
+	require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}, &model.SatelliteAccountingState{}, &model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.DailyQuotaHistoryState{}))
+	require.NoError(t, logDB.AutoMigrate(&model.SatelliteLogOutbox{}))
+	require.NoError(t, model.InitRequestSettlementStore())
+	// Callback registries belong to the isolated database fixture. Never mutate
+	// them while asynchronous log delivery can still be using a processor.
+	type financialWriteFault struct {
+		active *atomic.Bool
+		table  string
+	}
+	var updateFault, createFault atomic.Pointer[financialWriteFault]
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:realtime-cumulative", func(tx *gorm.DB) {
+		fault := updateFault.Load()
+		if fault != nil && fault.active.Load() && tx.Statement.Table == fault.table {
+			tx.AddError(errors.New("injected realtime financial write failure"))
+		}
+	}))
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:realtime-journal-republish", func(tx *gorm.DB) {
+		fault := createFault.Load()
+		if fault != nil && fault.active.Load() && tx.Statement.Table == fault.table {
+			tx.AddError(errors.New("realtime receipt SQL unavailable"))
+		}
+	}))
+	for _, scenario := range []string{"wallet", "subscription", "free_allowance", "token_failure", "funding_failure", "reprice_down", "initial_reserve_excess", "no_initial_session", "fixed_session", "zero_quota", "journal_then_sql_recovery", "admission_guards", "exact_initial_wallet", "exact_initial_subscription", "exact_initial_free", "exact_initial_fixed", "free_model_zero_balance"} {
+		t.Run(scenario, func(t *testing.T) {
+			intentDir := t.TempDir()
+			t.Setenv("REQUEST_SETTLEMENT_INTENT_DIR", intentDir)
+			require.NoError(t, model.InitRequestSettlementJournal())
+			id := "realtime-" + common.GetUUID()
+			t.Setenv("SATELLITE_NODE_ID", id)
+			user := model.User{Username: id, AffCode: id[len(id)-12:], Quota: 100, Status: common.UserStatusEnabled, DailyQuotaLimit: 100}
+			if scenario == "free_model_zero_balance" {
+				user.Quota = 0
+			}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: id, RemainQuota: 100, ExpiredTime: -1, Status: common.TokenStatusEnabled}
+			if scenario == "free_model_zero_balance" {
+				token.RemainQuota = 0
+				token.UnlimitedQuota = true
+			}
+			require.NoError(t, db.Create(&token).Error)
+			channel := model.Channel{Name: id, Key: "unused", Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&channel).Error)
+			pref := "wallet_only"
+			var subscription model.UserSubscription
+			if scenario == "subscription" || scenario == "free_allowance" || scenario == "exact_initial_subscription" || scenario == "exact_initial_free" {
+				free := scenario == "free_allowance" || scenario == "exact_initial_free"
+				amount := int64(100)
+				if free {
+					amount = 15
+					if scenario == "exact_initial_free" {
+						amount = 100
+					}
+				} else {
+					pref = "subscription_only"
+				}
+				plan := model.SubscriptionPlan{Title: id, TotalAmount: amount, QuotaResetPeriod: "never", FreeAllowance: free, ApplicableModels: "realtime-*"}
+				require.NoError(t, db.Create(&plan).Error)
+				subscription = model.UserSubscription{UserId: user.Id, PlanId: plan.Id, AmountTotal: amount, Status: "active", StartTime: common.GetTimestamp() - 1, EndTime: common.GetTimestamp() + 3600, FreeAllowance: free, ApplicableModels: "realtime-*", AllowWalletOverflow: true}
+				require.NoError(t, db.Create(&subscription).Error)
+			}
+			started := time.Now()
+			require.NoError(t, db.Create(&model.DailyQuotaHistoryState{NodeID: model.DailyQuotaNodeID(), ReadyDay: model.DailyQuotaDay(started.Unix()), ProjectionReady: true}).Error)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("GET", "/v1/realtime", nil)
+			ctx.Set(common.RequestIdKey, id)
+			ctx.Set("username", user.Username)
+			info := &relaycommon.RelayInfo{RequestId: id, UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, OriginModelName: "realtime-fixture", RelayFormat: types.RelayFormatOpenAIRealtime, StartTime: started, ForcePreConsume: true, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, UserSetting: dto.UserSetting{BillingPreference: pref}, PriceData: hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+			t.Cleanup(func() { ReleaseRealtimeOwner(info) })
+			if scenario == "fixed_session" {
+				info.PriceData.UsePrice = true
+				info.PriceData.ModelPrice = 20 / common.QuotaPerUnit
+			}
+			if scenario == "exact_initial_fixed" {
+				info.PriceData.UsePrice = true
+				info.PriceData.ModelPrice = 100 / common.QuotaPerUnit
+			}
+			if scenario == "zero_quota" {
+				info.PriceData.ModelRatio = 0
+			}
+			if scenario == "free_model_zero_balance" {
+				info.PriceData.FreeModel = true
+				info.PriceData.ModelRatio = 0
+			}
+			initial := 10
+			if strings.HasPrefix(scenario, "exact_initial_") {
+				initial = 100
+			}
+			if scenario == "initial_reserve_excess" {
+				initial = 50
+			}
+			if scenario != "no_initial_session" && scenario != "free_model_zero_balance" {
+				require.Nil(t, PreConsumeBilling(ctx, initial, info))
+			}
+			if scenario == "free_model_zero_balance" {
+				require.Nil(t, PrepareRealtimeBillingSession(ctx, info))
+				require.NotNil(t, info.Billing)
+				require.NoError(t, CheckRealtimeAdmission(t.Context(), info))
+			}
+			if subscription.Id > 0 {
+				require.NoError(t, db.First(&subscription, subscription.Id).Error)
+			}
+			if strings.HasPrefix(scenario, "exact_initial_") {
+				require.NoError(t, CheckRealtimeAdmission(t.Context(), info), "the first turn may use this session's confirmed reservation")
+				full := &dto.RealtimeUsage{TotalTokens: 100, InputTokens: 50, OutputTokens: 50, InputTokenDetails: dto.InputTokenDetails{TextTokens: 50}, OutputTokenDetails: dto.OutputTokenDetails{TextTokens: 50}}
+				_, err := PreWssConsumeQuota(ctx, info, full)
+				require.NoError(t, err)
+				if scenario == "exact_initial_fixed" {
+					require.NoError(t, CheckRealtimeAdmission(t.Context(), info), "a paid fixed session has no extra charge for its next turn")
+					_, err = PreWssConsumeQuota(ctx, info, full)
+					require.NoError(t, err)
+				} else {
+					require.Error(t, CheckRealtimeAdmission(t.Context(), info), "consumed reservations cannot authorize another turn")
+				}
+				PostWssConsumeQuota(ctx, info, info.OriginModelName, full, nil)
+				PostWssConsumeQuota(ctx, info, info.OriginModelName, full, nil)
+				require.NoError(t, db.First(&user, user.Id).Error)
+				require.NoError(t, db.First(&token, token.Id).Error)
+				wallet := 0
+				if subscription.Id > 0 {
+					wallet = 100
+					require.NoError(t, db.First(&subscription, subscription.Id).Error)
+					assert.EqualValues(t, 100, subscription.AmountUsed)
+				}
+				assert.Equal(t, wallet, user.Quota)
+				assert.Equal(t, 100, user.UsedQuota)
+				assert.Equal(t, 1, user.RequestCount)
+				assert.Zero(t, token.RemainQuota)
+				assert.Equal(t, 100, token.UsedQuota)
+				var budget model.UserDailyQuota
+				require.NoError(t, db.First(&budget, "user_id = ? AND day = ?", user.Id, model.DailyQuotaDay(started.Unix())).Error)
+				assert.EqualValues(t, 100, budget.Used)
+				assert.Zero(t, budget.Reserved)
+				require.Eventually(t, func() bool {
+					var delivery model.RequestSettlement
+					return db.First(&delivery, "request_id = ?", id).Error == nil && delivery.LogDelivered
+				}, 2*time.Second, 5*time.Millisecond)
+				var count int64
+				require.NoError(t, logDB.Model(&model.Log{}).Where("request_id = ? AND quota = ?", id, 100).Count(&count).Error)
+				assert.EqualValues(t, 1, count)
+				return
+			}
+			if scenario == "admission_guards" {
+				require.NoError(t, CheckRealtimeAdmission(t.Context(), info))
+				require.NoError(t, db.Model(&model.User{}).Where("id = ?", user.Id).Update("status", common.UserStatusDisabled).Error)
+				require.Error(t, CheckRealtimeAdmission(t.Context(), info))
+				require.NoError(t, db.Model(&model.User{}).Where("id = ?", user.Id).Update("status", common.UserStatusEnabled).Error)
+				for _, guard := range []struct {
+					column           string
+					denied, restored any
+				}{
+					{"status", common.TokenStatusDisabled, common.TokenStatusEnabled},
+					{"expired_time", int64(1), int64(-1)},
+					{"user_id", user.Id + 10000, user.Id},
+					{"key", id + "-rotated", id},
+					{"remain_quota", -10, 90},
+				} {
+					require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).Update(guard.column, guard.denied).Error)
+					require.Error(t, CheckRealtimeAdmission(t.Context(), info), guard.column)
+					require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).Update(guard.column, guard.restored).Error)
+					require.NoError(t, CheckRealtimeAdmission(t.Context(), info), guard.column)
+				}
+				require.NoError(t, db.First(&user, user.Id).Error)
+				assert.Equal(t, 90, user.Quota, "admission checks must not charge")
+				assert.Zero(t, user.UsedQuota)
+			}
+			if scenario == "subscription" || scenario == "free_allowance" {
+				require.NoError(t, CheckRealtimeAdmission(t.Context(), info))
+				for _, guard := range []struct {
+					column           string
+					denied, restored int64
+				}{
+					{"reset_generation", subscription.ResetGeneration + 1, subscription.ResetGeneration},
+					{"last_reset_time", subscription.LastResetTime + 1, subscription.LastResetTime},
+				} {
+					require.NoError(t, db.Model(&model.UserSubscription{}).Where("id = ?", subscription.Id).Update(guard.column, guard.denied).Error)
+					require.Error(t, CheckRealtimeAdmission(t.Context(), info), "new turns must not borrow a different subscription period")
+					require.NoError(t, db.Model(&model.UserSubscription{}).Where("id = ?", subscription.Id).Update(guard.column, guard.restored).Error)
+				}
+			}
+			var fail atomic.Bool
+			fail.Store(scenario == "token_failure" || scenario == "funding_failure")
+			table := "tokens"
+			if scenario == "funding_failure" {
+				table = "users"
+			}
+			updateFault.Store(&financialWriteFault{active: &fail, table: table})
+			defer updateFault.Store(nil)
+			usage := &dto.RealtimeUsage{TotalTokens: 20, InputTokens: 10, OutputTokens: 10, InputTokenDetails: dto.InputTokenDetails{TextTokens: 10}, OutputTokenDetails: dto.OutputTokenDetails{TextTokens: 10}}
+			if scenario == "journal_then_sql_recovery" {
+				var sqlUnavailable atomic.Bool
+				sqlUnavailable.Store(true)
+				createFault.Store(&financialWriteFault{active: &sqlUnavailable, table: "request_realtime_receipts"})
+				defer createFault.Store(nil)
+				require.NoError(t, os.Rename(intentDir, intentDir+"-unavailable"))
+				t.Cleanup(func() { _ = os.Rename(intentDir+"-unavailable", intentDir) })
+				_, err := PreWssConsumeQuota(ctx, info, usage)
+				require.Error(t, err)
+				require.NoError(t, db.First(&user, user.Id).Error)
+				assert.Equal(t, 90, user.Quota, "failed FS and SQL keep only the initial reservation")
+				require.NoError(t, os.Rename(intentDir+"-unavailable", intentDir))
+				// SQL still cannot own the observation. Finalization must retry
+				// publishing that same turn before the expected-sequence terminal.
+				PostWssConsumeQuota(ctx, info, info.OriginModelName, usage, nil)
+				require.NoError(t, db.First(&user, user.Id).Error)
+				assert.Equal(t, 90, user.Quota)
+				ReleaseRealtimeOwner(info)
+				info.Billing = nil
+				sqlUnavailable.Store(false)
+				t.Setenv("REQUEST_SETTLEMENT_ENABLED", "false")
+				require.NoError(t, model.InitRequestSettlementJournal())
+				cursor := model.RequestIntentCursor{}
+				for range 32 {
+					cursor = model.RecoverRequestSettlementIntents(t.Context(), cursor)
+					_ = recoverRequestSettlements(t.Context(), model.RequestSettlementCursor{})
+				}
+				var parent model.RequestSettlement
+				require.NoError(t, db.First(&parent, "request_id = ?", id).Error)
+				assert.Equal(t, "settled", parent.State)
+				assert.True(t, parent.LogDelivered)
+				require.NoError(t, db.First(&user, user.Id).Error)
+				require.NoError(t, db.First(&token, token.Id).Error)
+				assert.Equal(t, 80, user.Quota)
+				assert.Equal(t, 20, user.UsedQuota)
+				assert.Equal(t, 1, user.RequestCount)
+				assert.Equal(t, 80, token.RemainQuota)
+				assert.Equal(t, 20, token.UsedQuota)
+				var daily model.UserDailyQuota
+				require.NoError(t, db.First(&daily, "user_id = ? AND day = ?", user.Id, model.DailyQuotaDay(started.Unix())).Error)
+				assert.EqualValues(t, 20, daily.Used)
+				assert.Zero(t, daily.Reserved)
+				var receipts, logs, outbox int64
+				require.NoError(t, db.Model(&model.RequestRealtimeReceipt{}).Where("request_id = ?", id).Count(&receipts).Error)
+				require.NoError(t, logDB.Model(&model.Log{}).Where("request_id = ? AND quota = ?", id, 20).Count(&logs).Error)
+				var recoveredLog model.Log
+				require.NoError(t, logDB.First(&recoveredLog, "request_id = ?", id).Error)
+				require.NoError(t, logDB.Model(&model.SatelliteLogOutbox{}).Where("kind = ? AND source_id = ?", "log", fmt.Sprint(recoveredLog.Id)).Count(&outbox).Error)
+				assert.EqualValues(t, 1, receipts)
+				assert.EqualValues(t, 1, logs)
+				assert.EqualValues(t, 1, outbox)
+				return
+			}
+			_, err := PreWssConsumeQuota(ctx, info, usage)
+			total := 40
+			if fail.Load() {
+				require.Error(t, err)
+				info.Billing.Refund(ctx)
+				require.NoError(t, WaitBillingRefunds(t.Context()))
+				require.NoError(t, db.First(&user, user.Id).Error)
+				expected := 90
+				assert.Equal(t, expected, user.Quota, "known usage cannot be refunded as failed admission")
+				fail.Store(false)
+				total = 20
+			} else {
+				require.NoError(t, err)
+				_, err = PreWssConsumeQuota(ctx, info, usage)
+				require.NoError(t, err)
+			}
+			if scenario == "reprice_down" {
+				info.PriceData.ModelRatio = 0.75
+			}
+			final := &dto.RealtimeUsage{TotalTokens: total, InputTokens: total / 2, OutputTokens: total / 2, InputTokenDetails: dto.InputTokenDetails{TextTokens: total / 2}, OutputTokenDetails: dto.OutputTokenDetails{TextTokens: total / 2}}
+			PostWssConsumeQuota(ctx, info, info.OriginModelName, final, nil)
+			PostWssConsumeQuota(ctx, info, info.OriginModelName, final, nil)
+			info.Billing.Refund(ctx)
+			require.NoError(t, WaitBillingRefunds(t.Context()))
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			charge := total
+			if scenario == "reprice_down" {
+				charge = 30
+			}
+			if scenario == "fixed_session" {
+				charge = 20
+			}
+			if scenario == "zero_quota" || scenario == "free_model_zero_balance" {
+				charge = 0
+			}
+			expectedWallet := 100 - charge
+			if scenario == "free_model_zero_balance" {
+				expectedWallet = 0
+			}
+			if scenario == "subscription" {
+				expectedWallet = 100
+			}
+			if scenario == "free_allowance" {
+				expectedWallet = 100 - (total - 15)
+			}
+			assert.Equal(t, expectedWallet, user.Quota)
+			assert.Equal(t, charge, user.UsedQuota)
+			assert.Equal(t, 1, user.RequestCount)
+			expectedToken := 100 - charge
+			if scenario == "free_model_zero_balance" {
+				expectedToken = 0
+			}
+			assert.Equal(t, expectedToken, token.RemainQuota)
+			assert.Equal(t, charge, token.UsedQuota)
+			assert.Equal(t, charge, info.MetricsBilledQuota)
+			var daily model.UserDailyQuota
+			if scenario == "free_model_zero_balance" {
+				require.NoError(t, db.Where("user_id = ? AND day = ?", user.Id, model.DailyQuotaDay(started.Unix())).Find(&daily).Error)
+			} else {
+				require.NoError(t, db.First(&daily, "user_id = ? AND day = ?", user.Id, model.DailyQuotaDay(started.Unix())).Error)
+			}
+			assert.EqualValues(t, charge, daily.Used)
+			assert.Zero(t, daily.Reserved)
+			if subscription.Id > 0 {
+				require.NoError(t, db.First(&subscription, subscription.Id).Error)
+				want := int64(total)
+				if scenario == "free_allowance" {
+					want = 15
+				}
+				assert.Equal(t, want, subscription.AmountUsed)
+			}
+			require.Eventually(t, func() bool {
+				var count int64
+				var delivery model.RequestSettlement
+				if db.First(&delivery, "request_id = ?", id).Error != nil || !delivery.LogDelivered {
+					return false
+				}
+				return logDB.Model(&model.Log{}).Where("request_id = ? AND quota = ?", id, charge).Count(&count).Error == nil && count == 1
+			}, 2*time.Second, 5*time.Millisecond)
+		})
+	}
 }

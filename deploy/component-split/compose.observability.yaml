@@ -1,0 +1,35 @@
+services:
+  prometheus:
+    image: ${LAB_PROMETHEUS_IMAGE:?prepare verified Prometheus image}
+    profiles: [split, monolith]
+    user: "65534:65534"
+    restart: "no"
+    networks: [lab]
+    cpus: 0.5
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 128
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    labels: {io.new-api.experiment: component-split-120}
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=2d
+      - --storage.tsdb.retention.size=512MB
+      - --query.max-concurrency=4
+      - --query.timeout=20s
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ${LAB_ROOT:?prepare lab.env}/secrets/metrics-token:/run/secrets/metrics-token:ro
+      - ${LAB_ROOT:?prepare lab.env}/data/prometheus:/prometheus
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:9090/-/ready]
+      interval: 5s
+      timeout: 2s
+      retries: 12
+    logging:
+      driver: json-file
+      options: {max-size: 5m, max-file: "2"}

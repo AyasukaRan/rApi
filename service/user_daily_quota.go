@@ -29,9 +29,16 @@ import (
 var dailyQuotaAccounting atomic.Bool
 var dailyQuotaDeliveryMu sync.Mutex
 
-func StartDailyQuotaAccounting(ctx context.Context) {
+func InitDailyQuotaAccounting() {
 	dailyQuotaAccounting.Store(true)
-	go func() {
+}
+
+func StartDailyQuotaAccounting(ctx context.Context) {
+	InitDailyQuotaAccounting()
+	if !componentSyncLaneEnabled("daily_quota") {
+		return
+	}
+	startComponentWorker(func() {
 		lastCleanup := time.Time{}
 		lastSnapshot := time.Time{}
 		lastProgress := time.Time{}
@@ -102,7 +109,7 @@ func StartDailyQuotaAccounting(ctx context.Context) {
 			case <-time.After(delay):
 			}
 		}
-	}()
+	})
 }
 
 func exchangeDailyQuota(ctx context.Context, operations []model.DailyQuotaOperation, readyDay int64, version ...int64) ([]model.DailyQuotaResult, error) {

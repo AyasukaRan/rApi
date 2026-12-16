@@ -108,6 +108,7 @@ func TestRealtimeFetchRefundsTaskItFindsFailed(t *testing.T) {
 		service.GetTaskAdaptorFunc = previousFactory
 		common.RedisEnabled = previousRedis
 	})
+	require.NoError(t, model.InitTaskSettlementStore())
 	service.InitHttpClient()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"name":"operations/task-1","done":true,"error":{"code":3,"message":"blocked by safety"}}`))

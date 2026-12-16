@@ -133,48 +133,56 @@ func notifySystemTaskRunner() {
 
 func StartSystemTaskRunner() {
 	systemTaskRunnerOnce.Do(func() {
-		if !common.IsMasterNode && !common.IsSatellite() {
-			return
-		}
-
-		runnerID := fmt.Sprintf("%s-%s", common.NodeName, common.GetRandomString(8))
 		gopool.Go(func() {
-			logger.LogInfo(context.Background(), common.LogText("system task runner started: runner=%s idle_interval=%s", runnerID, systemTaskRunnerIdleInterval))
-
-			ticker := time.NewTicker(systemTaskRunnerIdleInterval)
-			defer ticker.Stop()
-
-			var lastScheduler time.Time
-			var lastStaleLockCleanup time.Time
-			runPass := func() {
-				// The scheduler/stale-lock pass is throttled independently of the
-				// claim pass: wakeups (e.g. a manual log cleanup) should claim
-				// immediately without re-running the scheduler every time.
-				now := time.Now()
-				if now.Sub(lastStaleLockCleanup) >= systemTaskStaleLockInterval {
-					lastStaleLockCleanup = now
-					if err := model.ExpireStaleSystemTaskLocks(common.GetTimestamp()); err != nil {
-						logger.LogWarn(context.Background(), common.LogText("system task stale lock cleanup failed: %v", err))
-					}
-				}
-				if now.Sub(lastScheduler) >= systemTaskSchedulerInterval {
-					lastScheduler = now
-					runSystemTaskScheduler()
-				}
-				runSystemTaskClaimPass(runnerID)
-				finishAppliedSyncTasks()
-			}
-
-			runPass()
-			for {
-				select {
-				case <-ticker.C:
-				case <-systemTaskWakeup:
-				}
-				runPass()
-			}
+			_ = RunSystemTaskRunner(context.Background())
 		})
 	})
+}
+
+// RunSystemTaskRunner stops claiming on cancellation and joins every claimed
+// handler before returning. Leases remain renewed while handlers unwind.
+func RunSystemTaskRunner(ctx context.Context) error {
+	if !common.IsMasterNode && !common.IsSatellite() {
+		return nil
+	}
+	runnerID := fmt.Sprintf("%s-%s", common.NodeName, common.GetRandomString(8))
+	logger.LogInfo(ctx, common.LogText("system task runner started: runner=%s idle_interval=%s", runnerID, systemTaskRunnerIdleInterval))
+	ticker := time.NewTicker(systemTaskRunnerIdleInterval)
+	defer ticker.Stop()
+	var running sync.WaitGroup
+	defer running.Wait()
+	var lastScheduler, lastStaleLockCleanup time.Time
+	var requestSettlementCursor model.RequestSettlementCursor
+	var requestIntentCursor model.RequestIntentCursor
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		now := time.Now()
+		if now.Sub(lastStaleLockCleanup) >= systemTaskStaleLockInterval {
+			lastStaleLockCleanup = now
+			if err := model.ExpireStaleSystemTaskLocks(common.GetTimestamp()); err != nil {
+				logger.LogWarn(ctx, common.LogText("system task stale lock cleanup failed: %v", err))
+			}
+		}
+		if now.Sub(lastScheduler) >= systemTaskSchedulerInterval {
+			lastScheduler = now
+			runSystemTaskScheduler()
+		}
+		recoverTaskSettlements(ctx)
+		intentCtx, intentCancel := context.WithTimeout(ctx, 5*time.Second)
+		requestIntentCursor = model.RecoverRequestSettlementIntents(intentCtx, requestIntentCursor)
+		intentCancel()
+		requestSettlementCursor = recoverRequestSettlements(ctx, requestSettlementCursor)
+		runSystemTaskClaimPass(ctx, runnerID, &running)
+		finishAppliedSyncTasks()
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		case <-systemTaskWakeup:
+		}
+	}
 }
 
 func StartLogCleanupTask(targetTimestamp int64) (*model.SystemTask, error) {
@@ -234,10 +242,13 @@ func EnqueueSystemTask(taskType string, payload any) (*model.SystemTask, bool, e
 // runSystemTaskClaimPass tries to claim one pending task per registered type
 // and dispatches each claimed task in its own goroutine so a long-running
 // handler (e.g. channel test) never blocks another type (e.g. log cleanup).
-func runSystemTaskClaimPass(runnerID string) {
+func runSystemTaskClaimPass(ctx context.Context, runnerID string, running *sync.WaitGroup) {
 	handlers := registeredSystemTaskHandlers()
 	taskTypes := make([]string, 0, len(handlers))
 	for _, handler := range handlers {
+		if ctx.Err() != nil {
+			return
+		}
 		taskTypes = append(taskTypes, handler.Type())
 	}
 	pendingTasks, err := model.FindEarliestPendingSystemTasks(taskTypes)
@@ -246,6 +257,9 @@ func runSystemTaskClaimPass(runnerID string) {
 		return
 	}
 	for _, handler := range handlers {
+		if ctx.Err() != nil {
+			return
+		}
 		task := pendingTasks[handler.Type()]
 		if task == nil {
 			continue
@@ -260,8 +274,10 @@ func runSystemTaskClaimPass(runnerID string) {
 		}
 		dispatchHandler := handler
 		dispatchTask := claimedTask
+		running.Add(1)
 		gopool.Go(func() {
-			runWithLeaseHeartbeat(dispatchTask, runnerID, func(ctx context.Context) {
+			defer running.Done()
+			runWithLeaseHeartbeat(ctx, dispatchTask, runnerID, func(ctx context.Context) {
 				dispatchHandler.Run(ctx, dispatchTask, runnerID)
 			})
 		})
@@ -326,8 +342,8 @@ func runSystemTaskScheduler() {
 // runWithLeaseHeartbeat renews the per-type lock on a background ticker while
 // fn runs. The TTL is a crash-detection window, not a task time limit: an
 // arbitrarily long handler stays alive as long as the heartbeat succeeds.
-func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx context.Context)) {
-	ctx, cancel := context.WithCancel(context.Background())
+func runWithLeaseHeartbeat(parent context.Context, task *model.SystemTask, runnerID string, fn func(ctx context.Context)) {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
 	interval := systemTaskLockTTL / 3
@@ -337,8 +353,10 @@ func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	done := make(chan struct{})
+	joined := make(chan struct{})
 
 	go func() {
+		defer close(joined)
 		for {
 			select {
 			case <-done:
@@ -352,8 +370,8 @@ func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx 
 		}
 	}()
 
+	defer func() { close(done); <-joined }()
 	fn(ctx)
-	close(done)
 }
 
 func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID string) {
@@ -542,4 +560,35 @@ func logSystemTaskLockError(ctx context.Context, task *model.SystemTask, err err
 		return
 	}
 	logger.LogWarn(ctx, common.LogText("system task %s update failed: %v", task.TaskID, err))
+}
+
+// Recovery never depends on the opt-in flag: a rollback must still finish
+// intents already committed by a newer gateway. Cursor rotation skips poison
+// rows without deleting them or monopolizing the oldest pending identities.
+func recoverRequestSettlements(ctx context.Context, cursor model.RequestSettlementCursor) model.RequestSettlementCursor {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	rows, next, err := model.PendingRequestSettlements(ctx, cursor, 64)
+	if err != nil {
+		logger.LogWarn(ctx, "request settlement recovery query failed")
+		return cursor
+	}
+	if len(rows) == 0 {
+		return model.RequestSettlementCursor{}
+	}
+	cursor = next
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			return cursor
+		}
+		cursor.After = row.RequestID
+		if _, err := model.ApplyRequestSettlement(ctx, row.RequestID); err != nil {
+			logger.LogWarn(ctx, "request financial settlement remains pending: "+row.RequestID)
+			continue
+		}
+		if err := model.DeliverRequestSettlementLog(ctx, row.RequestID); err != nil {
+			logger.LogWarn(ctx, "request consumption log delivery remains pending: "+row.RequestID)
+		}
+	}
+	return cursor
 }

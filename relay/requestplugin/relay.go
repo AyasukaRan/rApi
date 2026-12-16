@@ -38,6 +38,12 @@ func planOf(c *gin.Context) *Plan {
 	return plan
 }
 
+// HasPlan lets protocol adaptors defer normalization until outbound hooks
+// have seen the original body and produced their final edits.
+func HasPlan(c *gin.Context) bool {
+	return planOf(c) != nil
+}
+
 // Ingress takes the execution plan of a relay request and runs the ingress
 // stage on the stored client body, before the body is parsed. Patched bytes
 // replace the stored body, so parsing, the billing estimate, retries and the

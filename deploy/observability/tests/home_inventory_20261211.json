@@ -1,0 +1,443 @@
+[
+  {
+    "Id": "b483676db1a04b94425ed9ef358ba6a6a83c3a50475f08ea5349fd099da4c713",
+    "Name": "/new-api-ran-app",
+    "Image": "sha256:6db119d6791e563461a830d51daed0ca5dbc97d5b41a83e3d928b044e2f4b6f2",
+    "State": {
+      "Running": true,
+      "Pid": 2000,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-ran",
+        "com.docker.compose.service": "new-api"
+      }
+    }
+  },
+  {
+    "Id": "b2fc5f7bd26e4d8747e1fdc76c30498b5192fe48dd8127608062f48e3b5af6ac",
+    "Name": "/new-api-la-metrics-prometheus",
+    "Image": "sha256:ddff16f5347567648e5a2f396c416a78e8da468539cb51914f0456e459121271",
+    "State": {
+      "Running": true,
+      "Pid": 2001,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {}
+    }
+  },
+  {
+    "Id": "41455e5ecc9a62c609e823edc3193906bbb3962b2f091b6c475fffeedf876ee2",
+    "Name": "/new-api-operations-management",
+    "Image": "sha256:24971043777af01f9d0bd95d450faa525f4771cd443b95b96c48e5e855406104",
+    "State": {
+      "Running": true,
+      "Pid": 2002,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-operations",
+        "com.docker.compose.service": "management",
+        "io.new-api.operations": "management"
+      }
+    }
+  },
+  {
+    "Id": "1c76b9537645d1a569c914fa7e0678158e8ffca7bacbcb3357062e03a9083b87",
+    "Name": "/new-api-us2-receiver-sync",
+    "Image": "sha256:12c444a469e23ddd780112939959febe3da32a9fb86bdf47fe7f8db37ae1710d",
+    "State": {
+      "Running": true,
+      "Pid": 2003,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {}
+    }
+  },
+  {
+    "Id": "6c024d1d50d366e35e280e7ea20159ddd5036f9c8da6cadef89d3cbe6da73b58",
+    "Name": "/new-api-home-cf-sync",
+    "Image": "sha256:b269e8abd07a5bf6f3f4be65d5050b2174eca89c56a0241a8ff32a16aec454e4",
+    "State": {
+      "Running": true,
+      "Pid": 2004,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {}
+    }
+  },
+  {
+    "Id": "690227d4a7e89862423684bc9ea14f78a45b90bd8bacecb079f7692fb10edae9",
+    "Name": "/new-api-us2-receiver-trace",
+    "Image": "sha256:12c444a469e23ddd780112939959febe3da32a9fb86bdf47fe7f8db37ae1710d",
+    "State": {
+      "Running": true,
+      "Pid": 2005,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {}
+    }
+  },
+  {
+    "Id": "e950e7173049d9f8cb23988ea361a1fffdd7ecb0772b73ee66e684823ab59b72",
+    "Name": "/new-api-us2b-receiver-trace",
+    "Image": "sha256:c835c8ca58519e0d81a6a358d29b8d0253f14d17856a289180acf784f5103118",
+    "State": {
+      "Running": true,
+      "Pid": 2006,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-us2b-receiver",
+        "com.docker.compose.service": "trace"
+      }
+    }
+  },
+  {
+    "Id": "9fd0d2f7c91b2f844a4f94889f6e77eec2aff8dce43199726e88f638615716bc",
+    "Name": "/new-api-us2b-receiver-sync",
+    "Image": "sha256:8585b6841a336fdeaa586e755d0783f11f0a7f5477a1b674d9611f537cc41d55",
+    "State": {
+      "Running": true,
+      "Pid": 2007,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-us2b-receiver",
+        "com.docker.compose.service": "sync"
+      }
+    }
+  },
+  {
+    "Id": "98b4b7ddef8fc813fa855493e8ec51749febf4e205d33ef21a1c74f2a6fd1003",
+    "Name": "/new-api-ran-web",
+    "Image": "sha256:74878db17f870f0f8f36e4d12024ed3b97a2b359b65d835a6edb9a8eae1e36c8",
+    "State": {
+      "Running": true,
+      "Pid": 2008,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-ran-web",
+        "com.docker.compose.service": "web"
+      }
+    }
+  },
+  {
+    "Id": "4d09de93b5e30786e12ccf7ab9f99b583ba835c2677b5d9d2b1a84650da73574",
+    "Name": "/new-api-us2b-metrics-native",
+    "Image": "sha256:ddff16f5347567648e5a2f396c416a78e8da468539cb51914f0456e459121271",
+    "State": {
+      "Running": true,
+      "Pid": 2009,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-us2b-metrics",
+        "com.docker.compose.service": "native"
+      }
+    }
+  },
+  {
+    "Id": "73e4c4e8c9805fc645c13682500e09d64c70e9fbc7d97d824c2a7897eba5935c",
+    "Name": "/new-api-us2b-metrics-prometheus",
+    "Image": "sha256:ddff16f5347567648e5a2f396c416a78e8da468539cb51914f0456e459121271",
+    "State": {
+      "Running": true,
+      "Pid": 2010,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-us2b-metrics",
+        "com.docker.compose.service": "prometheus"
+      }
+    }
+  },
+  {
+    "Id": "ad3cea58f91449ed3d07817ee19175485fbb996cfaee49a83c295d40c16be226",
+    "Name": "/new-api-receiver120-edge-1",
+    "Image": "sha256:a3da0f812bd63753f615883aceb6e4da94d4282501b1e02629c88782adbb3b6e",
+    "State": {
+      "Running": true,
+      "Pid": 2011,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-receiver120",
+        "com.docker.compose.service": "edge"
+      }
+    }
+  },
+  {
+    "Id": "80aab757c40bc915336c46d2294a52993eef4eeaf1847e567937a9a56711ca4a",
+    "Name": "/new-api-receiver120-trace-1",
+    "Image": "sha256:9344a455c7f9b2662b7c878c0ea076ed7ff287d67c93e850c92dc0592f085007",
+    "State": {
+      "Running": true,
+      "Pid": 2012,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-receiver120",
+        "com.docker.compose.service": "trace"
+      }
+    }
+  },
+  {
+    "Id": "92b96720d7db41b1bcb0a986d8d1f77ba83e3f4173e25a370ebb5dd8b637e737",
+    "Name": "/new-api-receiver120-sync-1",
+    "Image": "sha256:24cfc977def60ac1c7a209009cb29aa541d4f21e478df7a95cb2a7ee0777c48b",
+    "State": {
+      "Running": true,
+      "Pid": 2013,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-receiver120",
+        "com.docker.compose.service": "sync"
+      }
+    }
+  },
+  {
+    "Id": "a853e4752dd6f4faa55f603bdc5d83fccc5bb4a5243a9030d260608084535a69",
+    "Name": "/cloudflared-llmapi-110",
+    "Image": "sha256:fdf8addf8d16cd6ae68b3a242460cd31316fbcd32ed919418ffa9aa4e8dd6f66",
+    "State": {
+      "Running": true,
+      "Pid": 2014,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-home110-tunnel",
+        "com.docker.compose.service": "cloudflared"
+      }
+    }
+  },
+  {
+    "Id": "4815fcfb4272b943d5516f886f2a249b9dfe762daf3da2f16f23b7d43b57dae4",
+    "Name": "/new-api-ran-ingress110",
+    "Image": "sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3",
+    "State": {
+      "Running": true,
+      "Pid": 2015,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {}
+    }
+  },
+  {
+    "Id": "3e535263dd0b79f0dc3d4c4bf89e807ca933ff0d0b4e385c40faceaafef60dd4",
+    "Name": "/new-api-node-network",
+    "Image": "sha256:9ccafb52baae201a3be85287c62da6d67b095c1e5852ad48c52ec327ef0e7054",
+    "State": {
+      "Running": true,
+      "Pid": 2016,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-node-network",
+        "com.docker.compose.service": "network-exporter"
+      }
+    }
+  },
+  {
+    "Id": "f9058e9cd1376156d50c977fbd74d241af0880531724b81324a387269831025b",
+    "Name": "/new-api-native-metrics-frp",
+    "Image": "sha256:ddff16f5347567648e5a2f396c416a78e8da468539cb51914f0456e459121271",
+    "State": {
+      "Running": true,
+      "Pid": 2017,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {}
+    }
+  },
+  {
+    "Id": "8e903970bbfb9f8951044dfaaa7ef43c8c8c62346de22507c681834438868e72",
+    "Name": "/new-api-ran-prometheus",
+    "Image": "sha256:05cb24104d8e4cf2d42197aeab8487e2a3ed7f91d61f072011a07d22dfc3f5ea",
+    "State": {
+      "Running": true,
+      "Pid": 2018,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-observability",
+        "com.docker.compose.service": "prometheus"
+      }
+    }
+  },
+  {
+    "Id": "fc3f6cc022b3512e5e9dda9c4e110c1a205279040636d90dca4640b025fda263",
+    "Name": "/new-api-ran-grafana",
+    "Image": "sha256:e7ee66004d789c0aa1095fb6e55e6bb1c3d1b6503410aedec58907149e780ebd",
+    "State": {
+      "Running": true,
+      "Pid": 2019,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-observability",
+        "com.docker.compose.service": "grafana"
+      }
+    }
+  },
+  {
+    "Id": "e262801220d86979e8538b0d90d1b24168d973add1049503aa516702485c2f8a",
+    "Name": "/new-api-relay110-edge-1",
+    "Image": "sha256:8b5c063659b2709bafc539539145b3c22b6f83de08d5b0d04aeb55af1a0124f4",
+    "State": {
+      "Running": true,
+      "Pid": 2020,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-relay110",
+        "com.docker.compose.service": "edge"
+      }
+    }
+  },
+  {
+    "Id": "6b18a56fa6976ccd346aff5e26d9f31c4d4918392335981ce2688c011c996743",
+    "Name": "/new-api-relay110-app-1",
+    "Image": "sha256:7adfb03c473807ed997f9f1b1e7d0123b3a662b4546de7cf5f6e9cdbf0c6c9f4",
+    "State": {
+      "Running": true,
+      "Pid": 2021,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-relay110",
+        "com.docker.compose.service": "app"
+      }
+    }
+  },
+  {
+    "Id": "3dc9499de6bfb63d6c85621ece543815a0c14927ad545a21e8dfa0300cacabff",
+    "Name": "/new-api-relay110-postgres-1",
+    "Image": "sha256:91ab0e2f6d282ffbcb7060ef80816fcb6076f5b17cf256d71f5a75efd3e70549",
+    "State": {
+      "Running": true,
+      "Pid": 2022,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-relay110",
+        "com.docker.compose.service": "postgres"
+      }
+    }
+  },
+  {
+    "Id": "d59c68976618965bba01abc2192f93de94fdebeea46c49053c0c8a4a90c9c458",
+    "Name": "/new-api-relay110-redis-1",
+    "Image": "sha256:1fa382b9e9e0f833005f5c8e2a9c0829d49e7b9bc101d9f7c7ff92df5c1904ce",
+    "State": {
+      "Running": true,
+      "Pid": 2023,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-relay110",
+        "com.docker.compose.service": "redis"
+      }
+    }
+  },
+  {
+    "Id": "660fb0f4af270e5e5a24300052203e1a13563277b960ee3aac6fb41b66b790eb",
+    "Name": "/new-api-ran-edge110",
+    "Image": "sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3",
+    "State": {
+      "Running": true,
+      "Pid": 2024,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {}
+    }
+  },
+  {
+    "Id": "03500a9f51d1558c3239938766088f4640eb7b055166fdb035d5a09a56decf6f",
+    "Name": "/unrelated-web",
+    "Image": "sha256:72039104e4c05a1af57a005be1088a1f83900151f650e3f265c2ba216b3eb8a5",
+    "State": {
+      "Running": true,
+      "Pid": 2025,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {}
+    }
+  },
+  {
+    "Id": "61ee1f34851ccce5421faae1965c608e453ce8e1480d3502f7eddc7cfa1c2cbf",
+    "Name": "/new-api-document-pages",
+    "Image": "sha256:db2e66007c99ad9ff072dd1cc664dbb9808a9744e9c5a160efe020fb1f775093",
+    "State": {
+      "Running": true,
+      "Pid": 2026,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-document-pages",
+        "com.docker.compose.service": "document-pages"
+      }
+    }
+  },
+  {
+    "Id": "f706e16887d6e39abeb81cb4363104cef66e95e6ba1e6d619bc197c139330e1f",
+    "Name": "/new-api-ran-postgres",
+    "Image": "sha256:81399277f727691191e172b3277daa18418ba11ed70bed576f82c209df24c185",
+    "State": {
+      "Running": true,
+      "Pid": 2027,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-ran",
+        "com.docker.compose.service": "postgres"
+      }
+    }
+  },
+  {
+    "Id": "ba1dd9c7a678409eb8756afb6accaa17c56cd1a2da5f534346c631bbacff3c97",
+    "Name": "/new-api-ran-redis",
+    "Image": "sha256:39e4b17780b86b6cfa905891d8170dc92850136e7bb18cd076437b35d9c3493d",
+    "State": {
+      "Running": true,
+      "Pid": 2028,
+      "StartedAt": "2026-01-01T00:00:00Z"
+    },
+    "Config": {
+      "Labels": {
+        "com.docker.compose.project": "new-api-ran",
+        "com.docker.compose.service": "redis"
+      }
+    }
+  }
+]

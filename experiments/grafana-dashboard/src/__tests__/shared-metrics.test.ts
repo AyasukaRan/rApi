@@ -151,7 +151,7 @@ describe("shared dashboard metric transport", () => {
     expect(streamMetrics).toHaveBeenCalledTimes(1);
     const input = vi.mocked(streamMetrics).mock.calls[0][0];
     expect(input.queries).toHaveLength(panels.flatMap((panel) => panel.targets).length);
-    expect(input.queries.filter((query) => query.instant)).toHaveLength(30);
+    expect(input.queries.filter((query) => query.instant)).toHaveLength(32);
     expect(input.rolling).toBe(true);
     expect(queryMetrics).not.toHaveBeenCalled();
   });
@@ -301,9 +301,15 @@ describe("shared dashboard metric transport", () => {
     expect(streamMetrics).toHaveBeenCalledTimes(1);
   });
 
-  it("batches fixed historical queries without starting a live stream", async () => {
+  it("batches fixed historical panels into one completed stream", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    vi.mocked(queryMetrics).mockImplementation(async (input) => snapshot(input));
+    vi.mocked(streamMetrics).mockImplementation(async (input, signal, onEvent) => {
+      onEvent({ event: "snapshot", id: "1", data: JSON.stringify(snapshot(input)) });
+      if (!signal.aborted)
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+    });
     const transport = new SharedMetrics();
     const complete = vi.fn();
     // Native SceneQueryRunner schedules each panel's time-range change in its own task.
@@ -314,11 +320,11 @@ describe("shared dashboard metric transport", () => {
     }
     await vi.advanceTimersByTimeAsync(1);
     expect(complete).toHaveBeenCalledTimes(4);
-    expect(queryMetrics).toHaveBeenCalledTimes(1);
-    expect(streamMetrics).not.toHaveBeenCalled();
+    expect(queryMetrics).not.toHaveBeenCalled();
+    expect(streamMetrics).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["ready", "unavailable"] as const)(
+  it.each(["ready", "unavailable", "progressive"] as const)(
     "finishes a fixed history subscription when preparation becomes %s",
     async (state) => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
@@ -335,7 +341,9 @@ describe("shared dashboard metric transport", () => {
       let update: Parameters<typeof streamMetrics>[2] | undefined;
       vi.mocked(streamMetrics).mockImplementation(async (input, signal, onEvent) => {
         update = onEvent;
-        onEvent({ event: "snapshot", id: "1", data: JSON.stringify(pending(input)) });
+        const initial = pending(input);
+        if (state === "progressive") initial.coverage[0].reason = "dashboard_source_preparing";
+        onEvent({ event: "snapshot", id: "1", data: JSON.stringify(initial) });
         await new Promise<void>((resolve) =>
           signal.addEventListener("abort", () => resolve(), { once: true }),
         );
@@ -355,12 +363,24 @@ describe("shared dashboard metric transport", () => {
       await vi.advanceTimersByTimeAsync(5000);
       const result = snapshot(input);
       result.coverage[0].reason =
-        state === "ready" ? "monitoring_history_snapshot" : "monitoring_source_unavailable";
-      result.coverage[0].status = state === "ready" ? "ok" : "unavailable";
-      result.series[0].points[0].value = state === "ready" ? 7 : null;
-      update!({ event: "update", id: "2", data: JSON.stringify(result) });
+        state !== "unavailable" ? "monitoring_history_snapshot" : "monitoring_source_unavailable";
+      result.coverage[0].status = state !== "unavailable" ? "ok" : "unavailable";
+      result.series[0].points[0].value = state !== "unavailable" ? 7 : null;
+      if (state === "progressive") {
+        update!({ event: "update", id: "2", data: JSON.stringify({ ...result, complete: false }) });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(complete).not.toHaveBeenCalled();
+        expect(signal.aborted).toBe(false);
+      }
+      update!({
+        event: "update",
+        id: state === "progressive" ? "3" : "2",
+        data: JSON.stringify({ ...result, complete: true }),
+      });
       await vi.advanceTimersByTimeAsync(0);
-      expect(values.at(-1)?.batch?.series[0].points[0].value).toBe(state === "ready" ? 7 : null);
+      expect(values.at(-1)?.batch?.series[0].points[0].value).toBe(
+        state !== "unavailable" ? 7 : null,
+      );
       expect(
         values.every(
           (value) =>
@@ -370,7 +390,64 @@ describe("shared dashboard metric transport", () => {
       expect(complete).toHaveBeenCalledTimes(1);
       expect(signal.aborted).toBe(true);
       await vi.advanceTimersByTimeAsync(300000);
-      expect(queryMetrics).toHaveBeenCalledTimes(1);
+      expect(queryMetrics).not.toHaveBeenCalled();
+      expect(streamMetrics).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["empty", "failure", "limit"] as const)(
+    "finishes a progressive stream with %s",
+    async (outcome) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      let finish!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      vi.mocked(streamMetrics).mockImplementation(async (input, _signal, onEvent) => {
+        const partial = snapshot(input);
+        onEvent({
+          event: "snapshot",
+          id: "1",
+          data: JSON.stringify({ ...partial, complete: false }),
+        });
+        await ready;
+        if (outcome !== "empty")
+          onEvent({
+            event: "error",
+            id: "2",
+            data: outcome === "limit" ? '{"code":"dashboard_query_limit"}' : "{}",
+          });
+        else
+          onEvent({
+            event: "update",
+            id: "2",
+            data: JSON.stringify({
+              ...partial,
+              series: [],
+              removed_series: partial.series.map(({ points: _points, ...identity }) => identity),
+              complete: true,
+            }),
+          });
+      });
+      const next = vi.fn(),
+        complete = vi.fn(),
+        error = vi.fn();
+      subscriptions.push(
+        new SharedMetrics()
+          .observe(request, outcome === "limit")
+          .subscribe({ next, complete, error }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(complete).not.toHaveBeenCalled();
+      finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(complete).toHaveBeenCalledTimes(outcome === "empty" ? 1 : 0);
+      expect(error).toHaveBeenCalledTimes(outcome !== "empty" ? 1 : 0);
+      expect(vi.mocked(streamMetrics).mock.calls[0][1].aborted).toBe(true);
+      if (outcome === "empty") expect(next.mock.calls.at(-1)?.[0].batch.series).toEqual([]);
+      if (outcome === "limit") await vi.advanceTimersByTimeAsync(60000);
+      expect(queryMetrics).not.toHaveBeenCalled();
       expect(streamMetrics).toHaveBeenCalledTimes(1);
     },
   );
@@ -401,7 +478,7 @@ describe("shared dashboard metric transport", () => {
     expect(vi.mocked(streamMetrics).mock.calls[0][1].aborted).toBe(true);
     expect(error).toHaveBeenCalledTimes(stop === "timeout" ? 1 : 0);
     await vi.advanceTimersByTimeAsync(300000);
-    expect(queryMetrics).toHaveBeenCalledTimes(1);
+    expect(queryMetrics).not.toHaveBeenCalled();
     expect(streamMetrics).toHaveBeenCalledTimes(1);
   });
 
@@ -411,9 +488,17 @@ describe("shared dashboard metric transport", () => {
       signal: AbortSignal;
       resolve(batch: MetricBatch): void;
     }> = [];
-    vi.mocked(queryMetrics).mockImplementation(
-      (input, signal) => new Promise((resolve) => pending.push({ input, signal, resolve })),
-    );
+    vi.mocked(streamMetrics).mockImplementation(async (input, signal, onEvent) => {
+      pending.push({
+        input,
+        signal,
+        resolve: (batch) => onEvent({ event: "snapshot", id: "1", data: JSON.stringify(batch) }),
+      });
+      if (!signal.aborted)
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+    });
     const transport = new SharedMetrics();
     const first = vi.fn();
     const second = vi.fn();
@@ -487,12 +572,112 @@ describe("shared dashboard metric transport", () => {
     expect(values.at(-1)?.error).toBeUndefined();
   });
 
-  it("stops reconnecting after permission loss", async () => {
-    const denied = Object.assign(new Error("Forbidden"), { status: 403 });
-    vi.mocked(streamMetrics).mockRejectedValue(denied);
+  it("reports an explicit first-frame failure even when the snapshot could not be encoded", async () => {
+    vi.useFakeTimers();
+    vi.mocked(streamMetrics).mockImplementation(async (_input, _signal, onEvent) => {
+      onEvent({ event: "error", id: "1", data: '{"code":"dashboard_query_unavailable"}' });
+    });
     const error = vi.fn();
-    subscriptions.push(new SharedMetrics().observe(request, true).subscribe({ error }));
-    await vi.waitFor(() => expect(error).toHaveBeenCalledWith(denied));
-    expect(streamMetrics).toHaveBeenCalledTimes(1);
+    subscriptions.push(new SharedMetrics().observe(request, false).subscribe({ error }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(error).toHaveBeenCalledWith(new Error("Metric stream failed"));
   });
+
+  it("backs off when every connection ends right after its progressive snapshot and first delta", async () => {
+    vi.useFakeTimers();
+    vi.mocked(streamMetrics).mockImplementation(async (input, _signal, onEvent) => {
+      const data = JSON.stringify({ ...snapshot(input), complete: false });
+      onEvent({ event: "snapshot", id: "1", data });
+      onEvent({ event: "update", id: "2", data });
+    });
+    const values: MetricUpdate[] = [];
+    subscriptions.push(
+      new SharedMetrics().observe(request, true).subscribe((value) => values.push(value)),
+    );
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(streamMetrics).toHaveBeenCalledTimes(2);
+    expect(values.at(-1)?.error?.message).toBe("Metric stream disconnected");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(streamMetrics).toHaveBeenCalledTimes(3);
+  });
+
+  it("renews a healthy live stream without flashing errors but reports a stalled replacement", async () => {
+    vi.useFakeTimers();
+    let resume: (() => void) | undefined;
+    vi.mocked(streamMetrics)
+      .mockImplementationOnce(async (input, _signal, onEvent) => {
+        onEvent({ event: "snapshot", id: "1", data: JSON.stringify(snapshot(input)) });
+        onEvent({ event: "heartbeat", id: "2", data: "{}" });
+      })
+      .mockImplementation(async (input, signal, onEvent) => {
+        resume = () =>
+          onEvent({ event: "snapshot", id: "1", data: JSON.stringify(snapshot(input)) });
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+      });
+    const values: MetricUpdate[] = [];
+    subscriptions.push(
+      new SharedMetrics().observe(request, true).subscribe((value) => values.push(value)),
+    );
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(streamMetrics).toHaveBeenCalledTimes(2);
+    expect(values).toHaveLength(1);
+    expect(values[0].error).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(values.at(-1)?.error?.message).toBe("Metric stream disconnected");
+    expect(values.at(-1)?.batch).toEqual(values[0].batch);
+    resume!();
+    expect(values.at(-1)?.error).toBeUndefined();
+  });
+
+  it("keeps one subscription through repeated transient refresh failures and resumes with a new snapshot", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.setSystemTime(100000);
+    vi.mocked(streamMetrics)
+      .mockRejectedValueOnce(new Error("Please try again later."))
+      .mockRejectedValueOnce(new Error("Please try again later."))
+      .mockRejectedValueOnce(new Error("Please try again later."))
+      .mockImplementation(async (input, signal, onEvent) => {
+        onEvent({ event: "snapshot", id: "1", data: JSON.stringify(snapshot(input)) });
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+      });
+    const updates = vi.fn();
+    const error = vi.fn();
+    const subscription = new SharedMetrics()
+      .observe(request, true)
+      .subscribe({ next: updates, error });
+    subscriptions.push(subscription);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(streamMetrics).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(streamMetrics).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(streamMetrics).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(streamMetrics).toHaveBeenCalledTimes(4);
+    expect(error).not.toHaveBeenCalled();
+    expect(subscription.closed).toBe(false);
+    expect(updates.mock.calls.at(-1)?.[0].batch?.series[0].points[0].value).toBe(3);
+    expect(queryMetrics).not.toHaveBeenCalled();
+    subscription.unsubscribe();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.mocked(streamMetrics).mock.calls[3][1].aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(streamMetrics).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([401, 403])(
+    "stops reconnecting after terminal authorization failure %i",
+    async (status) => {
+      const denied = Object.assign(new Error("Denied"), { status });
+      vi.mocked(streamMetrics).mockRejectedValue(denied);
+      const error = vi.fn();
+      subscriptions.push(new SharedMetrics().observe(request, true).subscribe({ error }));
+      await vi.waitFor(() => expect(error).toHaveBeenCalledWith(denied));
+      expect(streamMetrics).toHaveBeenCalledTimes(1);
+    },
+  );
 });

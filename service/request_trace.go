@@ -619,24 +619,36 @@ func (job *traceWriteJob) close() {
 	}
 }
 
+func (leg *traceLeg) materializeSource() {
+	if leg.source == nil {
+		return
+	}
+	if leg.buffer != nil {
+		if err := copyIntoTraceSink(leg.buffer, leg.source); err != nil {
+			leg.buffer.failed = true
+		}
+	} else {
+		if err := copyIntoTraceSink(leg.object, leg.source); err != nil {
+			leg.object.overflow = true
+		}
+	}
+	_ = leg.source.Close()
+	leg.source = nil
+	leg.sourceMemory.release()
+}
+
 func (job *traceWriteJob) persist() {
+	if common.AppComponent == common.ComponentGateway {
+		for _, leg := range job.legs {
+			leg.materializeSource()
+		}
+		job.handoff()
+		return
+	}
 	records := make([]*model.RequestTrace, 0, len(job.legs))
 	redactor := requestTraceCollector{secrets: job.secrets}
 	for _, leg := range job.legs {
-		if leg.source != nil {
-			if leg.buffer != nil {
-				if err := copyIntoTraceSink(leg.buffer, leg.source); err != nil {
-					leg.buffer.failed = true
-				}
-			} else {
-				if err := copyIntoTraceSink(leg.object, leg.source); err != nil {
-					leg.object.overflow = true
-				}
-			}
-			_ = leg.source.Close()
-			leg.source = nil
-			leg.sourceMemory.release()
-		}
+		leg.materializeSource()
 		var conversationBody string
 		conversation := leg.record.Direction == model.TraceDirectionClientRequest && model.IsConversationTrace(leg.record.Format, leg.record.Url)
 		if b := leg.buffer; b != nil {
@@ -764,8 +776,9 @@ func (q *traceWriteQueue) release(size int) {
 	}
 }
 
-// DrainRequestTraces stops admitting work after the HTTP shutdown. A stalled
-// database can consume only the time left in the server's shutdown deadline.
+// DrainRequestTraces stops admitting work after HTTP shutdown and waits for
+// accepted captures. Split shutdown waits without a deadline; all retains its
+// existing deadline. A timed-out caller can resume waiting without losing jobs.
 func DrainRequestTraces(ctx context.Context) error {
 	if err := requestTraceWrites.drain(ctx); err != nil {
 		return err
@@ -1012,18 +1025,30 @@ const requestTraceCleanupInterval = time.Hour
 // engines usage-log cleanup only runs when an administrator triggers it, and a
 // trace is orders of magnitude larger than the log row it belongs to.
 func StartRequestTraceCleanup() {
+	StartRequestTraceCleanupContext(context.Background())
+}
+
+func StartRequestTraceCleanupContext(ctx context.Context) {
+	if common.SatelliteReceiverOnly || !common.ComponentEnabled(common.ComponentTrace) {
+		return
+	}
 	if common.IsSatellite() {
 		// Satellite expiry uses the bounded background delivery-buffer worker.
 		return
 	}
-	go func() {
+	startComponentWorker(func() {
 		cleanupExpiredRequestTraces()
 		ticker := time.NewTicker(requestTraceCleanupInterval)
 		defer ticker.Stop()
-		for range ticker.C {
-			cleanupExpiredRequestTraces()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				cleanupExpiredRequestTraces()
+			}
 		}
-	}()
+	})
 }
 
 func cleanupExpiredRequestTraces() {

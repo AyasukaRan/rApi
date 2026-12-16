@@ -29,14 +29,27 @@ export const perfMetricsQueryKeys = {
   details: ['perf-metrics'] as const,
 }
 
+export type GatewayCalendarPeriod = {
+  preset: 'today' | 'yesterday' | '7d'
+  start_timestamp: number
+  end_timestamp: number
+}
+
 export async function getDashboardPerfMetricsSummary(
-  hours = 24,
+  period: number | GatewayCalendarPeriod = 24,
   signal?: AbortSignal
 ): Promise<PerfSummaryAllData> {
+  const range =
+    typeof period === 'number'
+      ? { hours: period }
+      : {
+          start_timestamp: period.start_timestamp,
+          end_timestamp: period.end_timestamp,
+        }
   const res = await api.get<PerfSummaryAllData>(
     '/api/data/perf-metrics/summary',
     {
-      params: { hours, diagnostics: true },
+      params: { ...range, diagnostics: true },
       signal,
       disableDuplicate: true,
     }

@@ -121,13 +121,24 @@ func SyncTopicLoadFailed(topic string, err error) {
 // 3 seconds reloads each registered topic that has a newer sync task and
 // writes this node's registry row at once. Call it after the startup loads.
 func StartNodeSync() {
+	StartNodeSyncContext(context.Background())
+}
+
+func StartNodeSyncContext(ctx context.Context) {
 	applyStartupSyncRevisions()
+	componentWorkers.Add(1)
 	gopool.Go(func() {
+		defer componentWorkers.Done()
 		ticker := time.NewTicker(nodeSyncInterval)
 		defer ticker.Stop()
-		for range ticker.C {
-			if syncNodeTopics(context.Background()) {
-				reportSystemInstanceWithLog()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if syncNodeTopics(ctx) {
+					reportSystemInstanceWithLog()
+				}
 			}
 		}
 	})

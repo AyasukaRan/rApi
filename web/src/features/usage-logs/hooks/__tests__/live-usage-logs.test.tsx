@@ -212,15 +212,19 @@ test('receives live statistics without changing the rows being read', async () =
   await live.emit('ready', {})
   live.read(true)
   await live.emit('logs', { items: [entry(2)], cursor: 'next' })
-  await live.emit('stats', { quota: 120, rpm: 8, tpm: 240, live_total: 2 })
-
-  expect(live.result.current.connected).toBe(true)
-  expect(live.result.current.view?.stats).toEqual({
+  const stats = {
     quota: 120,
     rpm: 8,
     tpm: 240,
+    input_tpm: 32,
+    output_tpm: 8,
+    cache_tpm: 200,
     live_total: 2,
-  })
+  }
+  await live.emit('stats', stats)
+
+  expect(live.result.current.connected).toBe(true)
+  expect(live.result.current.view?.stats).toEqual(stats)
   expect(live.result.current.view?.items.map((row) => row.id)).toEqual([1])
   expect(live.result.current.view?.pending).toBe(1)
   expect(live.refetch).not.toHaveBeenCalled()

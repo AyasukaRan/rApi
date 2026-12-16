@@ -1662,6 +1662,54 @@ func TestSatelliteTracePriorityDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			assert.Empty(t, pending)
 			t.Setenv("SATELLITE_ROLE", "satellite")
+			t.Run("independent batches preserve error and explicit low cache priority", func(t *testing.T) {
+				cases := []struct {
+					name   string
+					prompt int
+					other  string
+					status int
+				}{
+					{"not-reported", 12000, `{"cache_ratio":0.01}`, 200},
+					{"at-half", 8192, `{"cache_tokens":4096}`, 200},
+					{"small", 8191, `{"cache_tokens":0}`, 200},
+					{"estimated", 12000, `{"cache_tokens":0,"usage_estimate_scope":"received_output"}`, 200},
+					{"local", 12000, `{"cache_tokens":0,"admin_info":{"local_count_tokens":true}}`, 200},
+					{"low", 8192, `{"cache_tokens":4095}`, 200},
+					{"explicit-zero", 4000, `{"cache_tokens":0,"input_tokens_total":8192}`, 200},
+					{"anthropic", 6000, `{"cache_tokens":3000,"usage_semantic":"anthropic"}`, 200},
+					{"failed-first", 8192, `{"cache_tokens":0}`, 503},
+				}
+				var legs []*RequestTrace
+				for _, tc := range cases {
+					legs = append(legs, &RequestTrace{TraceId: tc.name, RequestId: tc.name, CreatedAt: 106, Status: tc.status, Body: "trace"})
+					require.NoError(t, db.Create(&Log{RequestId: tc.name, Type: LogTypeConsume, PromptTokens: tc.prompt, Other: tc.other}).Error)
+				}
+				require.NoError(t, SaveRequestTraces(legs))
+				first, err := PendingSatelliteTraceBatch(ctx, 1, false, nil)
+				require.NoError(t, err)
+				require.Len(t, first, 1)
+				assert.Equal(t, strconv.Itoa(legs[8].Id), first[0].SourceID)
+				second, err := PendingSatelliteTraceBatch(ctx, 1, false, []int64{first[0].ID})
+				require.NoError(t, err)
+				require.Len(t, second, 1)
+				assert.Equal(t, strconv.Itoa(legs[5].Id), second[0].SourceID)
+				inFlight := []int64{first[0].ID, second[0].ID}
+				next, err := PendingSatelliteTraceBatch(ctx, 4<<20, false, inFlight)
+				require.NoError(t, err)
+				require.Len(t, next, len(legs)-2)
+				for i, index := range []int{6, 7, 0, 1, 2, 3, 4} {
+					assert.Equal(t, strconv.Itoa(legs[index].Id), next[i].SourceID)
+					inFlight = append(inFlight, next[i].ID)
+				}
+				waiting, err := PendingSatelliteTraceBatch(ctx, 4<<20, true, inFlight)
+				require.NoError(t, err)
+				assert.Empty(t, waiting, "FIFO also excludes all unconfirmed batches")
+				require.NoError(t, AcknowledgeSatelliteLogEvents(ctx, inFlight[1:]))
+				retry, err := PendingSatelliteTraceBatch(ctx, 4<<20, true, nil)
+				require.NoError(t, err)
+				assert.Equal(t, first, retry, "only confirmed batches leave the outbox")
+				require.NoError(t, AcknowledgeSatelliteLogEvents(ctx, inFlight[:1]))
+			})
 			// A damaged historical manifest cannot make optional priority
 			// classification stop all durable trace delivery.
 			corrupt := &RequestTrace{TraceId: "corrupt-manifest", Seq: 0, CreatedAt: 106, Status: 500, BodyEncoding: requestTraceChunksEncoding, Body: "{"}
@@ -1717,6 +1765,19 @@ func TestSatelliteTracePriorityDatabaseMatrix(t *testing.T) {
 				assert.Equal(t, strconv.Itoa(files[0].Id), selected[0].SourceID)
 				assert.Equal(t, strconv.Itoa(files[1].Id), selected[1].SourceID)
 				assert.Equal(t, strconv.Itoa(previews[0].Id), selected[2].SourceID)
+				inFlight := []int64{selected[0].ID, selected[1].ID, selected[2].ID}
+				for len(inFlight) < 5*128 {
+					inFlight = append(inFlight, int64(10000+len(inFlight)))
+				}
+				for _, fifo := range []bool{false, true} {
+					rest, err := PendingSatelliteTraceBatch(ctx, 4<<20, fifo, inFlight)
+					require.NoError(t, err)
+					require.Len(t, rest, 2)
+					assert.Equal(t, strconv.Itoa(previews[1].Id), rest[0].SourceID)
+					assert.Equal(t, strconv.Itoa(previews[2].Id), rest[1].SourceID)
+				}
+				_, err = PendingSatelliteTraceBatch(ctx, 4<<20, false, append(inFlight, 100000))
+				require.Error(t, err)
 				var normalRow SatelliteLogOutbox
 				require.NoError(t, db.Where("kind = ? AND source_id = ?", "trace", strconv.Itoa(files[1].Id)).First(&normalRow).Error)
 				assert.NotEqual(t, 1, normalRow.Priority, "file-backed delivery is not an error classification")
@@ -1806,6 +1867,7 @@ func TestSatelliteTracePriorityDatabaseMatrix(t *testing.T) {
 }
 
 func TestSatelliteAcknowledgementCleanupDatabaseMatrix(t *testing.T) {
+	t.Setenv("SATELLITE_CONSUME_LOG_RETENTION_HOURS", "0")
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			db := useSystemTaskMatrixDB(t, dialect)
@@ -2140,6 +2202,147 @@ func TestSatelliteAcknowledgementCleanupDatabaseMatrix(t *testing.T) {
 	}
 }
 
+func TestSatelliteConsumeLogRetentionDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useSystemTaskMatrixDB(t, dialect)
+			previousLogDB, previousKind := LOG_DB, common.LogDatabaseType()
+			LOG_DB = db
+			common.SetLogDatabaseType(common.DatabaseType(dialect))
+			t.Setenv("SATELLITE_ROLE", "satellite")
+			t.Setenv("SATELLITE_NODE_ID", "retention-us2b")
+			t.Cleanup(func() {
+				assert.NoError(t, db.Migrator().DropTable(&SatelliteLogOutbox{}, &SatelliteLogReceipt{}, &Log{}, &RequestTrace{}, &RequestTracePayloadChunk{}))
+				LOG_DB = previousLogDB
+				common.SetLogDatabaseType(previousKind)
+			})
+			require.NoError(t, db.AutoMigrate(&Log{}, &RequestTrace{}, &RequestTracePayloadChunk{}))
+			prepareSatelliteLogResultFilter(t, db)
+			require.NoError(t, MigrateSatelliteLogSync())
+
+			t.Run("ack_age_recovery_and_trace", func(t *testing.T) {
+				t.Setenv("SATELLITE_CONSUME_LOG_RETENTION_HOURS", "24")
+				now := time.Now().Unix()
+				logs := []Log{
+					{RequestId: "recent", Type: LogTypeConsume, CreatedAt: now, DailyQuotaRecorded: true},
+					{RequestId: "within-day", Type: LogTypeConsume, CreatedAt: now - 23*3600, DailyQuotaRecorded: true},
+					{RequestId: "full-day", Type: LogTypeConsume, CreatedAt: now - 24*3600, DailyQuotaRecorded: true},
+					{RequestId: "older", Type: LogTypeConsume, CreatedAt: now - 25*3600, DailyQuotaRecorded: true},
+					{RequestId: "unacknowledged", Type: LogTypeConsume, CreatedAt: now - 48*3600, DailyQuotaRecorded: true},
+					{RequestId: "recovery", Type: LogTypeConsume, UserId: 88, Quota: 10, CreatedAt: now - 48*3600, DailyQuotaStartedAt: now - 48*3600},
+					{RequestId: "recent-error", Type: LogTypeError, CreatedAt: now},
+					{RequestId: "old-error", Type: LogTypeError, CreatedAt: now - 25*3600},
+				}
+				for i := range logs {
+					require.NoError(t, createSatelliteLog(&logs[i]))
+				}
+				trace := &RequestTrace{TraceId: "retention-trace", RequestId: "recent", CreatedAt: now, Status: 200, Body: "trace body has its own lifetime"}
+				require.NoError(t, createSatelliteTraces([]*RequestTrace{trace}))
+				var outbox []SatelliteLogOutbox
+				require.NoError(t, db.Select("id, kind, source_id").Find(&outbox).Error)
+				ids := make([]int64, 0, len(outbox))
+				for _, event := range outbox {
+					if event.Kind != "log" || event.SourceID != strconv.Itoa(logs[4].Id) {
+						ids = append(ids, event.ID)
+					}
+				}
+				require.NoError(t, AcknowledgeSatelliteLogEvents(t.Context(), ids))
+				_, deleted, err := CleanupAcknowledgedSatelliteLogs(t.Context(), "")
+				require.NoError(t, err)
+				assert.Equal(t, 3, deleted)
+				var remaining []string
+				require.NoError(t, db.Model(&Log{}).Pluck("request_id", &remaining).Error)
+				assert.ElementsMatch(t, []string{"recent", "within-day", "unacknowledged", "recovery", "recent-error"}, remaining)
+				var count int64
+				require.NoError(t, db.Model(&SatelliteLogReceipt{}).Where("kind = ?", satelliteLocalLogCleanupKind).Count(&count).Error)
+				assert.EqualValues(t, 4, count, "retained acknowledged logs keep their cleanup receipts")
+				require.NoError(t, db.Model(&SatelliteLogOutbox{}).Where("kind = ? AND source_id = ?", "log", strconv.Itoa(logs[4].Id)).Count(&count).Error)
+				assert.EqualValues(t, 1, count, "age does not acknowledge delivery")
+				require.NoError(t, db.Model(&RequestTrace{}).Where("id = ?", trace.Id).Count(&count).Error)
+				assert.Zero(t, count, "consume retention does not retain an acknowledged successful trace body")
+			})
+
+			for _, config := range []struct {
+				name, value       string
+				invalid, retained bool
+			}{
+				{"default", "", false, false},
+				{"disabled", "0", false, false},
+				{"day", "24", false, true},
+				{"maximum", "8760", false, true},
+				{"negative", "-1", true, true},
+				{"too-large", "8761", true, true},
+				{"malformed", "not-hours", true, true},
+				{"overflow", "18446744073709551616", true, true},
+			} {
+				t.Run("configuration/"+config.name, func(t *testing.T) {
+					for _, table := range []any{&SatelliteLogOutbox{}, &SatelliteLogReceipt{}, &Log{}} {
+						require.NoError(t, db.Where("1 = 1").Delete(table).Error)
+					}
+					t.Setenv("SATELLITE_CONSUME_LOG_RETENTION_HOURS", config.value)
+					log := Log{RequestId: "configured", Type: LogTypeConsume, CreatedAt: time.Now().Unix() + 3600, DailyQuotaRecorded: true}
+					require.NoError(t, createSatelliteLog(&log))
+					var event SatelliteLogOutbox
+					require.NoError(t, db.Where("kind = ? AND source_id = ?", "log", strconv.Itoa(log.Id)).First(&event).Error)
+					require.NoError(t, AcknowledgeSatelliteLogEvents(t.Context(), []int64{event.ID}))
+					_, deleted, err := CleanupAcknowledgedSatelliteLogs(t.Context(), "")
+					if config.invalid {
+						require.ErrorContains(t, err, "invalid satellite consume log retention hours")
+					} else {
+						require.NoError(t, err)
+					}
+					var count int64
+					require.NoError(t, db.Model(&Log{}).Where("id = ?", log.Id).Count(&count).Error)
+					if config.retained {
+						assert.Zero(t, deleted)
+						assert.EqualValues(t, 1, count)
+					} else {
+						assert.Equal(t, 1, deleted)
+						assert.Zero(t, count, "zero preserves existing ACK cleanup, including future timestamps")
+					}
+				})
+			}
+
+			for _, originalType := range []int{LogTypeConsume, LogTypeError} {
+				t.Run("transaction-recheck/"+strconv.Itoa(originalType), func(t *testing.T) {
+					for _, table := range []any{&SatelliteLogOutbox{}, &SatelliteLogReceipt{}, &Log{}} {
+						require.NoError(t, db.Where("1 = 1").Delete(table).Error)
+					}
+					t.Setenv("SATELLITE_CONSUME_LOG_RETENTION_HOURS", "24")
+					now := time.Now().Unix()
+					log := Log{RequestId: "recheck", Type: originalType, CreatedAt: now - 48*3600, DailyQuotaRecorded: true}
+					require.NoError(t, createSatelliteLog(&log))
+					var event SatelliteLogOutbox
+					require.NoError(t, db.Where("kind = ? AND source_id = ?", "log", strconv.Itoa(log.Id)).First(&event).Error)
+					require.NoError(t, AcknowledgeSatelliteLogEvents(t.Context(), []int64{event.ID}))
+					changed := false
+					const callback = "test:consume-retention-recheck"
+					require.NoError(t, db.Callback().Delete().Before("gorm:delete").Register(callback, func(tx *gorm.DB) {
+						if tx.Statement.Table != db.NamingStrategy.TableName("logs") {
+							return
+						}
+						changed = true
+						tx.AddError(tx.Session(&gorm.Session{NewDB: true}).Model(&Log{}).Where("id = ?", log.Id).
+							Updates(map[string]any{"type": LogTypeConsume, "created_at": now}).Error)
+					}))
+					t.Cleanup(func() { _ = db.Callback().Delete().Remove(callback) })
+					_, deleted, err := CleanupAcknowledgedSatelliteLogs(t.Context(), "")
+					require.NoError(t, db.Callback().Delete().Remove(callback))
+					require.NoError(t, err)
+					assert.True(t, changed)
+					assert.Zero(t, deleted)
+					require.NoError(t, db.First(&log, log.Id).Error)
+					assert.Equal(t, LogTypeConsume, log.Type)
+					assert.Equal(t, now, log.CreatedAt)
+					var count int64
+					require.NoError(t, db.Model(&SatelliteLogReceipt{}).Where("kind = ? AND target_id = ?", satelliteLocalLogCleanupKind, log.Id).Count(&count).Error)
+					assert.EqualValues(t, 1, count, "a protected row must retain its later cleanup receipt")
+				})
+			}
+		})
+	}
+}
+
 func TestSatelliteConsumeLoggingDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
@@ -2299,9 +2502,29 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 			}
 			t.Setenv("SATELLITE_ROLE", "satellite")
 			require.NoError(t, db.Create(&SatelliteReplicaState{ID: "primary", ConsumeLogsEnabled: true, ConsumeLogsSince: 1234}).Error)
+			previousComponent := common.AppComponent
+			common.AppComponent = common.ComponentSync
+			t.Cleanup(func() { common.AppComponent = previousComponent })
+			notificationFailure := errors.New("fixture: notification write failed")
+			require.NoError(t, db.Callback().Create().Before("gorm:create").Register("fixture:config_notification", func(tx *gorm.DB) {
+				if _, isTask := tx.Statement.Dest.(*SystemTask); isTask {
+					tx.AddError(notificationFailure)
+				}
+			}))
+			_, err = ApplySatelliteConfig(ctx, snapshot)
+			require.ErrorIs(t, err, notificationFailure)
+			require.NoError(t, db.Callback().Create().Remove("fixture:config_notification"))
+			var recipientUsers int64
+			require.NoError(t, db.Model(&User{}).Count(&recipientUsers).Error)
+			assert.Zero(t, recipientUsers, "configuration and cross-process notifications must commit together")
 			changed, err := ApplySatelliteConfig(ctx, snapshot)
 			require.NoError(t, err)
 			assert.True(t, changed)
+			revisions, err := GetLatestSyncRevisions()
+			require.NoError(t, err)
+			for _, topic := range []string{SyncTopicOptions, SyncTopicChannels, SyncTopicAuthz, SyncTopicPlugins, SyncTopicOAuthProviders, SyncTopicModels, SyncTopicSubscriptionPlans} {
+				assert.Positive(t, revisions[topic], "the gateway must reload %s after a config worker commits", topic)
+			}
 			var gotUser User
 			require.NoError(t, db.First(&gotUser, user.Id).Error)
 			assert.Empty(t, gotUser.Password)
@@ -2339,6 +2562,10 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 			changed, err = ApplySatelliteConfig(ctx, snapshot)
 			require.NoError(t, err)
 			assert.False(t, changed)
+			replayedRevisions, err := GetLatestSyncRevisions()
+			require.NoError(t, err)
+			assert.Equal(t, revisions, replayedRevisions, "snapshot replay must not trigger repeated full cache reloads")
+			common.AppComponent = previousComponent
 			var localCollection SatelliteReplicaState
 			require.NoError(t, db.First(&localCollection, "id = ?", "primary").Error)
 			assert.True(t, localCollection.ConsumeLogsEnabled)

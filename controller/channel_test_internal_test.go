@@ -154,9 +154,9 @@ func TestChannelTestLogsAreSeparatedFromUsage(t *testing.T) {
 				params  string
 				stat    model.Stat
 			}{
-				{name: "usage_stat", handler: GetLogsStat, stat: model.Stat{Quota: 10000, Rpm: 4, Tpm: 114}},
-				{name: "test_stat", handler: GetLogsStat, params: "&source=test", stat: model.Stat{Quota: 1400, Rpm: 2, Tpm: 154}},
-				{name: "self_stat_cannot_select_test", handler: GetLogsSelfStat, params: "&source=test", stat: model.Stat{Quota: 10000, Rpm: 4, Tpm: 114}},
+				{name: "usage_stat", handler: GetLogsStat, stat: model.Stat{Quota: 10000, Rpm: 4, Tpm: 114, InputTpm: 100, OutputTpm: 14}},
+				{name: "test_stat", handler: GetLogsStat, params: "&source=test", stat: model.Stat{Quota: 1400, Rpm: 2, Tpm: 154, InputTpm: 140, OutputTpm: 14}},
+				{name: "self_stat_cannot_select_test", handler: GetLogsSelfStat, params: "&source=test", stat: model.Stat{Quota: 10000, Rpm: 4, Tpm: 114, InputTpm: 100, OutputTpm: 14}},
 			} {
 				t.Run(test.name, func(t *testing.T) {
 					recorder := httptest.NewRecorder()

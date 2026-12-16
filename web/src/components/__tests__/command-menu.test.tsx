@@ -43,6 +43,7 @@ const adminEntries = [
   'Users',
 ]
 const superAdminEntries = [
+  'Release operations',
   'System Info',
   'Plugins',
   'Request processing',

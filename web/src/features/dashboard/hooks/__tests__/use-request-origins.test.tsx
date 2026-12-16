@@ -743,6 +743,26 @@ test('concurrent requests in one aggregated route receive distinct single-reques
   ).toBe(3)
 })
 
+test('requests sharing one Host retain distinct processor identities and pulse keys', async () => {
+  const view = await liveOrigins()
+  const batch = routedRequests(2)
+  const routes = ['ran-us2', 'ran-us2b'].map((node_id) => ({
+    ...batch.extra.routes[0],
+    node_id,
+    count: 1,
+  }))
+  await view.emit('shared-host', batch.points, { ...batch.extra, routes })
+  expect(view.result.current.pulses).toHaveLength(2)
+  expect(view.result.current.pulses.map((pulse) => pulse.node_id)).toEqual([
+    'ran-us2',
+    'ran-us2b',
+  ])
+  expect(
+    new Set(view.result.current.pulses.map((pulse) => pulse.pulse_id)).size
+  ).toBe(2)
+  expect(view.result.current.pulses.map((pulse) => pulse.lane)).toEqual([0, 0])
+})
+
 test('concurrent requests keep their lanes when later batches arrive and earlier pulses expire', async () => {
   const view = await liveOrigins()
   vi.useFakeTimers()

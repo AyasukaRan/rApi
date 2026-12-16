@@ -302,6 +302,7 @@ test('updates localized IP regions across supported interface languages without 
 test.each([
   ['ran-110', 'Home node'],
   ['ran-us2', 'US2 node'],
+  ['ran-us2b', 'ran-us2b'],
   ['custom-gateway', 'custom-gateway'],
 ])(
   'shows the recorded gateway %s to administrators with the exact node on focus',
@@ -315,6 +316,9 @@ test.each([
       />
     )
     expect(screen.getByText(label)).toBeVisible()
+    expect(
+      screen.getByText(label).closest('[data-slot="status-badge"]')
+    ).toHaveClass('text-muted-foreground')
     screen.getByRole('img', { name: `Node Name: ${label}` }).focus()
     await user.keyboard('{Shift}')
     expect(await screen.findByRole('tooltip')).toHaveTextContent(

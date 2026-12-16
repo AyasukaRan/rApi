@@ -1,7 +1,7 @@
 import { Observable, type Subscriber } from "rxjs";
 import { dateMath } from "@grafana/data";
 import { getServerErrorStatus } from "@/lib/server-error-message";
-import { queryMetrics, streamMetrics } from "./dashboard-api";
+import { streamMetrics } from "./dashboard-api";
 import {
   mergeMetricBatch,
   parseMetricBatch,
@@ -136,20 +136,8 @@ export class SharedMetrics {
   private async run(job: Job, request: MetricQueryRequest, listeners: Listener[], live: boolean) {
     const signal = job.controller.signal;
     if (!live) {
-      try {
-        job.result = await queryMetrics(request, signal);
-        if (signal.aborted) return;
-        this.deliver(job, listeners, false);
-        if (!job.result.coverage.some((item) => item.reason === "monitoring_history_preparing")) {
-          for (const listener of listeners) listener.observer.complete();
-          return;
-        }
-      } catch (error) {
-        if (!signal.aborted) for (const listener of listeners) listener.observer.error(error);
-        return;
-      }
-      // A cold historical snapshot completes in the background. Follow only
-      // that preparation, without moving the selected range or polling forever.
+      // Fixed ranges use the same progressively completed stream. Waiting for
+      // a full POST response first would put the old source barrier back.
       const deadline = setTimeout(() => {
         if (!signal.aborted)
           for (const listener of listeners)
@@ -159,10 +147,13 @@ export class SharedMetrics {
       signal.addEventListener("abort", () => clearTimeout(deadline), { once: true });
     }
     let retryDelay = 1000;
+    let renewalWarning: ReturnType<typeof setTimeout> | undefined;
+    signal.addEventListener("abort", () => clearTimeout(renewalWarning), { once: true });
     const window = request.to - request.from;
     while (!signal.aborted) {
       let cursor = 0;
       let hasSnapshot = false;
+      let receivedHeartbeat = false;
       try {
         let to = live ? Date.now() : request.to;
         const from = !live
@@ -188,25 +179,60 @@ export class SharedMetrics {
           const snapshot = event.event === "snapshot";
           // Deltas are not cumulative; a missing event requires a new snapshot.
           if (!snapshot && sequence !== cursor + 1) throw new Error("Data is incomplete.");
-          if (!snapshot && !hasSnapshot) throw new Error("Metric snapshot missing");
+          if (!snapshot && !hasSnapshot && event.event !== "error")
+            throw new Error("Metric snapshot missing");
           cursor = sequence;
-          if (event.event === "heartbeat") return;
-          if (event.event === "error") throw new Error("Metric stream failed");
+          if (event.event === "heartbeat") {
+            // Progressive snapshots and deltas can all precede an immediate EOF.
+            receivedHeartbeat = true;
+            retryDelay = 1000;
+            return;
+          }
+          if (event.event === "error") {
+            let code: unknown;
+            try {
+              code = JSON.parse(event.data)?.code;
+            } catch {
+              // Never show an unvalidated server payload in the dashboard.
+            }
+            if (code === "dashboard_query_limit")
+              throw Object.assign(
+                new Error(
+                  "Dashboard query limit exceeded. Reduce the time range, panels, or distinct filters and groups.",
+                ),
+                { status: 400 },
+              );
+            throw new Error("Metric stream failed");
+          }
           const batch = parseMetricBatch(JSON.parse(event.data));
           job.result = mergeMetricBatch(job.result, batch, snapshot);
           hasSnapshot = true;
-          retryDelay = 1000;
+          clearTimeout(renewalWarning);
           this.deliver(job, listeners, live);
           if (
             !live &&
-            !job.result.coverage.some((item) => item.reason === "monitoring_history_preparing")
+            job.result.complete !== false &&
+            !job.result.coverage.some(
+              (item) =>
+                item.reason === "monitoring_history_preparing" ||
+                item.reason === "dashboard_source_preparing",
+            )
           ) {
             for (const listener of listeners) listener.observer.complete();
             job.controller.abort();
           }
         });
-        if (!signal.aborted) throw new Error("Metric stream disconnected");
+        if (signal.aborted) return;
+        if (!live || !receivedHeartbeat || job.result?.complete === false)
+          throw new Error("Metric stream disconnected");
+        // The server rotates healthy live streams. Keep the last batch while
+        // renewing, but warn if a new snapshot misses the next refresh.
+        renewalWarning = setTimeout(() => {
+          this.deliver(job, listeners, true, new Error("Metric stream disconnected"));
+        }, 5000);
+        continue;
       } catch (error) {
+        clearTimeout(renewalWarning);
         if (signal.aborted) return;
         if (!live) {
           for (const listener of listeners) listener.observer.error(error);
@@ -215,6 +241,7 @@ export class SharedMetrics {
         }
         if ([400, 401, 403].includes(getServerErrorStatus(error) ?? 0)) {
           for (const listener of listeners) listener.observer.error(error);
+          job.controller.abort();
           return;
         }
         this.deliver(

@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1008,15 +1009,33 @@ func AdminInvalidateUserSubscription(userSubscriptionId int) (*common.Message, e
 	if userSubscriptionId <= 0 {
 		return nil, errors.New("invalid userSubscriptionId")
 	}
+	// Locate the owner before beginning the transaction: an earlier consistent
+	// read inside a MySQL transaction would pin a snapshot before its locks.
+	var owner UserSubscription
+	if err := DB.Select("id", "user_id").First(&owner, userSubscriptionId).Error; err != nil {
+		return nil, err
+	}
+	if owner.UserId <= 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
 	now := common.GetTimestamp()
 	cacheGroup := ""
 	downgradeGroup := ""
 	var userId int
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		// Reservations and terminal settlement acquire the user before a grant.
+		// Unscoped stabilizes a soft-deleted owner without reviving the account.
+		var user User
+		if err := lockForUpdate(tx).Unscoped().Select("id").Where("id = ?", owner.UserId).Find(&user).Error; err != nil {
+			return err
+		}
 		var sub UserSubscription
 		if err := lockForUpdate(tx).
 			Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
 			return err
+		}
+		if sub.UserId != owner.UserId {
+			return gorm.ErrRecordNotFound
 		}
 		userId = sub.UserId
 		if err := tx.Model(&sub).Updates(map[string]any{
@@ -1053,17 +1072,69 @@ func AdminDeleteUserSubscription(userSubscriptionId int) (*common.Message, error
 	if userSubscriptionId <= 0 {
 		return nil, errors.New("invalid userSubscriptionId")
 	}
+	var owner UserSubscription
+	if err := DB.Select("id", "user_id").First(&owner, userSubscriptionId).Error; err != nil {
+		return nil, err
+	}
+	if owner.UserId <= 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
 	now := common.GetTimestamp()
 	cacheGroup := ""
 	downgradeGroup := ""
 	var userId int
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		// The owner lookup stays outside this transaction. Every consistent read
+		// must follow the user/grant locks, including under MySQL REPEATABLE READ.
+		// A missing owner permits only the existing metadata cleanup. It does
+		// not waive the pending-parent guard or settlement's owner validation.
+		var user User
+		if err := lockForUpdate(tx).Unscoped().Select("id").Where("id = ?", owner.UserId).Find(&user).Error; err != nil {
+			return err
+		}
 		var sub UserSubscription
 		if err := lockForUpdate(tx).
 			Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
 			return err
 		}
+		if sub.UserId != owner.UserId {
+			return gorm.ErrRecordNotFound
+		}
 		userId = sub.UserId
+		// Legacy databases may not have the optional settlement store. Check on
+		// this same connection after locking, so first-time initialization cannot
+		// make a cached "absent" result skip a newly committed reservation.
+		tables, err := tx.Migrator().GetTables()
+		if err != nil {
+			return err
+		}
+		if slices.Contains(tables, "request_settlements") {
+			// Never lock a parent here: Apply already holds it before waiting for
+			// the user. The fresh snapshot sees committed reservations, and the
+			// user/grant locks prevent a new one from committing during deletion.
+			// Separate ranges let both index columns bound each probe instead of
+			// filtering this grant's entire settled history. Unknown/NULL states
+			// remain protected without broadening the accepted terminal state.
+			for _, condition := range []struct {
+				predicate string
+				args      []any
+			}{
+				{"state < ?", []any{"settled"}},
+				{"state > ?", []any{"settled"}},
+				{"state IS NULL", nil},
+			} {
+				var pending []string
+				if err := tx.Model(&RequestSettlement{}).
+					Where("subscription_id = ?", sub.Id).
+					Where(condition.predicate, condition.args...).
+					Limit(1).Pluck("request_id", &pending).Error; err != nil {
+					return err
+				}
+				if len(pending) > 0 {
+					return common.NewMessage("A subscription with pending requests cannot be deleted")
+				}
+			}
+		}
 		if sub.FreeAllowance {
 			var pending int64
 			if err := tx.Model(&SubscriptionPreConsumeRecord{}).Where("user_subscription_id = ? AND free_allowance = ? AND status = ?", sub.Id, true, "reserved").Count(&pending).Error; err != nil {
@@ -1252,6 +1323,14 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 	for userId := range userIds {
 		cacheGroup := ""
 		err := DB.Transaction(func(tx *gorm.DB) error {
+			// Group downgrade must not invert the user -> grant order used by
+			// reservations, settlement and administrator subscription mutations.
+			// Find also preserves orphan metadata expiration without aborting
+			// the remaining users or treating a deleted account as billable.
+			var user User
+			if err := lockForUpdate(tx).Unscoped().Select("id").Where("id = ?", userId).Find(&user).Error; err != nil {
+				return err
+			}
 			res := tx.Model(&UserSubscription{}).
 				Where("user_id = ? AND status = ? AND end_time > 0 AND end_time <= ?", userId, "active", now).
 				Updates(map[string]any{
@@ -1404,110 +1483,113 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 	if amount <= 0 {
 		return nil, errors.New("amount must be > 0")
 	}
-	now := GetDBTimestamp()
-
-	returnValue := &SubscriptionPreConsumeResult{}
-
+	var result *SubscriptionPreConsumeResult
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		var existing SubscriptionPreConsumeRecord
-		query := tx.Where("request_id = ?", requestId).Limit(1).Find(&existing)
-		if query.Error != nil {
-			return query.Error
-		}
-		if query.RowsAffected > 0 {
-			if existing.FreeAllowance {
-				return errors.New("request already belongs to a free allowance")
-			}
-			if existing.Status == "refunded" {
-				return errors.New("subscription pre-consume already refunded")
-			}
-			var sub UserSubscription
-			if err := tx.Where("id = ?", existing.UserSubscriptionId).First(&sub).Error; err != nil {
-				return err
-			}
-			returnValue.UserSubscriptionId = sub.Id
-			returnValue.PreConsumed = existing.PreConsumed
-			returnValue.AmountTotal = sub.AmountTotal
-			returnValue.AmountUsedBefore = sub.AmountUsed
-			returnValue.AmountUsedAfter = sub.AmountUsed
-			return nil
-		}
-
-		var subs []UserSubscription
-		if err := lockForUpdate(tx).
-			Where("free_allowance = ? OR free_allowance IS NULL", false).
-			Where("user_id = ? AND status = ? AND end_time > ?", userId, "active", now).
-			Order("end_time asc, id asc").
-			Find(&subs).Error; err != nil {
-			return errors.New("no active subscription")
-		}
-		if len(subs) == 0 {
-			return errors.New("no active subscription")
-		}
-		for _, candidate := range subs {
-			sub := candidate
-			plan, err := getSubscriptionPlanByIdTx(tx, sub.PlanId)
-			if err != nil {
-				return err
-			}
-			if err := maybeResetUserSubscriptionWithPlanTx(tx, &sub, plan, now); err != nil {
-				return err
-			}
-			usedBefore := sub.AmountUsed
-			if sub.AmountTotal > 0 {
-				remain := sub.AmountTotal - usedBefore
-				if remain < amount {
-					continue
-				}
-			}
-			record := &SubscriptionPreConsumeRecord{
-				RequestId:          requestId,
-				UserId:             userId,
-				UserSubscriptionId: sub.Id,
-				PreConsumed:        amount,
-				Status:             "consumed",
-			}
-			if common.IsSatellite() {
-				record.PeriodStart, record.PeriodGeneration = sub.LastResetTime, sub.ResetGeneration
-			}
-			if err := tx.Create(record).Error; err != nil {
-				var dup SubscriptionPreConsumeRecord
-				if err2 := tx.Where("request_id = ?", requestId).First(&dup).Error; err2 == nil {
-					if dup.Status == "refunded" {
-						return errors.New("subscription pre-consume already refunded")
-					}
-					returnValue.UserSubscriptionId = sub.Id
-					returnValue.PreConsumed = dup.PreConsumed
-					returnValue.AmountTotal = sub.AmountTotal
-					returnValue.AmountUsedBefore = sub.AmountUsed
-					returnValue.AmountUsedAfter = sub.AmountUsed
-					return nil
-				}
-				return err
-			}
-			if common.IsSatellite() {
-				before := SatelliteAccountingAnchor{Entity: "subscription", EntityID: sub.Id, Generation: sub.ResetGeneration, UsedQuota: sub.AmountUsed}
-				if err := recordSatelliteAccountingMutation(tx, before, 0, amount, 0); err != nil {
-					return err
-				}
-			}
-			sub.AmountUsed += amount
-			if err := tx.Save(&sub).Error; err != nil {
-				return err
-			}
-			returnValue.UserSubscriptionId = sub.Id
-			returnValue.PreConsumed = amount
-			returnValue.AmountTotal = sub.AmountTotal
-			returnValue.AmountUsedBefore = usedBefore
-			returnValue.AmountUsedAfter = sub.AmountUsed
-			return nil
-		}
-		return fmt.Errorf("subscription quota insufficient, need=%d", amount)
+		var err error
+		result, err = preConsumeUserSubscriptionTx(tx, requestId, userId, amount)
+		return err
 	})
-	if err != nil {
-		return nil, err
+	return result, err
+}
+
+func preConsumeUserSubscriptionTx(tx *gorm.DB, requestId string, userId int, amount int64) (*SubscriptionPreConsumeResult, error) {
+	if amount <= 0 {
+		return nil, errors.New("subscription reservation must be positive")
 	}
-	return returnValue, nil
+	now := GetDBTimestampTx(tx)
+	returnValue := &SubscriptionPreConsumeResult{}
+	var existing SubscriptionPreConsumeRecord
+	query := tx.Where("request_id = ?", requestId).Limit(1).Find(&existing)
+	if query.Error != nil {
+		return nil, query.Error
+	}
+	if query.RowsAffected > 0 {
+		if existing.FreeAllowance {
+			return nil, errors.New("request already belongs to a free allowance")
+		}
+		if existing.Status == "refunded" {
+			return nil, errors.New("subscription pre-consume already refunded")
+		}
+		var sub UserSubscription
+		if err := tx.Where("id = ?", existing.UserSubscriptionId).First(&sub).Error; err != nil {
+			return nil, err
+		}
+		returnValue.UserSubscriptionId = sub.Id
+		returnValue.PreConsumed = existing.PreConsumed
+		returnValue.AmountTotal = sub.AmountTotal
+		returnValue.AmountUsedBefore = sub.AmountUsed
+		returnValue.AmountUsedAfter = sub.AmountUsed
+		return returnValue, nil
+	}
+
+	var subs []UserSubscription
+	if err := lockForUpdate(tx).
+		Where("free_allowance = ? OR free_allowance IS NULL", false).
+		Where("user_id = ? AND status = ? AND end_time > ?", userId, "active", now).
+		Order("end_time asc, id asc").
+		Find(&subs).Error; err != nil {
+		return nil, errors.New("no active subscription")
+	}
+	if len(subs) == 0 {
+		return nil, errors.New("no active subscription")
+	}
+	for _, candidate := range subs {
+		sub := candidate
+		plan, err := getSubscriptionPlanByIdTx(tx, sub.PlanId)
+		if err != nil {
+			return nil, err
+		}
+		if err := maybeResetUserSubscriptionWithPlanTx(tx, &sub, plan, now); err != nil {
+			return nil, err
+		}
+		usedBefore := sub.AmountUsed
+		if sub.AmountTotal > 0 {
+			remain := sub.AmountTotal - usedBefore
+			if remain < amount {
+				continue
+			}
+		}
+		record := &SubscriptionPreConsumeRecord{
+			RequestId:          requestId,
+			UserId:             userId,
+			UserSubscriptionId: sub.Id,
+			PreConsumed:        amount,
+			Status:             "consumed",
+		}
+		record.PeriodStart, record.PeriodGeneration = sub.LastResetTime, sub.ResetGeneration
+		if err := tx.Create(record).Error; err != nil {
+			var dup SubscriptionPreConsumeRecord
+			if err2 := tx.Where("request_id = ?", requestId).First(&dup).Error; err2 == nil {
+				if dup.Status == "refunded" {
+					return nil, errors.New("subscription pre-consume already refunded")
+				}
+				returnValue.UserSubscriptionId = sub.Id
+				returnValue.PreConsumed = dup.PreConsumed
+				returnValue.AmountTotal = sub.AmountTotal
+				returnValue.AmountUsedBefore = sub.AmountUsed
+				returnValue.AmountUsedAfter = sub.AmountUsed
+				return returnValue, nil
+			}
+			return nil, err
+		}
+		if common.IsSatellite() {
+			before := SatelliteAccountingAnchor{Entity: "subscription", EntityID: sub.Id, Generation: sub.ResetGeneration, UsedQuota: sub.AmountUsed}
+			if err := recordSatelliteAccountingMutation(tx, before, 0, amount, 0); err != nil {
+				return nil, err
+			}
+		}
+		sub.AmountUsed += amount
+		if err := tx.Save(&sub).Error; err != nil {
+			return nil, err
+		}
+		returnValue.UserSubscriptionId = sub.Id
+		returnValue.PreConsumed = amount
+		returnValue.AmountTotal = sub.AmountTotal
+		returnValue.AmountUsedBefore = usedBefore
+		returnValue.AmountUsedAfter = sub.AmountUsed
+		return returnValue, nil
+	}
+	return nil, fmt.Errorf("subscription quota insufficient, need=%d", amount)
 }
 
 // RefundSubscriptionPreConsume is idempotent and refunds pre-consumed subscription quota by requestId.
@@ -1515,28 +1597,7 @@ func RefundSubscriptionPreConsume(requestId string) error {
 	if strings.TrimSpace(requestId) == "" {
 		return errors.New("requestId is empty")
 	}
-	if common.IsSatellite() {
-		return refundSatelliteSubscription(requestId)
-	}
-	return DB.Transaction(func(tx *gorm.DB) error {
-		var record SubscriptionPreConsumeRecord
-		if err := lockForUpdate(tx).
-			Where("request_id = ?", requestId).First(&record).Error; err != nil {
-			return err
-		}
-		if record.Status == "refunded" {
-			return nil
-		}
-		if record.PreConsumed <= 0 {
-			record.Status = "refunded"
-			return tx.Save(&record).Error
-		}
-		if err := PostConsumeUserSubscriptionDelta(record.UserSubscriptionId, -record.PreConsumed); err != nil {
-			return err
-		}
-		record.Status = "refunded"
-		return tx.Save(&record).Error
-	})
+	return refundSubscriptionReservation(requestId)
 }
 
 // ResetDueSubscriptions resets subscriptions whose next_reset_time has passed.
@@ -1588,7 +1649,14 @@ func CleanupSubscriptionPreConsumeRecords(olderThanSeconds int64) (int64, error)
 		olderThanSeconds = 7 * 24 * 3600
 	}
 	cutoff := GetDBTimestamp() - olderThanSeconds
-	res := DB.Where("updated_at < ?", cutoff).Delete(&SubscriptionPreConsumeRecord{})
+	query := DB.Where("updated_at < ?", cutoff)
+	if DB.Migrator().HasTable(&RequestSettlement{}) {
+		// A durable ordinary request still needs its original funding period
+		// after a long outage. Retain it until the terminal money transaction.
+		pending := DB.Model(&RequestSettlement{}).Select("request_id").Where("state <> ?", "settled")
+		query = query.Where("request_id NOT IN (?)", pending)
+	}
+	res := query.Delete(&SubscriptionPreConsumeRecord{})
 	return res.RowsAffected, res.Error
 }
 
@@ -1639,8 +1707,12 @@ func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error
 			First(&sub).Error; err != nil {
 			return err
 		}
-		newUsed := max(sub.AmountUsed+delta, 0)
-		if sub.AmountTotal > 0 && newUsed > sub.AmountTotal {
+		newUsed, err := satelliteAccountingAdd(sub.AmountUsed, delta)
+		if err != nil {
+			return err
+		}
+		newUsed = max(newUsed, 0)
+		if sub.AmountTotal > 0 && newUsed > sub.AmountTotal && newUsed > sub.AmountUsed {
 			return fmt.Errorf("subscription used exceeds total, used=%d total=%d", newUsed, sub.AmountTotal)
 		}
 		sub.AmountUsed = newUsed

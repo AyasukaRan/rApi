@@ -21,6 +21,7 @@ import { t } from 'i18next'
 
 import {
   applyAuthRotation,
+  AuthRefreshSupersededError,
   clearAuthentication,
   getFreshAuthHeaders,
   refreshAuthentication,
@@ -111,6 +112,18 @@ api.interceptors.response.use(
             }
           }
           return api.request(config)
+        }
+
+        if (
+          outcome.kind === 'transient_error' &&
+          !(outcome.error instanceof AuthRefreshSupersededError)
+        ) {
+          // The refresh service failed temporarily; the original 401 is not a
+          // verdict that the session was revoked. Let the caller's retry policy
+          // handle this without exposing the credential-bearing refresh error.
+          throw Object.assign(new Error(t('Please try again later.')), {
+            [safeServerErrorMessage]: true,
+          })
         }
 
         if (outcome.kind === 'anonymous' || outcome.kind === 'out_of_sync') {

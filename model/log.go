@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/binary"
 	"io"
 	"math"
@@ -551,52 +552,9 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		return
 	}
 	logger.LogInfo(c, common.LogText("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
-	username := c.GetString("username")
-	requestId := c.GetString(common.RequestIdKey)
-	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
-	createdAt := common.GetTimestamp()
-	logType := LogTypeConsume
-	if params.IsChannelTest {
-		logType = LogTypeTestConsume
-	}
+	log := BuildConsumeLog(c, userId, params, true)
+	username, requestId, createdAt := log.Username, log.RequestId, log.CreatedAt
 	other := params.Other
-	if other == nil && (common.LogRequestBodyEnabled || len(params.Content) > 0) {
-		other = NewLogOther()
-	}
-	if c.Request != nil {
-		other = other.WithRequestIngressHost(c.Request.Host)
-	}
-	if other != nil && (other.adminInfo["cost"] != nil || other.public["free_quota"] != nil) {
-		other.SetRoot("node_name", common.NodeName)
-	}
-	attachRequestBody(c, other)
-	content := other.setContent(params.Content)
-	otherStr := other.JSONString()
-	log := &Log{
-		UserId:                userId,
-		Username:              username,
-		CreatedAt:             createdAt,
-		Type:                  logType,
-		Content:               content,
-		PromptTokens:          params.PromptTokens,
-		CompletionTokens:      params.CompletionTokens,
-		TokenName:             params.TokenName,
-		ModelName:             params.ModelName,
-		Quota:                 params.Quota,
-		DailyQuotaRecorded:    c.GetBool("daily_quota_recorded"),
-		DailyQuotaOperationID: c.GetString("daily_quota_operation_id"),
-		DailyQuotaStartedAt:   c.GetInt64("daily_quota_started_at"),
-		DailyQuotaAction:      c.GetString("daily_quota_action"),
-		ChannelId:             params.ChannelId,
-		TokenId:               params.TokenId,
-		UseTime:               params.UseTimeSeconds,
-		IsStream:              params.IsStream,
-		Group:                 params.Group,
-		Ip:                    common.RequestClientIP(c),
-		RequestId:             requestId,
-		UpstreamRequestId:     upstreamRequestId,
-		Other:                 otherStr,
-	}
 	err := createLog(log)
 	if err != nil {
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
@@ -629,6 +587,71 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	}
 }
 
+// BuildConsumeLog freezes request metadata before a durable financial intent.
+// It performs no SQL or trace persistence.
+func BuildConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams, captureBody bool) *Log {
+	username := c.GetString("username")
+	requestId := c.GetString(common.RequestIdKey)
+	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
+	createdAt := common.GetTimestamp()
+	logType := LogTypeConsume
+	if params.IsChannelTest {
+		logType = LogTypeTestConsume
+	}
+	other := params.Other
+	if other == nil && (common.LogRequestBodyEnabled || len(params.Content) > 0) {
+		other = NewLogOther()
+	}
+	if c.Request != nil {
+		other = other.WithRequestIngressHost(c.Request.Host)
+	}
+	if other != nil && (other.adminInfo["cost"] != nil || other.public["free_quota"] != nil) {
+		other.SetRoot("node_name", common.NodeName)
+	}
+	if captureBody {
+		attachRequestBody(c, other)
+	}
+	content := other.setContent(params.Content)
+	var otherStr string
+	if captureBody {
+		otherStr = other.JSONString()
+	} else {
+		contentTruncated := len(content) > 4096
+		if contentTruncated {
+			content = strings.ToValidUTF8(content[:4096], "")
+		}
+		otherStr = requestSettlementLogOther(other, contentTruncated)
+	}
+	log := &Log{
+		UserId:                userId,
+		Username:              username,
+		CreatedAt:             createdAt,
+		Type:                  logType,
+		Content:               content,
+		PromptTokens:          params.PromptTokens,
+		CompletionTokens:      params.CompletionTokens,
+		TokenName:             params.TokenName,
+		ModelName:             params.ModelName,
+		Quota:                 params.Quota,
+		DailyQuotaRecorded:    c.GetBool("daily_quota_recorded"),
+		DailyQuotaOperationID: c.GetString("daily_quota_operation_id"),
+		DailyQuotaStartedAt:   c.GetInt64("daily_quota_started_at"),
+		DailyQuotaAction:      c.GetString("daily_quota_action"),
+		ChannelId:             params.ChannelId,
+		TokenId:               params.TokenId,
+		UseTime:               params.UseTimeSeconds,
+		IsStream:              params.IsStream,
+		Group:                 params.Group,
+		Ip:                    common.RequestClientIP(c),
+		RequestId:             requestId,
+		UpstreamRequestId:     upstreamRequestId,
+		Other:                 otherStr,
+	}
+	ensureLogRequestId(log)
+	ensureLogNodeName(log, common.NodeName)
+	return log
+}
+
 type RecordTaskBillingLogParams struct {
 	DailyQuotaOperation *DailyQuotaOperation
 	DailyQuotaRecorded  bool
@@ -652,6 +675,35 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		}
 		return
 	}
+	log := NewTaskBillingLog(params)
+	username, createdAt := log.Username, log.CreatedAt
+
+	err := createLog(log)
+	if err != nil {
+		common.SysLog(common.LogText("failed to record task billing log: %s", err.Error()))
+	}
+	if params.LogType == LogTypeConsume && common.DataExportEnabled {
+		nodeName := params.NodeName
+		if nodeName == "" {
+			nodeName = common.NodeName
+		}
+		LogQuotaData(QuotaDataLogParams{
+			UserID:     params.UserId,
+			Username:   username,
+			ModelName:  params.ModelName,
+			Quota:      params.Quota,
+			CreatedAt:  createdAt,
+			UseGroup:   params.Group,
+			TokenID:    params.TokenId,
+			ChannelID:  params.ChannelId,
+			NodeName:   nodeName,
+			ClientTool: params.Other.ClientTool(),
+		})
+	}
+}
+
+// NewTaskBillingLog builds the immutable log carried by a settlement outbox.
+func NewTaskBillingLog(params RecordTaskBillingLogParams) *Log {
 	username, _ := GetUsernameById(params.UserId, false)
 	tokenName := ""
 	if params.TokenId > 0 {
@@ -681,28 +733,12 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		log.DailyQuotaOperationID, log.DailyQuotaStartedAt, log.DailyQuotaAction = op.RequestID, op.StartedAt, op.Action
 	}
 
-	err := createLog(log)
-	if err != nil {
-		common.SysLog(common.LogText("failed to record task billing log: %s", err.Error()))
+	nodeName := params.NodeName
+	if nodeName == "" {
+		nodeName = common.NodeName
 	}
-	if params.LogType == LogTypeConsume && common.DataExportEnabled {
-		nodeName := params.NodeName
-		if nodeName == "" {
-			nodeName = common.NodeName
-		}
-		LogQuotaData(QuotaDataLogParams{
-			UserID:     params.UserId,
-			Username:   username,
-			ModelName:  params.ModelName,
-			Quota:      params.Quota,
-			CreatedAt:  createdAt,
-			UseGroup:   params.Group,
-			TokenID:    params.TokenId,
-			ChannelID:  params.ChannelId,
-			NodeName:   nodeName,
-			ClientTool: params.Other.ClientTool(),
-		})
-	}
+	ensureLogNodeName(log, nodeName)
+	return log
 }
 
 // LogFilter is the usage-log search shared by the log list and the log export.
@@ -1236,7 +1272,79 @@ type Stat struct {
 	Quota     int               `json:"quota"`
 	Rpm       int               `json:"rpm"`
 	Tpm       int               `json:"tpm"`
+	InputTpm  int               `json:"input_tpm"`
+	OutputTpm int               `json:"output_tpm"`
+	CacheTpm  int               `json:"cache_tpm"`
 	Finance   *DashboardFinance `json:"finance,omitempty" gorm:"-"`
+}
+
+// Like the per-request token display, count cache writes only once even if the
+// provider reports both the total and its TTL breakdown. Cache is input only.
+func (s *Stat) addLogTokenRates(prompt, completion int, other []byte) {
+	var usage struct {
+		Total    int    `json:"input_tokens_total"`
+		Read     int    `json:"cache_tokens"`
+		Write    int    `json:"cache_write_tokens"`
+		Created  int    `json:"cache_creation_tokens"`
+		Write5m  int    `json:"cache_creation_tokens_5m"`
+		Write1h  int    `json:"cache_creation_tokens_1h"`
+		Write12h int    `json:"cache_creation_tokens_12h"`
+		Semantic string `json:"usage_semantic"`
+		Claude   bool   `json:"claude"`
+		Estimate string `json:"usage_estimate_scope"`
+	}
+	s.Rpm++
+	s.OutputTpm += max(0, completion)
+	if len(other) == 0 || common.Unmarshal(other, &usage) != nil {
+		// Legacy rows can have empty or malformed metadata.
+		s.InputTpm += max(0, prompt)
+		return
+	}
+	if usage.Estimate == "received_output" {
+		return
+	}
+	for _, count := range [...]int{usage.Total, usage.Read, usage.Write, usage.Created, usage.Write5m, usage.Write1h, usage.Write12h} {
+		if count > common.MaxQuota {
+			s.InputTpm += max(0, prompt)
+			return
+		}
+	}
+	shortAndLong := max(0, usage.Write5m) + max(0, usage.Write1h)
+	written := max(usage.Write, usage.Created, shortAndLong+max(0, usage.Write12h))
+	cached := max(0, usage.Read) + written
+	total := usage.Total
+	if total <= 0 {
+		total = max(0, prompt)
+		// Anthropic's prompt count excludes cache. Older logs can lack a
+		// semantic tag, but an explicit OpenAI tag always takes precedence.
+		if usage.Semantic == "anthropic" || (usage.Semantic == "" && (usage.Claude || shortAndLong > 0)) {
+			total += cached
+		}
+	}
+	// Overlapping prefix reads and writes cannot remove input from another row.
+	cached = min(cached, total)
+	s.InputTpm += total - cached
+	s.CacheTpm += cached
+}
+
+func (s *Stat) readLogRates(query *gorm.DB) error {
+	// Use one streaming query for the rolling window, regardless of the report
+	// time range or pagination. The metadata is never retained or returned.
+	rows, err := query.Select("COALESCE(logs.prompt_tokens, 0), COALESCE(logs.completion_tokens, 0), logs.other").Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var prompt, completion int
+	var other sql.RawBytes
+	for rows.Next() {
+		if err := rows.Scan(&prompt, &completion, &other); err != nil {
+			return err
+		}
+		s.addLogTokenRates(prompt, completion, other)
+	}
+	s.Tpm = s.InputTpm + s.OutputTpm + s.CacheTpm
+	return rows.Err()
 }
 
 // SumUsedQuota uses the same search as the log list. Rates keep their rolling
@@ -1290,17 +1398,13 @@ func SumUsedQuota(ctx context.Context, filter LogFilter, userID *int, includeFin
 	}
 	rateFilter := filter
 	rateFilter.EndTimestamp = common.GetTimestamp()
-	rateFilter.StartTimestamp = rateFilter.EndTimestamp - 60
+	// The log filter includes both endpoints. Count exactly 60 Unix seconds.
+	rateFilter.StartTimestamp = rateFilter.EndTimestamp - 59
 	rateQuery, err := rateFilter.apply(base.Session(&gorm.Session{}))
 	if err != nil {
 		return Stat{}, err
 	}
-	var rates struct {
-		Rpm int
-		Tpm int
-	}
-	err = rateQuery.Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm").Scan(&rates).Error
-	if err != nil {
+	if err := stat.readLogRates(rateQuery); err != nil {
 		common.SysError(common.LogText("failed to query rpm/tpm stat: %s", err.Error()))
 		return Stat{}, common.NewMessage("Failed to query statistics")
 	}
@@ -1322,7 +1426,6 @@ func SumUsedQuota(ctx context.Context, filter LogFilter, userID *int, includeFin
 		}
 		stat.LiveTotal = &count
 	}
-	stat.Rpm, stat.Tpm = rates.Rpm, rates.Tpm
 	return stat, nil
 }
 

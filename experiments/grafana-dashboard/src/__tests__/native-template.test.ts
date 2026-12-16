@@ -26,6 +26,9 @@ import {
   createAnalyticsPanels,
   createDashboard,
   createPanel,
+  withCacheHitPercentiles,
+  withMonitoringTotals,
+  withNetThroughputPanels,
   type DashboardConfig,
 } from "../dashboard-config";
 import { HostDashboard } from "../host-dashboard";
@@ -81,6 +84,288 @@ function scene(value = ["alice", "bob"]) {
 }
 
 describe("native editor template adapter", () => {
+  it("requests cache-hit percentiles for each node and the merged overall distribution", () => {
+    const panel = createDashboard("Dashboard", true, true).panels.find((candidate) =>
+      candidate.targets.some((target) => target.metric === "monitor_cache_hit_percent"),
+    )!;
+    expect(panel.targets.map(({ metric, groupBy }) => [metric, groupBy])).toEqual([
+      ["monitor_cache_hit_percent", "node"],
+      ["monitor_cache_hit_p95_percent", "node"],
+      ["monitor_cache_hit_p99_percent", "node"],
+      ["monitor_cache_hit_percent", undefined],
+      ["monitor_cache_hit_p95_percent", undefined],
+      ["monitor_cache_hit_p99_percent", undefined],
+    ]);
+    expect(panel.fieldConfig.defaults.custom).toMatchObject({ spanNulls: false });
+  });
+
+  it("extends saved cache-hit panels once while retaining scopes, custom layout and hidden percentile choices", () => {
+    const panel = createPanel(901, "timeseries", "Custom cache");
+    panel.gridPos = { x: 3, y: 24, w: 21, h: 9 };
+    panel.description = "My custom note";
+    panel.fieldConfig.defaults.custom = { stacking: { mode: "normal", group: "A" } };
+    panel.targets = [
+      {
+        refId: "CACHE1",
+        metric: "monitor_cache_hit_percent",
+        groupBy: "node",
+        filters: { nodes: ["us", "home"] },
+      },
+      {
+        refId: "B",
+        metric: "monitor_cache_hit_p95_percent",
+        groupBy: "node",
+        filters: { nodes: ["home", "us"] },
+        hide: true,
+      },
+      { refId: "C", metric: "monitor_cache_hit_percent", filters: { models: ["deepseek-flash"] } },
+      {
+        refId: "D",
+        metric: "monitor_cache_hit_percent",
+        filters: { nodes: ["hidden"] },
+        hide: true,
+      },
+    ];
+    const document = { ...createDashboard("Custom"), panels: [panel] };
+    const before = structuredClone(document);
+    const result = withCacheHitPercentiles(document);
+    expect(document).toEqual(before);
+    expect(result.panels[0]).toEqual({
+      ...panel,
+      targets: [
+        ...panel.targets,
+        { ...panel.targets[0], refId: "CACHE2", metric: "monitor_cache_hit_p99_percent" },
+        { ...panel.targets[2], refId: "CACHE3", metric: "monitor_cache_hit_p95_percent" },
+        { ...panel.targets[2], refId: "CACHE4", metric: "monitor_cache_hit_p99_percent" },
+      ],
+      fieldConfig: {
+        ...panel.fieldConfig,
+        overrides: ["CACHE2", "CACHE3", "CACHE4"].map((refId) => ({
+          matcher: { id: "byFrameRefID", options: refId },
+          properties: [{ id: "custom.stacking", value: { mode: "none", group: "A" } }],
+        })),
+      },
+    });
+    expect(withCacheHitPercentiles(result)).toBe(result);
+    const totalled = withCacheHitPercentiles(withMonitoringTotals(document));
+    expect(totalled.panels[0].targets).toContainEqual(
+      expect.objectContaining({
+        metric: "monitor_cache_hit_p99_percent",
+        groupBy: undefined,
+        filters: { nodes: ["us", "home"] },
+      }),
+    );
+    expect(withCacheHitPercentiles(withMonitoringTotals(totalled))).toBe(totalled);
+  });
+
+  it("does not overflow a saved query limit or reinterpret non-timeseries cache panels", () => {
+    const panel = createPanel(901, "timeseries", "Full panel");
+    panel.targets = Array.from({ length: 14 }, (_, index) => ({
+      refId: `Q${index}`,
+      metric: "monitor_requests_rate",
+    }));
+    panel.targets.push({ refId: "CACHE", metric: "monitor_cache_hit_percent" });
+    const table = {
+      ...createPanel(902, "table", "Cache table"),
+      targets: [{ refId: "A", metric: "monitor_cache_hit_percent" as const }],
+    };
+    const document = { ...createDashboard("Custom"), panels: [panel, table] };
+    expect(withCacheHitPercentiles(document)).toBe(document);
+    panel.targets.pop();
+    panel.targets[0] = { refId: "CACHE", metric: "monitor_cache_hit_percent" };
+    expect(withCacheHitPercentiles(document).panels[0].targets).toHaveLength(16);
+  });
+
+  it("places net throughput below the original pair with overall, model and authorized node series", () => {
+    for (const canReadNodes of [false, true]) {
+      const dashboard = createDashboard("Dashboard", true, canReadNodes);
+      for (const [direction, x] of [
+        ["output", 0],
+        ["input", 12],
+      ] as const) {
+        const metric = `monitor_net_${direction}_tps`;
+        const panel = dashboard.panels.find((item) => item.targets[0].metric === metric)!;
+        expect(panel.type).toBe("timeseries");
+        expect(panel.title).toBe(i18n.t(`Net ${direction} throughput`));
+        expect(panel.gridPos).toEqual({ x, y: 40, w: 12, h: 8 });
+        expect(panel.targets.map((target) => target.groupBy)).toEqual(
+          canReadNodes ? [undefined, "model", "node"] : [undefined, "model"],
+        );
+        expect(panel.targets.every((target) => target.metric === metric && !target.instant)).toBe(
+          true,
+        );
+        expect(panel.options.legend).toMatchObject({
+          displayMode: "table",
+          calcs: ["lastNotNull"],
+        });
+        expect(withNetThroughputPanels(dashboard)).toBe(dashboard);
+      }
+    }
+  });
+
+  it("adds net throughput once to saved charts without moving panels or losing local filters", () => {
+    const source = createPanel(1_000_000, "timeseries", "My input");
+    source.gridPos = { x: 2, y: 35, h: 6, w: 8 };
+    source.targets = [
+      { refId: "A", metric: "monitor_input_tps", filters: { models: ["deepseek"] } },
+      {
+        refId: "B",
+        metric: "monitor_input_tps",
+        filters: { models: ["deepseek"] },
+        groupBy: "model",
+      },
+      { refId: "C", metric: "monitor_output_tps", hide: true },
+    ];
+    const summary = createPanel(1, "stat", "My output");
+    summary.targets = [{ refId: "A", metric: "monitor_output_tps", instant: true }];
+    const saved = { ...createDashboard("Saved"), panels: [summary, source] };
+    const previous = structuredClone(saved);
+    const result = withNetThroughputPanels(saved);
+    expect(saved).toEqual(previous);
+    expect(result.panels.slice(0, 2)).toEqual(previous.panels);
+    expect(result.panels).toHaveLength(3);
+    const appended = result.panels[2];
+    expect(appended.gridPos.y).toBe(41);
+    expect(appended.id).toBeLessThanOrEqual(1_000_000);
+    expect([1, 1_000_000]).not.toContain(appended.id);
+    expect(appended.targets).toEqual(
+      source.targets.slice(0, 2).map((target) => ({ ...target, metric: "monitor_net_input_tps" })),
+    );
+    expect(withNetThroughputPanels(result)).toBe(result);
+    const full = {
+      ...saved,
+      panels: [
+        source,
+        ...Array.from({ length: 47 }, (_, index) => ({ ...summary, id: index + 1 })),
+      ],
+    };
+    expect(withNetThroughputPanels(full)).toBe(full);
+  });
+
+  it("includes an overall query beside every node or model monitoring breakdown", () => {
+    const dashboard = createDashboard("Dashboard", true, true);
+    for (const panel of dashboard.panels) {
+      for (const target of panel.targets) {
+        if (
+          !target.groupBy ||
+          !target.metric.startsWith("monitor_") ||
+          target.metric === "monitor_collector_up"
+        )
+          continue;
+        expect(
+          panel.targets.some(
+            (candidate) =>
+              candidate.metric === target.metric &&
+              !candidate.groupBy &&
+              Boolean(candidate.instant) === Boolean(target.instant),
+          ),
+          `${panel.title}: ${target.metric}`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("adds backend totals to saved breakdowns once, retaining filters, hidden totals and custom layouts", () => {
+    const document = createDashboard("Custom");
+    const panel = createPanel(900, "timeseries", "Custom CPU and latency");
+    panel.gridPos = { x: 8, y: 37, w: 16, h: 9 };
+    panel.fieldConfig.defaults.custom = { stacking: { mode: "normal", group: "A" } };
+    panel.targets = [
+      {
+        refId: "TOTAL1",
+        metric: "monitor_container_cpu_cores",
+        groupBy: "node",
+        filters: { nodes: ["us", "home"] },
+      },
+      {
+        refId: "B",
+        metric: "monitor_container_cpu_cores",
+        groupBy: "container",
+        filters: { models: [], nodes: ["home", "us"] },
+      },
+      {
+        refId: "C",
+        metric: "monitor_container_cpu_cores",
+        groupBy: "node",
+        filters: { nodes: ["us"] },
+      },
+      { refId: "D", metric: "monitor_latency_p95_ms", groupBy: "node" },
+      { refId: "E", metric: "monitor_latency_p95_ms", hide: true },
+      { refId: "F", metric: "monitor_collector_up", groupBy: "node" },
+      { refId: "G", metric: "ledger_billed_cny", groupBy: "node" },
+      { refId: "H", metric: "monitor_requests_rate", groupBy: "model", hide: true },
+      {
+        refId: "I",
+        metric: "monitor_container_cpu_cores",
+        groupBy: "node",
+        filters: { nodes: ["us"] },
+        instant: true,
+      },
+    ];
+    document.panels = [panel];
+    const before = structuredClone(document);
+    const result = withMonitoringTotals(document);
+    expect(document).toEqual(before);
+    expect(result.panels[0]).toEqual({
+      ...panel,
+      targets: [
+        ...panel.targets,
+        { ...panel.targets[0], refId: "TOTAL2", groupBy: undefined },
+        { ...panel.targets[2], refId: "TOTAL3", groupBy: undefined },
+        { ...panel.targets[8], refId: "TOTAL4", groupBy: undefined },
+      ],
+      fieldConfig: {
+        ...panel.fieldConfig,
+        overrides: ["TOTAL2", "TOTAL3", "TOTAL4"].map((refId) => ({
+          matcher: { id: "byFrameRefID", options: refId },
+          properties: [{ id: "custom.stacking", value: { mode: "none", group: "A" } }],
+        })),
+      },
+    });
+    expect(withMonitoringTotals(result)).toBe(result);
+  });
+
+  it("keeps saved panels and filter combinations within server query limits", () => {
+    const fullPanel = createPanel(1, "timeseries", "Full panel");
+    fullPanel.targets = Array.from({ length: 16 }, (_, index) => ({
+      refId: `Q${index}`,
+      metric: "monitor_requests_rate",
+      groupBy: "node",
+    }));
+    const document = { ...createDashboard("Custom"), panels: [fullPanel] };
+    expect(withMonitoringTotals(document)).toBe(document);
+    document.panels = Array.from({ length: 32 }, (_, index) => ({
+      ...createPanel(index + 1, "timeseries", `Model ${index}`),
+      targets: [
+        {
+          refId: "A",
+          metric: "monitor_requests_rate",
+          groupBy: "node",
+          filters: { models: [`model-${index}`] },
+        },
+      ],
+    }));
+    expect(withMonitoringTotals(document)).toBe(document);
+    document.panels.pop();
+    const result = withMonitoringTotals(document);
+    expect(result.panels[0].targets).toHaveLength(2);
+    expect(result.panels.slice(1).every((panel) => panel.targets.length === 1)).toBe(true);
+    expect(withMonitoringTotals(result)).toBe(result);
+  });
+
+  it("opens older valid layouts without a field override list", () => {
+    const document = createDashboard("Custom");
+    const panel = createPanel(1, "timeseries", "Concurrency");
+    panel.targets = [{ refId: "A", metric: "monitor_active_requests", groupBy: "node" }];
+    document.panels = [panel];
+    const saved = JSON.parse(JSON.stringify(document));
+    saved.panels[0].fieldConfig = {};
+    const result = withMonitoringTotals(saved);
+    expect(result.panels[0].targets).toHaveLength(2);
+    expect(result.panels[0].fieldConfig.overrides).toHaveLength(1);
+    expect(withMonitoringTotals(result)).toBe(result);
+  });
+
   it("offers bounded monitoring ranges and restores legacy whole-today selections as today so far", () => {
     const document = createDashboard("Dashboard", true, true);
     document.time = { from: "now/d", to: "now/d" };
@@ -573,7 +858,7 @@ describe("native editor template adapter", () => {
       ]),
     );
     expect(document.panels.filter((panel) => panel.type === "table")).toHaveLength(6);
-    expect(document.panels).toHaveLength(42);
+    expect(document.panels).toHaveLength(44);
     const throughputPanels = [
       { id: 16, title: "Output throughput", metrics: ["monitor_output_tps"] },
       { id: 17, title: "Input throughput", metrics: ["monitor_input_tps"] },
@@ -605,10 +890,11 @@ describe("native editor template adapter", () => {
     ] as const) {
       const panel = document.panels.find((item) => item.id === id)!;
       expect(panel.type).toBe("timeseries");
-      expect(panel.gridPos).toEqual({ x: id === 20 ? 0 : 12, y: 48, w: 12, h: 8 });
+      expect(panel.gridPos).toEqual({ x: id === 20 ? 0 : 12, y: 56, w: 12, h: 8 });
       expect(panel.targets).toEqual([
         { refId: "A", metric, groupBy: "node" },
         { refId: "B", metric, groupBy: "container" },
+        { refId: "TOTAL1", metric, groupBy: undefined },
       ]);
       expect(panel.options).toMatchObject({
         legend: { displayMode: "table", calcs: ["lastNotNull"] },
@@ -618,7 +904,7 @@ describe("native editor template adapter", () => {
         { refId: "A", metric },
       ]);
     }
-    expect(document.panels.flatMap((panel) => panel.targets)).toHaveLength(71);
+    expect(document.panels.flatMap((panel) => panel.targets)).toHaveLength(98);
     expect(
       document.panels.find((panel) => panel.targets[0].metric === "monitor_billing_cny_per_minute")
         ?.fieldConfig.defaults.min,
@@ -738,16 +1024,16 @@ describe("native editor template adapter", () => {
         grid: panel.gridPos,
       })),
     ).toEqual([
-      { type: "table", metric: "channel_key_tokens", grid: { x: 0, y: 92, w: 12, h: 8 } },
+      { type: "table", metric: "channel_key_tokens", grid: { x: 0, y: 100, w: 12, h: 8 } },
       {
         type: "table",
         metric: "channel_key_official_cost",
-        grid: { x: 12, y: 92, w: 12, h: 8 },
+        grid: { x: 12, y: 100, w: 12, h: 8 },
       },
       {
         type: "table",
         metric: "channel_account_balance_decrease",
-        grid: { x: 0, y: 100, w: 24, h: 8 },
+        grid: { x: 0, y: 108, w: 24, h: 8 },
       },
     ]);
     for (const panel of panels) {

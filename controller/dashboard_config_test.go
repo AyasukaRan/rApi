@@ -1,19 +1,33 @@
 package controller
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -154,6 +168,35 @@ func TestDashboardPointDeltaCapability(t *testing.T) {
 	}
 }
 
+func TestDashboardStreamLargeProgressiveUpdate(t *testing.T) {
+	// The stream permits 50,000 points. Sibling points must not consume
+	// the JSON nesting budget as new series arrive after the first snapshot.
+	const start = 1_700_000_000_000
+	points := make([]model.DashboardPoint, 2000)
+	for i := range points {
+		value := float64(i) / 4
+		points[i] = model.DashboardPoint{Ts: start + int64(i)*5000, Value: &value}
+	}
+	next := &model.DashboardQueryResult{From: start, To: start + 2000*5000}
+	for i := range 25 {
+		next.Series = append(next.Series, model.DashboardSeries{
+			RefID: "qps", Metric: "monitor_requests_rate", Labels: map[string]string{"model": strconv.Itoa(i)}, Points: points,
+		})
+	}
+	initial := &model.DashboardQueryResult{From: next.From, To: next.To, Series: next.Series[:1]}
+	update := dashboardDataDelta(initial, next, true)
+	complete := true
+	update.Complete = &complete
+	body, err := common.Marshal(update)
+	require.NoError(t, err)
+	var received dashboardDataUpdate
+	require.NoError(t, common.Unmarshal(body, &received))
+	require.NotNil(t, received.DashboardQueryResult)
+	require.Len(t, received.Series, 24)
+	assert.Equal(t, &complete, received.Complete)
+	assert.Equal(t, next.Series[24], received.Series[23])
+}
+
 func TestDashboardStreamGzipNegotiation(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -190,6 +233,396 @@ func TestDashboardStreamGzipNegotiation(t *testing.T) {
 			assert.Equal(t, test.allowed, acceptsDashboardGzip(header))
 		})
 	}
+}
+
+func TestDashboardStreamCredentialExpiry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for i, test := range []struct {
+		name       string
+		expiresIn  time.Duration
+		cancel     bool
+		wantStatus int
+	}{
+		{"expired within authentication clock skew", -time.Second, false, http.StatusUnauthorized},
+		{"expires while waiting for initial query", 2 * time.Second, false, http.StatusUnauthorized},
+		{"request cancellation with a valid credential", time.Minute, true, http.StatusServiceUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			identity := service.AuthIdentity{UserID: 1, SessionID: "dashboard-expiry-fixture", UserAuthVersion: 1, SessionVersion: 1}
+			raw, _, err := service.IssueAccessToken(identity)
+			require.NoError(t, err)
+			claims := jwt.MapClaims{}
+			_, _, err = jwt.NewParser().ParseUnverified(raw, claims)
+			require.NoError(t, err)
+			expires := time.Now().Add(test.expiresIn).Unix()
+			claims["exp"] = expires
+			mac := hmac.New(sha256.New, []byte(common.SessionSecret))
+			_, err = mac.Write([]byte("new-api/auth/access/v1"))
+			require.NoError(t, err)
+			raw, err = jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(mac.Sum(nil))
+			require.NoError(t, err)
+			parsed, err := service.ParseAccessToken(raw)
+			require.NoError(t, err, "the authentication clock-skew allowance accepts this credential")
+			require.Equal(t, identity, parsed)
+			rolling := false
+			query := model.DashboardQuery{From: 1000000, To: 1060000, IntervalMS: 1000, Rolling: &rolling, Queries: []model.DashboardTarget{{RefID: fmt.Sprintf("expiry%d", i), Metric: "requests"}}}
+			require.NoError(t, model.ValidateDashboardQuery(&query))
+			body, err := common.Marshal(query)
+			require.NoError(t, err)
+			// Hold an already-running shared query until the request's own deadline or cancellation.
+			key := sha256.Sum256(append([]byte(fmt.Sprintf("%p/%p/%s/%s/", model.DB, model.LOG_DB, os.Getenv("DASHBOARD_BUSINESS_SOURCE"), os.Getenv("DASHBOARD_METRIC_NODES"))), body...))
+			release, started := make(chan struct{}), make(chan struct{})
+			flight := dashboardQueries.flights.DoChan(fmt.Sprintf("%x", key), func() (any, error) {
+				close(started)
+				<-release
+				return &model.DashboardQueryResult{From: query.From, To: query.To}, nil
+			})
+			<-started
+			defer func() { close(release); <-flight }()
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Set("id", identity.UserID)
+			c.Set("role", common.RoleRootUser)
+			c.Set("session_id", identity.SessionID)
+			c.Set("auth_version", identity.UserAuthVersion)
+			c.Set("session_version", identity.SessionVersion)
+			requestContext, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if test.cancel {
+				cancel()
+			}
+			c.Request = httptest.NewRequestWithContext(requestContext, http.MethodPost, "/api/dashboard/stream", bytes.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Request.Header.Set("Authorization", "Bearer "+raw)
+			require.Equal(t, expires, middleware.DashboardAccessTokenExpiry(c))
+			StreamDashboard(c)
+			require.Equal(t, test.wantStatus, recorder.Code, recorder.Body.String())
+			assert.NotContains(t, recorder.Header().Get("Content-Type"), "text/event-stream")
+			var response struct {
+				Success bool   `json:"success"`
+				Code    string `json:"code"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			assert.False(t, response.Success)
+			if test.wantStatus == http.StatusUnauthorized {
+				assert.Equal(t, "AUTH_TOKEN_EXPIRED", response.Code)
+			} else {
+				assert.Empty(t, response.Code)
+			}
+		})
+	}
+}
+
+func readDashboardStreamTestEvent(t *testing.T, reader *bufio.Reader) (string, dashboardDataUpdate) {
+	t.Helper()
+	event := ""
+	var update dashboardDataUpdate
+	for {
+		line, err := reader.ReadString('\n')
+		require.NoError(t, err)
+		if value, found := strings.CutPrefix(line, "event: "); found {
+			event = strings.TrimSpace(value)
+		}
+		if value, found := strings.CutPrefix(line, "data: "); found {
+			require.NoError(t, common.UnmarshalJsonStr(strings.TrimSpace(value), &update))
+		}
+		if line == "\n" {
+			return event, update
+		}
+	}
+}
+
+func TestDashboardStreamProgressiveSnapshot(t *testing.T) {
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+	previousRedis, previousMemory, previousSecret := common.RedisEnabled, common.MemoryCacheEnabled, common.SessionSecret
+	common.RedisEnabled, common.MemoryCacheEnabled = false, false
+	common.SessionSecret = "dashboard-progressive-isolated-secret"
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.SetDatabaseTypes(previousMain, previousLog)
+		common.RedisEnabled, common.MemoryCacheEnabled, common.SessionSecret = previousRedis, previousMemory, previousSecret
+	})
+	db, _ := newAuditTestDatabase(t, "sqlite", "")
+	model.DB, model.LOG_DB = db, db
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}))
+	user := model.User{Username: "progressive-root", AffCode: "progressive", Password: "unused", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+	require.NoError(t, db.Create(&user).Error)
+	bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "progressive-fixture")
+	require.NoError(t, err)
+	t.Setenv("DASHBOARD_BUSINESS_SOURCES", "")
+	t.Setenv("DASHBOARD_BUSINESS_SOURCE", "")
+	t.Setenv("DASHBOARD_METRIC_NODES", "")
+	for _, test := range []struct {
+		name, fast string
+		onlySlow   bool
+		cancel     bool
+		historical bool
+		legacy     bool
+	}{
+		{"fast value before blocked history", "value", false, false, false, false},
+		{"empty fast source still follows history", "empty", false, false, false, false},
+		{"failed fast source retains unavailable coverage", "failed", false, false, false, false},
+		{"cancel during pending history", "value", false, true, false, false},
+		{"range-only query keeps ordinary snapshot", "value", true, false, false, false},
+		{"historical query receives progressive data", "value", false, false, true, false},
+		{"unnegotiated client receives complete snapshot", "value", false, false, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			release, historyStarted := make(chan struct{}), make(chan struct{})
+			var startOnce, releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			defer unblock()
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.NoError(t, r.ParseForm())
+				refs := regexp.MustCompile(`"dashboard_ref","(q[0-9]+)"`).FindAllStringSubmatch(r.Form.Get("query"), -1)
+				if r.URL.Path == "/api/v1/query_range" {
+					startOnce.Do(func() { close(historyStarted) })
+					if !test.onlySlow && !test.legacy && test.fast == "value" {
+						select {
+						case <-release:
+						case <-r.Context().Done():
+							return
+						}
+					}
+				} else if test.fast == "failed" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				rows := []any{}
+				kind := "vector"
+				for _, ref := range refs {
+					row := map[string]any{"metric": map[string]string{"dashboard_ref": ref[1], "node": "fixture"}}
+					if r.URL.Path == "/api/v1/query_range" {
+						kind = "matrix"
+						at, err := strconv.ParseInt(r.Form.Get("start"), 10, 64)
+						require.NoError(t, err)
+						row["values"] = [][]any{{at, "7"}, {at + 5, "9"}}
+					} else {
+						if test.fast == "empty" {
+							continue
+						}
+						at, err := strconv.ParseInt(r.Form.Get("time"), 10, 64)
+						require.NoError(t, err)
+						row["value"] = []any{at, "3"}
+					}
+					rows = append(rows, row)
+				}
+				body, err := common.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": kind, "result": rows}})
+				require.NoError(t, err)
+				_, _ = w.Write(body)
+			}))
+			defer upstream.Close()
+			t.Setenv("PROMETHEUS_QUERY_URL", upstream.URL)
+			handlerFinished := make(chan struct{})
+			router := gin.New()
+			router.POST("/api/dashboard/stream", middleware.AdminAuth(), func(c *gin.Context) {
+				defer close(handlerFinished)
+				StreamDashboard(c)
+			})
+			server := httptest.NewServer(router)
+			defer server.Close()
+			requestCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			rolling := !test.historical
+			at := time.Now().Unix() / 5 * 5000
+			query := model.DashboardQuery{From: at - 60000, To: at, IntervalMS: 5000, Rolling: &rolling, PointDeltas: true, Queries: []model.DashboardTarget{{RefID: "fast_" + test.fast + fmt.Sprint(test.cancel), Metric: "monitor_active_requests", Instant: true}, {RefID: "qps", Metric: "monitor_requests_rate", Instant: true}, {RefID: "slow", Metric: "monitor_requests_rate", GroupBy: "node"}}}
+			if test.onlySlow {
+				query.Queries = query.Queries[2:]
+			}
+			require.NoError(t, model.ValidateDashboardQuery(&query))
+			body, err := common.Marshal(query)
+			require.NoError(t, err)
+			request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, server.URL+"/api/dashboard/stream", bytes.NewReader(body))
+			require.NoError(t, err)
+			request.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+			request.Header.Set("Content-Type", "application/json")
+			if !test.legacy {
+				request.Header.Set("X-Dashboard-Progressive", "1")
+			}
+			response, err := server.Client().Do(request)
+			require.NoError(t, err)
+			defer response.Body.Close()
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			reader := bufio.NewReader(response.Body)
+			event, first := readDashboardStreamTestEvent(t, reader)
+			require.Equal(t, "snapshot", event)
+			require.NotNil(t, first.DashboardQueryResult)
+			if test.onlySlow || test.legacy || test.fast != "value" {
+				if test.legacy {
+					require.NotNil(t, first.Complete)
+					assert.True(t, *first.Complete, "legacy clients must receive only the completed first snapshot")
+				}
+				for first.Complete != nil && !*first.Complete {
+					_, first = readDashboardStreamTestEvent(t, reader)
+				}
+				require.Len(t, first.Coverage, len(query.Queries))
+				for _, coverage := range first.Coverage {
+					assert.NotEqual(t, "dashboard_source_preparing", coverage.Reason)
+					if test.fast != "value" && strings.HasPrefix(coverage.RefID, "fast_") {
+						assert.Contains(t, []string{"monitoring_no_samples", "monitoring_source_unavailable"}, coverage.Reason)
+					}
+				}
+			} else {
+				require.Len(t, first.Coverage, 3)
+				require.NotNil(t, first.Complete)
+				assert.False(t, *first.Complete)
+				for _, coverage := range first.Coverage {
+					if coverage.RefID == "slow" {
+						assert.Equal(t, "dashboard_source_preparing", coverage.Reason)
+					}
+				}
+				require.Len(t, first.Series, 2, "both concurrency and QPS arrive before the blocked range")
+				if test.fast == "value" {
+					require.NotNil(t, first.Series[0].Points[0].Value)
+					assert.Equal(t, 3.0, *first.Series[0].Points[0].Value)
+				} else {
+					assert.Nil(t, first.Series[0].Points[0].Value)
+					assert.Contains(t, []string{"monitoring_no_samples", "monitoring_source_unavailable"}, first.Coverage[0].Reason)
+				}
+				select {
+				case <-historyStarted:
+				case <-requestCtx.Done():
+					t.Fatal("the pending history source did not start")
+				}
+				if !test.cancel {
+					unblock()
+					slowReceived := false
+					for {
+						event, update := readDashboardStreamTestEvent(t, reader)
+						require.Equal(t, "update", event)
+						for _, series := range update.Series {
+							assert.Equal(t, "slow", series.RefID, "unchanged fast points must not be sent twice")
+							slowReceived = slowReceived || series.RefID == "slow"
+						}
+						require.Len(t, update.Coverage, 3, "all source coverages remain available")
+						assert.Empty(t, update.RemovedSeries)
+						if update.Complete != nil && *update.Complete {
+							for _, coverage := range update.Coverage {
+								assert.NotEqual(t, "dashboard_source_preparing", coverage.Reason)
+							}
+							break
+						}
+					}
+					assert.True(t, slowReceived)
+				}
+			}
+			cancel()
+			_, _ = io.Copy(io.Discard, response.Body)
+			select {
+			case <-handlerFinished:
+			case <-time.After(2 * time.Second):
+				t.Fatal("request cancellation did not finish the stream and pending wrapper")
+			}
+			unblock()
+		})
+	}
+}
+
+func TestDashboardQueryProgressSharedCancellation(t *testing.T) {
+	fastGate, slowGate := make(chan struct{}), make(chan struct{})
+	var fastOnce, slowOnce sync.Once
+	openFast := func() { fastOnce.Do(func() { close(fastGate) }) }
+	openSlow := func() { slowOnce.Do(func() { close(slowGate) }) }
+	defer openFast()
+	defer openSlow()
+	var reads atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads.Add(1)
+		require.NoError(t, r.ParseForm())
+		kind, ref, gate := "vector", "q0", fastGate
+		if r.URL.Path == "/api/v1/query_range" {
+			kind, ref, gate = "matrix", "q1", slowGate
+		}
+		select {
+		case <-gate:
+		case <-r.Context().Done():
+			return
+		}
+		row := map[string]any{"metric": map[string]string{"dashboard_ref": ref}}
+		field := "time"
+		if kind == "matrix" {
+			field = "start"
+		}
+		at, err := strconv.ParseInt(r.Form.Get(field), 10, 64)
+		require.NoError(t, err)
+		if kind == "matrix" {
+			row["values"] = [][]any{{at, "7"}}
+		} else {
+			row["value"] = []any{at, "3"}
+		}
+		body, err := common.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": kind, "result": []any{row}}})
+		require.NoError(t, err)
+		_, _ = w.Write(body)
+	}))
+	defer upstream.Close()
+	t.Setenv("PROMETHEUS_QUERY_URL", upstream.URL)
+	t.Setenv("DASHBOARD_BUSINESS_SOURCES", "")
+	t.Setenv("DASHBOARD_BUSINESS_SOURCE", "")
+	t.Setenv("DASHBOARD_METRIC_NODES", "")
+	at := time.Now().Unix() / 5 * 5000
+	query := model.DashboardQuery{From: at - 60000, To: at, IntervalMS: 5000, Queries: []model.DashboardTarget{{RefID: "sharedFast", Metric: "monitor_active_requests", Instant: true}, {RefID: "sharedSlow", Metric: "monitor_requests_rate"}}}
+	require.NoError(t, model.ValidateDashboardQuery(&query))
+	encoded, err := common.Marshal(query)
+	require.NoError(t, err)
+	key := sha256.Sum256(append([]byte(fmt.Sprintf("%p/%p/%s/%s/", model.DB, model.LOG_DB, os.Getenv("DASHBOARD_BUSINESS_SOURCE"), os.Getenv("DASHBOARD_METRIC_NODES"))), encoded...))
+	ctxA, cancelA := context.WithCancel(t.Context())
+	defer cancelA()
+	ctxB, cancelB := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancelB()
+	fastA, fastB, slowB := make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
+	resultA, resultB := make(chan error, 1), make(chan *model.DashboardQueryResult, 1)
+	go func() {
+		_, err := cachedDashboardQuery(ctxA, query, func(part *model.DashboardQueryResult) {
+			for _, series := range part.Series {
+				if series.RefID == "sharedFast" {
+					fastA <- struct{}{}
+				}
+			}
+		})
+		resultA <- err
+	}()
+	go func() {
+		value, err := cachedDashboardQuery(ctxB, query, func(part *model.DashboardQueryResult) {
+			for _, series := range part.Series {
+				if series.RefID == "sharedFast" {
+					fastB <- struct{}{}
+				} else if series.RefID == "sharedSlow" {
+					slowB <- struct{}{}
+				}
+			}
+		})
+		assert.NoError(t, err)
+		resultB <- value
+	}()
+	require.Eventually(t, func() bool {
+		dashboardQueries.Lock()
+		defer dashboardQueries.Unlock()
+		return len(dashboardQueries.listeners[key]) == 2
+	}, time.Second, time.Millisecond, "both subscribers must join the same shared work before releasing its source")
+	openFast()
+	for _, arrived := range []chan struct{}{fastA, fastB} {
+		select {
+		case <-arrived:
+		case <-ctxB.Done():
+			t.Fatal("a subscriber missed the completed fast batch")
+		}
+	}
+	cancelA()
+	require.ErrorIs(t, <-resultA, context.Canceled)
+	openSlow()
+	select {
+	case value := <-resultB:
+		require.NotNil(t, value)
+		require.Len(t, value.Series, 2)
+	case <-ctxB.Done():
+		t.Fatal("cancelling one subscriber interrupted the other")
+	}
+	assert.EqualValues(t, 2, reads.Load(), "one instant and one range read are shared by both subscribers")
+	dashboardQueries.Lock()
+	assert.Empty(t, dashboardQueries.listeners[key])
+	dashboardQueries.Unlock()
 }
 
 func TestPersonalDashboardDatabaseMatrix(t *testing.T) {
@@ -382,20 +815,104 @@ func TestDashboardConfigCapabilities(t *testing.T) {
 	assert.ErrorIs(t, c.Validate(true), dto.ErrDashboardConfigInvalid)
 }
 
+func TestGatewayActivityCalendarRanges(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.FixedZone("CST", 8*3600)).Unix()
+	for _, tc := range []struct {
+		name    string
+		seconds int64
+		hours   int
+	}{
+		{"yesterday", 86400, 24},
+		{"today including a partial hour", 3600 + 651, 2},
+		{"first minute of the day", 20, 1},
+		{"seven calendar days", 6*86400 + 651, 145},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end := start + tc.seconds - 1
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !assert.NoError(t, r.ParseForm()) {
+					return
+				}
+				if r.URL.Path == "/api/v1/query" {
+					assert.Equal(t, strconv.FormatInt(end, 10), r.Form.Get("time"))
+					assert.Contains(t, r.Form.Get("query"), fmt.Sprintf("[%ds]", tc.seconds))
+					_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+					return
+				}
+				last, err := strconv.ParseInt(r.Form.Get("end"), 10, 64)
+				if !assert.NoError(t, err) {
+					return
+				}
+				length := int64(3600)
+				if last == end && tc.seconds%3600 != 0 {
+					length = tc.seconds % 3600
+				}
+				assert.Contains(t, r.Form.Get("query"), fmt.Sprintf("[%ds]", length))
+				assert.LessOrEqual(t, last, end)
+				_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"scope":"total","stat":"requests"},"values":[[%d,"7"]]}]}}`, last)
+			}))
+			defer server.Close()
+			t.Setenv("PROMETHEUS_QUERY_URL", server.URL)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/summary?diagnostics=true&start_timestamp=%d&end_timestamp=%d", start, end), nil)
+			GetDashboardPerfMetricsSummary(c)
+			require.Equal(t, http.StatusOK, w.Code)
+			var response struct {
+				Data perfmetrics.GlobalPerformanceSummary `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(w.Body.Bytes(), &response))
+			assert.Equal(t, start, response.Data.WindowStart)
+			assert.Equal(t, end, response.Data.WindowEnd)
+			hours := response.Data.Diagnostics.Hours
+			require.Len(t, hours, tc.hours)
+			assert.Equal(t, start, hours[0].Ts)
+			assert.Equal(t, start+int64(tc.hours-1)*3600, hours[tc.hours-1].Ts)
+			require.NotNil(t, hours[tc.hours-1].RequestCount)
+			assert.Equal(t, 7.0, *hours[tc.hours-1].RequestCount)
+		})
+	}
+}
+
+func TestGatewayActivityInvalidRanges(t *testing.T) {
+	for _, params := range []string{
+		"start_timestamp=1700000000",
+		"start_timestamp=bad&end_timestamp=1700000000",
+		"start_timestamp=2&end_timestamp=1",
+		"start_timestamp=1&end_timestamp=700000",
+		"start_timestamp=9223372036854775807&end_timestamp=9223372036854775807",
+		"hours=24&start_timestamp=1&end_timestamp=3600",
+	} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/summary?diagnostics=true&"+params, nil)
+		GetDashboardPerfMetricsSummary(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code, params)
+	}
+}
+
 func TestLiveDashboardRequestAccess(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	previousComponent := common.AppComponent
+	t.Cleanup(func() { common.AppComponent = previousComponent })
+	t.Setenv("PROMETHEUS_QUERY_URL", "")
 	for _, tc := range []struct {
 		name, path   string
 		role, status int
 	}{
 		{"user denied", "/live", common.RoleCommonUser, http.StatusForbidden},
 		{"admin allowed", "/live", common.RoleAdminUser, http.StatusOK},
+		{"management requires shared monitoring", "/live", common.RoleAdminUser, http.StatusServiceUnavailable},
 		{"seconds rejected", "/live?seconds=123", common.RoleAdminUser, http.StatusBadRequest},
 		{"step rejected", "/live?step=2", common.RoleAdminUser, http.StatusBadRequest},
 		{"fraction rejected", "/live?seconds=900.5", common.RoleAdminUser, http.StatusBadRequest},
 		{"long model rejected", "/live?model=" + strings.Repeat("x", 129), common.RoleAdminUser, http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			common.AppComponent = common.ComponentAll
+			if tc.name == "management requires shared monitoring" {
+				common.AppComponent = common.ComponentManagement
+			}
 			r := gin.New()
 			r.GET("/live", func(c *gin.Context) { c.Set("role", tc.role); GetLiveDashboardMetrics(c) })
 			w := httptest.NewRecorder()

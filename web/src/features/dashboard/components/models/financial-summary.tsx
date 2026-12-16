@@ -31,6 +31,7 @@ import {
   summarizeDashboardFinance,
 } from '@/features/dashboard/lib/finance'
 import type { QuotaDataItem } from '@/features/dashboard/types'
+import type { GatewayCalendarPeriod } from '@/features/performance-metrics/api'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber, formatQuota } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
@@ -168,15 +169,28 @@ export function FinancialSummary(props: FinancialSummaryProps) {
   )
 }
 
-export function OverviewFinancialSummary({ hours }: { hours: 24 | 168 }) {
+export function OverviewFinancialSummary(
+  props:
+    | { hours: 24 | 168; period?: never }
+    | { hours?: never; period: GatewayCalendarPeriod }
+) {
   const { t } = useTranslation()
   const user = useAuthStore((state) => state.auth.user)
   const isAdmin = Boolean(user && user.role >= ROLE.ADMIN)
   const query = useQuery({
-    queryKey: ['dashboard', 'overview', 'finance', user?.id, user?.role, hours],
+    queryKey: [
+      'dashboard',
+      'overview',
+      'finance',
+      user?.id,
+      user?.role,
+      props.period ?? props.hours,
+    ],
     queryFn: async () => {
-      const end = Math.floor(Date.now() / 1000)
-      const start = end - (end % 3600) - (hours - 1) * 3600
+      const end = props.period?.end_timestamp ?? Math.floor(Date.now() / 1000)
+      const start = props.period
+        ? props.period.start_timestamp
+        : end - (end % 3600) - (props.hours - 1) * 3600
       const response = requireServerSuccess(
         await getUserQuotaDates(
           { start_timestamp: start, end_timestamp: end, default_time: 'hour' },
@@ -203,13 +217,13 @@ export function OverviewFinancialSummary({ hours }: { hours: 24 | 168 }) {
       />
     )
   }
+  let label = props.hours === 24 ? t('Last 24 hours') : t('Last 7 days')
+  if (props.period?.preset === 'today') label = t('Today')
+  if (props.period?.preset === 'yesterday') label = t('Yesterday')
   return (
     <FinancialSummary
       title={t('Financial summary')}
-      scope={[
-        t('All users'),
-        hours === 24 ? t('Last 24 hours') : t('Last 7 days'),
-      ].join(' · ')}
+      scope={[t('All users'), label].join(' · ')}
       data={query.data?.rows ?? []}
       trend={query.data?.trend}
       loading={query.isPending}

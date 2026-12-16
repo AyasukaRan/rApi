@@ -278,17 +278,26 @@ func syncSub2APIBills(ctx context.Context, channelID int) (int, error) {
 var sub2APIBillingOnce sync.Once
 
 func StartSub2APIBillingSync() {
+	StartSub2APIBillingSyncContext(context.Background())
+}
+
+func StartSub2APIBillingSyncContext(parent context.Context) {
+	if parent.Err() != nil {
+		return
+	}
 	sub2APIBillingOnce.Do(func() {
-		if !common.IsMasterNode {
+		if !common.IsMasterNode || !common.ComponentEnabled(common.ComponentJobs) {
 			return
 		}
+		componentWorkers.Add(1)
 		gopool.Go(func() {
+			defer componentWorkers.Done()
 			ticker := time.NewTicker(time.Minute)
 			defer ticker.Stop()
 			lastMetadata := int64(0)
 			repairSince := time.Now().Add(-24 * time.Hour).Unix()
-			for {
-				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+			for parent.Err() == nil {
+				ctx, cancel := context.WithTimeout(parent, 50*time.Second)
 				if model.Sub2APIStorageReady() {
 					bindings, err := model.ListSub2APIKeyBindings(0)
 					if err == nil {
@@ -307,10 +316,13 @@ func StartSub2APIBillingSync() {
 						accounts, listErr := model.ListSub2APIAccounts(0)
 						if listErr == nil {
 							for _, account := range accounts {
+								if parent.Err() != nil {
+									break
+								}
 								if account.NeedsLogin {
 									continue
 								}
-								metadataCtx, metadataCancel := context.WithTimeout(context.Background(), 90*time.Second)
+								metadataCtx, metadataCancel := context.WithTimeout(parent, 90*time.Second)
 								_, _ = SyncSub2APIInventory(metadataCtx, account.ID, false)
 								metadataCancel()
 							}
@@ -322,15 +334,18 @@ func StartSub2APIBillingSync() {
 							}
 						}
 						for channelID := range direct {
+							if parent.Err() != nil {
+								break
+							}
 							if channel, _, loadErr := sub2APIChannel(channelID); loadErr == nil {
-								directCtx, directCancel := context.WithTimeout(context.Background(), 30*time.Second)
+								directCtx, directCancel := context.WithTimeout(parent, 30*time.Second)
 								_ = SyncSub2APIDirectKeyRates(directCtx, channel)
 								directCancel()
 							}
 						}
 						lastMetadata = time.Now().Unix()
 						cancel()
-						ctx, cancel = context.WithTimeout(context.Background(), 50*time.Second)
+						ctx, cancel = context.WithTimeout(parent, 50*time.Second)
 					}
 					_, err = SyncSub2APIBills(ctx, 0)
 					if err != nil {
@@ -338,7 +353,11 @@ func StartSub2APIBillingSync() {
 					}
 				}
 				cancel()
-				<-ticker.C
+				select {
+				case <-parent.Done():
+					return
+				case <-ticker.C:
+				}
 			}
 		})
 	})

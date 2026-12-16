@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
@@ -64,6 +65,33 @@ func GetPerfMetricsSummary(c *gin.Context) {
 
 func GetDashboardPerfMetricsSummary(c *gin.Context) {
 	diagnostics, _ := strconv.ParseBool(c.Query("diagnostics"))
+	rawStart, hasStart := c.GetQuery("start_timestamp")
+	rawEnd, hasEnd := c.GetQuery("end_timestamp")
+	if hasStart || hasEnd {
+		start, startErr := strconv.ParseInt(rawStart, 10, 64)
+		end, endErr := strconv.ParseInt(rawEnd, 10, 64)
+		_, hasHours := c.GetQuery("hours")
+		now := time.Now().Unix()
+		if !diagnostics || hasHours || startErr != nil || endErr != nil || start <= 0 || start > end || end-start >= perfmetrics.MaxDashboardRangeSeconds || start > now || end > now+60 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		end = min(end, now)
+		var result any
+		var err error
+		if perfmetrics.GlobalMonitoringConfigured() {
+			result, err = perfmetrics.QueryGlobalDashboardRange(c.Request.Context(), start, end)
+		} else {
+			groups := append(lo.Keys(ratio_setting.GetGroupRatioCopy()), "auto")
+			result, err = perfmetrics.QueryDashboardSummaryRange(start, end, groups)
+		}
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusServiceUnavailable, common.NewMessage("Global monitoring is temporarily unavailable"))
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": result})
+		return
+	}
 	if diagnostics && perfmetrics.GlobalMonitoringConfigured() {
 		hours, err := strconv.ParseInt(c.DefaultQuery("hours", "24"), 10, 64)
 		if err != nil || hours < 1 || hours > 7*24 {
@@ -183,6 +211,10 @@ func GetLiveDashboardMetrics(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"success": true, "data": result})
+		return
+	}
+	if common.AppComponent == common.ComponentManagement {
+		common.ApiErrorStatus(c, http.StatusServiceUnavailable, common.NewMessage("Global monitoring is temporarily unavailable"))
 		return
 	}
 	result, accepted := perfmetrics.TryQueryLive(seconds, step, modelName)

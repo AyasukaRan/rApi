@@ -1,30 +1,44 @@
 package openai
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // The next upstream read stays blocked until the scanner closes its body.
@@ -719,4 +733,797 @@ func TestRealtimeReasoningRequiresUsageForEveryGeneratedTurn(t *testing.T) {
 		assert.Equal(t, turn.want, total.OutputTokenDetails.ReasoningTokens)
 	}
 	assert.Equal(t, 23, total.OutputTokens)
+}
+
+var realtimeFixtureUserSequence atomic.Int64
+
+// Live publication follows the log tail's global database reads. Its mutex
+// gives fixture cleanup a completion barrier; LogDelivered alone is earlier.
+func realtimeLogPublicationBarrier(t *testing.T, db *gorm.DB, userID int, requestID string) func() {
+	t.Helper()
+	// Clear earlier cases' pending references and overflow through the public
+	// final flush before this case can create a log or capture its cursor.
+	previousCtx, flushPrevious := context.WithCancel(context.Background())
+	previousDone := model.StartLiveLogFeed(previousCtx)
+	flushPrevious()
+	<-previousDone
+	ctx, stop := context.WithCancel(context.Background())
+	cursor := model.LiveLogCursor()
+	done := model.StartLiveLogFeed(ctx)
+	var once sync.Once
+	wait := func() {
+		t.Helper()
+		once.Do(func() {
+			defer func() { stop(); <-done }()
+			var consumed model.Log
+			require.Eventually(t, func() bool {
+				if consumed.Id == 0 {
+					if err := db.Select("id").Where("user_id = ? AND request_id = ? AND type = ?", userID, requestID, model.LogTypeConsume).Limit(1).Find(&consumed).Error; err != nil || consumed.Id == 0 {
+						return false
+					}
+				}
+				refs, next, reset := model.LiveLogChanges(cursor, userID)
+				cursor = next
+				if reset {
+					return false
+				}
+				for _, ref := range refs {
+					if ref.ID == consumed.Id && ref.UserID == userID {
+						return true
+					}
+				}
+				return false
+			}, 5*time.Second, 10*time.Millisecond, "the committed log must finish its publication tail before shared stores are restored")
+		})
+	}
+	t.Cleanup(func() {
+		// Socket/barrier cleanup is registered later and runs before this join.
+		joinCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := service.WaitSystemComponentRequests(joinCtx); err != nil {
+			stop()
+			<-done
+			t.Errorf("Realtime handler did not join: %v", err)
+			return
+		}
+		wait()
+	})
+	return wait
+}
+
+// A real upstream socket and a real SQL barrier hold response.done settlement
+// while the client disconnects. The HTTP lifecycle must still own that charge.
+func TestRealtimeDisconnectJoinsFinancialReader(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		turns     int
+		failToken bool
+	}{{"completed", 1, false}, {"atomic_token_failure", 1, true}, {"multiple_turns", 2, false}} {
+		t.Run(test.name, func(t *testing.T) {
+			db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "realtime.db")), &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+			oldDB, oldLog, oldRedis, oldBatch, oldExport, oldLogging := model.DB, model.LOG_DB, common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled
+			oldMain, oldLogType, oldComponent := common.MainDatabaseType(), common.LogDatabaseType(), common.AppComponent
+			model.DB, common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled = db, false, false, false, true
+			common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+			t.Setenv("SATELLITE_ROLE", "satellite")
+			t.Setenv("SATELLITE_NODE_ID", "realtime-fixture")
+			t.Setenv("REQUEST_SETTLEMENT_ENABLED", "true")
+			t.Setenv("REQUEST_SETTLEMENT_INTENT_DIR", t.TempDir())
+			t.Setenv("LOG_SQL_DSN", "")
+			common.AppComponent = common.ComponentGateway
+			require.NoError(t, model.InitLogDB())
+			common.AppComponent = oldComponent
+			t.Cleanup(func() {
+				model.DB, model.LOG_DB, common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled = oldDB, oldLog, oldRedis, oldBatch, oldExport, oldLogging
+				common.SetDatabaseTypes(oldMain, oldLogType)
+				common.AppComponent = oldComponent
+			})
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.SatelliteAccountingState{}, &model.Log{}, &model.SatelliteLogOutbox{}))
+			require.NoError(t, model.InitRequestSettlementStore())
+			require.NoError(t, model.InitRequestSettlementJournal())
+			user := model.User{Id: 810000 + int(realtimeFixtureUserSequence.Add(1)), Username: "realtime-fixture", AffCode: "realtime-fixture", Quota: 100, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			waitForLogPublication := realtimeLogPublicationBarrier(t, db, user.Id, "realtime-tail")
+			token := model.Token{UserId: user.Id, Key: "realtime-fixture", RemainQuota: 100, Status: common.TokenStatusEnabled, ExpiredTime: -1}
+			require.NoError(t, db.Create(&token).Error)
+			channel := model.Channel{Name: "realtime-fixture", Key: "unused", Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&channel).Error)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var enteredOnce, releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+			finalReady, finalAllowed := make(chan struct{}), make(chan struct{})
+			var finalOnce sync.Once
+			allowFinal := func() { finalOnce.Do(func() { close(finalAllowed) }) }
+			t.Cleanup(allowFinal)
+			var turnPhase atomic.Bool
+			var walletWrites, tokenWrites atomic.Int64
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:realtime-financial-tail", func(tx *gorm.DB) {
+				if !turnPhase.Load() {
+					return
+				}
+				if tx.Statement.Table == "users" && walletWrites.Add(1) == int64(test.turns) {
+					enteredOnce.Do(func() { close(entered) })
+					<-release
+				}
+				if tx.Statement.Table == "tokens" {
+					tokenWrites.Add(1)
+					if test.failToken {
+						tx.AddError(errors.New("injected token settlement failure"))
+					}
+				}
+			}))
+			peerCh := make(chan *websocket.Conn, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err == nil {
+					peerCh <- conn
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			type outcome struct {
+				usage *dto.RealtimeUsage
+				err   *types.NewAPIError
+			}
+			result := make(chan outcome, 1)
+			gateway := httptest.NewServer(service.TrackSystemComponentRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				client, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer client.Close()
+				ctx, _ := gin.CreateTestContext(w)
+				ctx.Request = r
+				ctx.Set(common.RequestIdKey, "realtime-tail")
+				ctx.Set("username", user.Username)
+				noReminder := false
+				info := &relaycommon.RelayInfo{ClientWs: client, UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: "realtime-tail", RelayFormat: types.RelayFormatOpenAIRealtime, OriginModelName: "fixture", StartTime: time.Now(), ForcePreConsume: true, UserSetting: dto.UserSetting{BillingPreference: "wallet_only", QuotaWarningEnabled: &noReminder}, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id, UpstreamModelName: "fixture"}, PriceData: hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+				defer service.ReleaseRealtimeOwner(info)
+				if apiErr := service.PreConsumeBilling(ctx, 10, info); apiErr != nil {
+					result <- outcome{err: apiErr}
+					return
+				}
+				turnPhase.Store(true)
+				target, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(upstream.URL, "http"), nil)
+				if err != nil {
+					return
+				}
+				defer target.Close()
+				info.TargetWs = target
+				apiErr, usage := OpenaiRealtimeHandler(ctx, info)
+				turnPhase.Store(false)
+				if test.failToken {
+					close(finalReady)
+					<-finalAllowed
+				}
+				if usage != nil {
+					service.PostWssConsumeQuota(ctx, info, info.UpstreamModelName, usage, nil)
+				}
+				result <- outcome{usage: usage, err: apiErr}
+			})))
+			t.Cleanup(gateway.Close)
+			t.Cleanup(allowFinal)
+			t.Cleanup(unblock)
+			client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http"), nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = client.Close() })
+			var peer *websocket.Conn
+			select {
+			case peer = <-peerCh:
+			case out := <-result:
+				t.Fatalf("pre-consumption failed: %v", out.err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("gateway did not finish pre-consumption")
+			}
+			t.Cleanup(func() { _ = peer.Close() })
+			event := []byte(`{"type":"response.done","response":{"usage":{"total_tokens":20,"input_tokens":10,"output_tokens":10,"input_token_details":{"text_tokens":10},"output_token_details":{"text_tokens":10}}}}`)
+			for range test.turns - 1 {
+				require.NoError(t, peer.WriteMessage(websocket.TextMessage, event))
+				require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+				_, reply, err := client.ReadMessage()
+				require.NoError(t, err)
+				assert.Contains(t, string(reply), "response.done")
+				var during model.User
+				require.NoError(t, db.First(&during, user.Id).Error)
+				assert.Equal(t, 80, during.Quota, "first turn includes rather than adds the initial reservation")
+			}
+			require.NoError(t, peer.WriteMessage(websocket.TextMessage, event))
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("response.done did not enter billing SQL")
+			}
+			require.NoError(t, client.Close())
+			require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
+			_, _, err = peer.ReadMessage()
+			require.Error(t, err, "the session shutdown closes its peer socket before joining SQL")
+			var timeout net.Error
+			if errors.As(err, &timeout) {
+				assert.False(t, timeout.Timeout(), "peer socket must close before the financial barrier is released")
+			}
+			canceled, cancel := context.WithCancel(context.Background())
+			cancel()
+			assert.ErrorIs(t, service.WaitSystemComponentRequests(canceled), context.Canceled, "HTTP must still own the blocked financial reader")
+			select {
+			case <-result:
+				t.Error("handler returned before its SQL tail completed")
+			default:
+			}
+			unblock()
+			if test.failToken {
+				select {
+				case <-finalReady:
+				case <-time.After(5 * time.Second):
+					t.Fatal("failed turn did not reach final checkpoint replay")
+				}
+				var heldUser model.User
+				var heldToken model.Token
+				require.NoError(t, db.First(&heldUser, user.Id).Error)
+				require.NoError(t, db.First(&heldToken, token.Id).Error)
+				assert.Equal(t, 90, heldUser.Quota, "failed checkpoint must atomically retain only the initial reservation")
+				assert.Equal(t, 90, heldToken.RemainQuota)
+				allowFinal()
+			}
+			select {
+			case out := <-result:
+				require.Nil(t, out.err)
+				require.NotNil(t, out.usage)
+				assert.Equal(t, 20*test.turns, out.usage.TotalTokens)
+			case <-time.After(5 * time.Second):
+				t.Fatal("handler did not join readers and settle")
+			}
+			require.NoError(t, service.WaitSystemComponentRequests(t.Context()))
+			waitForLogPublication()
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, 100-20*test.turns, user.Quota)
+			assert.Equal(t, 20*test.turns, user.UsedQuota)
+			assert.Equal(t, 1, user.RequestCount)
+			assert.EqualValues(t, test.turns, walletWrites.Load())
+			assert.EqualValues(t, test.turns, tokenWrites.Load())
+			assert.Equal(t, 100-20*test.turns, token.RemainQuota, "final settlement repairs an uncommitted token delta without charging the wallet again")
+			assert.Equal(t, 20*test.turns, token.UsedQuota)
+			var logs []model.Log
+			require.NoError(t, db.Where("request_id = ?", "realtime-tail").Find(&logs).Error)
+			require.Len(t, logs, 1)
+			assert.Equal(t, 20*test.turns, logs[0].Quota)
+		})
+	}
+}
+
+func TestRealtimePendingKeepsControlFramesFlowing(t *testing.T) {
+	for _, scenario := range []string{"recover", "denied_audio_disconnect", "cleared_audio_append", "cleared_audio_commit", "targeted_cancel", "success_exhausted_audio", "success_daily_exhausted_audio", "success_audio_fast_path"} {
+		t.Run(scenario, func(t *testing.T) {
+			disconnectPending := scenario == "denied_audio_disconnect"
+			successAudio := strings.HasPrefix(scenario, "success_")
+			initialBalance, dailyLimit := 100, 100
+			if scenario == "success_exhausted_audio" {
+				initialBalance = 20
+			}
+			if scenario == "success_daily_exhausted_audio" {
+				dailyLimit = 20
+			}
+			db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "realtime-pending.db")), &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+			oldDB, oldLog, oldRedis, oldBatch, oldExport, oldLogging := model.DB, model.LOG_DB, common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled
+			oldMain, oldLogType, oldComponent := common.MainDatabaseType(), common.LogDatabaseType(), common.AppComponent
+			model.DB, common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled = db, false, false, false, true
+			common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+			t.Setenv("SATELLITE_ROLE", "satellite")
+			t.Setenv("SATELLITE_NODE_ID", "realtime-pending-fixture")
+			intentDirectory := t.TempDir()
+			t.Setenv("REQUEST_SETTLEMENT_ENABLED", "true")
+			t.Setenv("REQUEST_SETTLEMENT_INTENT_DIR", intentDirectory)
+			t.Setenv("LOG_SQL_DSN", "")
+			common.AppComponent = common.ComponentGateway
+			require.NoError(t, model.InitLogDB())
+			common.AppComponent = oldComponent
+			t.Cleanup(func() {
+				model.DB, model.LOG_DB, common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled, common.LogConsumeEnabled = oldDB, oldLog, oldRedis, oldBatch, oldExport, oldLogging
+				common.SetDatabaseTypes(oldMain, oldLogType)
+				common.AppComponent = oldComponent
+			})
+			require.NoError(t, i18n.Init())
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.SatelliteAccountingState{}, &model.Log{}, &model.SatelliteLogOutbox{}, &model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.DailyQuotaHistoryState{}))
+			require.NoError(t, model.InitRequestSettlementStore())
+			require.NoError(t, model.InitRequestSettlementJournal())
+			user := model.User{Id: 820000 + int(realtimeFixtureUserSequence.Add(1)), Username: "realtime-pending", AffCode: "realtime-pending", Quota: initialBalance, DailyQuotaLimit: dailyLimit, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			waitForLogPublication := realtimeLogPublicationBarrier(t, db, user.Id, "realtime-pending-session")
+			token := model.Token{UserId: user.Id, Key: "realtime-pending-key", RemainQuota: 100, Status: common.TokenStatusEnabled, ExpiredTime: -1}
+			require.NoError(t, db.Create(&token).Error)
+			channel := model.Channel{Name: "realtime-pending", Key: "unused", Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&channel).Error)
+			started := time.Now()
+			require.NoError(t, db.Create(&model.DailyQuotaHistoryState{NodeID: model.DailyQuotaNodeID(), ReadyDay: model.DailyQuotaDay(started.Unix()), ProjectionReady: true}).Error)
+			var failReceipt, blockBudget, warmAudio atomic.Bool
+			var failedReceipts, warmQueries atomic.Int64
+			budgetEntered, releaseBudget := make(chan struct{}), make(chan struct{})
+			var enteredOnce, releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(releaseBudget) }) }
+			require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:realtime-pending-receipt", func(tx *gorm.DB) {
+				if tx.Statement.Table == "request_realtime_receipts" && failReceipt.Load() {
+					failedReceipts.Add(1)
+					tx.AddError(errors.New("receipt storage unavailable"))
+				}
+			}))
+			require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:realtime-pending-budget", func(tx *gorm.DB) {
+				if warmAudio.Load() {
+					warmQueries.Add(1)
+				}
+				if blockBudget.Load() && tx.Statement.Table == "users" && slices.Contains(tx.Statement.Selects, "quota") && slices.Contains(tx.Statement.Selects, "status") {
+					enteredOnce.Do(func() { close(budgetEntered) })
+					<-releaseBudget
+				}
+			}))
+			t.Cleanup(func() {
+				require.NoError(t, db.Callback().Create().Remove("test:realtime-pending-receipt"))
+				require.NoError(t, db.Callback().Query().Remove("test:realtime-pending-budget"))
+			})
+			peerCh := make(chan *websocket.Conn, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err == nil {
+					peerCh <- conn
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			type outcome struct {
+				usage *dto.RealtimeUsage
+				err   error
+			}
+			result := make(chan outcome, 1)
+			gateway := httptest.NewServer(service.TrackSystemComponentRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				client, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err != nil {
+					result <- outcome{err: err}
+					return
+				}
+				defer client.Close()
+				ctx, _ := gin.CreateTestContext(w)
+				ctx.Request = r
+				ctx.Set(common.RequestIdKey, "realtime-pending-session")
+				ctx.Set("username", user.Username)
+				noReminder := false
+				info := &relaycommon.RelayInfo{ClientWs: client, UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: "realtime-pending-session", RelayFormat: types.RelayFormatOpenAIRealtime, OriginModelName: "fixture", StartTime: started, ForcePreConsume: true, InputAudioFormat: "pcm16", UserSetting: dto.UserSetting{BillingPreference: "wallet_only", QuotaWarningEnabled: &noReminder}, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id, UpstreamModelName: "fixture"}, PriceData: hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, AudioRatio: 1, AudioCompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+				defer service.ReleaseRealtimeOwner(info)
+				if apiErr := service.PreConsumeBilling(ctx, 10, info); apiErr != nil {
+					result <- outcome{err: apiErr}
+					return
+				}
+				if _, err := model.StageDailyQuotaOperation(r.Context(), info.RequestId, user.Id, started.Unix(), "reserve", 10); err != nil {
+					result <- outcome{err: err}
+					return
+				}
+				info.DailyQuotaTracked = true
+				target, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(upstream.URL, "http"), nil)
+				if err != nil {
+					result <- outcome{err: err}
+					return
+				}
+				defer target.Close()
+				info.TargetWs = target
+				apiErr, usage := OpenaiRealtimeHandler(ctx, info)
+				if usage != nil {
+					service.PostWssConsumeQuota(ctx, info, info.UpstreamModelName, usage, nil)
+				}
+				if apiErr != nil {
+					result <- outcome{usage: usage, err: apiErr}
+					return
+				}
+				result <- outcome{usage: usage}
+			})))
+			t.Cleanup(gateway.Close)
+			client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http"), nil)
+			require.NoError(t, err)
+			var peer *websocket.Conn
+			type clientRead struct {
+				event dto.RealtimeEvent
+				err   error
+			}
+			clientEvents := make(chan clientRead, 16)
+			peerEvents := make(chan clientRead, 16)
+			var peerReadDone chan struct{}
+			readCtx, cancelReads := context.WithCancel(t.Context())
+			readDone := make(chan struct{})
+			go func() {
+				defer close(readDone)
+				for {
+					_, raw, err := client.ReadMessage()
+					var event dto.RealtimeEvent
+					if err == nil {
+						err = common.Unmarshal(raw, &event)
+					}
+					select {
+					case clientEvents <- clientRead{event, err}:
+					case <-readCtx.Done():
+						return
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+			t.Cleanup(func() {
+				unblock()
+				cancelReads()
+				_ = client.Close()
+				<-readDone
+				if peer != nil {
+					_ = peer.Close()
+				}
+				if peerReadDone != nil {
+					<-peerReadDone
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				require.NoError(t, service.WaitSystemComponentRequests(ctx))
+			})
+			select {
+			case peer = <-peerCh:
+			case out := <-result:
+				t.Fatalf("failed to open Realtime session: %v", out.err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Realtime session did not open")
+			}
+			peerReadDone = make(chan struct{})
+			go func() {
+				defer close(peerReadDone)
+				for {
+					_, raw, err := peer.ReadMessage()
+					var event dto.RealtimeEvent
+					if err == nil {
+						err = common.Unmarshal(raw, &event)
+					}
+					select {
+					case peerEvents <- clientRead{event, err}:
+					case <-readCtx.Done():
+						return
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+			read := func(conn *websocket.Conn) dto.RealtimeEvent {
+				t.Helper()
+				events := peerEvents
+				if conn == client {
+					events = clientEvents
+				}
+				select {
+				case read := <-events:
+					require.NoError(t, read.err)
+					return read.event
+				case <-time.After(5 * time.Second):
+					t.Fatal("WebSocket event did not arrive")
+				}
+				return dto.RealtimeEvent{}
+			}
+			send := func(conn *websocket.Conn, raw string) {
+				t.Helper()
+				require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(raw)))
+			}
+			// Ordinary audio controls keep their established zero-query relay path.
+			warmAudio.Store(true)
+			send(client, `{"type":"input_audio_buffer.append","event_id":"warm-audio","audio":"AAA="}`)
+			require.Equal(t, "warm-audio", read(peer).EventId)
+			send(client, `{"type":"input_audio_buffer.commit","event_id":"warm-commit"}`)
+			require.Equal(t, "warm-commit", read(peer).EventId)
+			warmAudio.Store(false)
+			assert.Zero(t, warmQueries.Load())
+			failReceipt.Store(!successAudio)
+			send(peer, `{"type":"response.done","event_id":"turn-1","response":{"usage":{"total_tokens":20,"input_tokens":10,"output_tokens":10,"input_token_details":{"text_tokens":10},"output_token_details":{"text_tokens":10}}}}`)
+			first := read(client)
+			require.Equal(t, "response.done", first.Type)
+			require.Equal(t, "turn-1", first.EventId)
+			turns := 1
+			if successAudio {
+				assert.Zero(t, failedReceipts.Load())
+				var checkpoint model.RequestSettlement
+				require.NoError(t, db.First(&checkpoint, "request_id = ?", "realtime-pending-session").Error)
+				assert.EqualValues(t, 1, checkpoint.RealtimeSequence)
+				if scenario == "success_audio_fast_path" {
+					warmQueries.Store(0)
+					warmAudio.Store(true)
+					send(client, `{"type":"input_audio_buffer.append","event_id":"checked-audio","audio":"AAA="}`)
+					require.Equal(t, "checked-audio", read(peer).EventId)
+					assert.Positive(t, warmQueries.Load(), "the first audio frame after completed usage checks the remaining budget")
+					warmQueries.Store(0)
+					send(client, `{"type":"input_audio_buffer.append","event_id":"fast-audio","audio":"AAA="}`)
+					require.Equal(t, "fast-audio", read(peer).EventId)
+					send(client, `{"type":"input_audio_buffer.commit","event_id":"fast-commit"}`)
+					require.Equal(t, "fast-commit", read(peer).EventId)
+					warmAudio.Store(false)
+					assert.Zero(t, warmQueries.Load(), "later audio frames reuse that successful admission until another observed turn")
+				} else {
+					for _, kind := range []string{"input_audio_buffer.append", "input_audio_buffer.commit"} {
+						raw := fmt.Sprintf(`{"type":%q,"event_id":"exhausted-audio","audio":%q}`, kind, strings.Repeat("A", 64000))
+						deadline := time.Now().Add(5 * time.Second)
+						for {
+							require.True(t, time.Now().Before(deadline), "exhausted audio admission did not return a budget rejection")
+							send(client, raw)
+							rejected := read(client)
+							require.Equal(t, "error", rejected.Type)
+							require.Equal(t, "exhausted-audio", rejected.EventId)
+							require.NotNil(t, rejected.Error)
+							if rejected.Error.Code == "billing_pending" {
+								continue
+							}
+							require.Equal(t, "billing_unavailable", rejected.Error.Code)
+							break
+						}
+					}
+					send(client, `{"type":"response.cancel","event_id":"cancel-exhausted"}`)
+					require.Equal(t, "cancel-exhausted", read(peer).EventId)
+					send(client, `{"type":"input_audio_buffer.clear","event_id":"clear-exhausted"}`)
+					require.Equal(t, "clear-exhausted", read(peer).EventId)
+				}
+			} else {
+				require.Positive(t, failedReceipts.Load())
+				var pending model.RequestSettlement
+				require.NoError(t, db.First(&pending, "request_id = ?", "realtime-pending-session").Error)
+				assert.Zero(t, pending.RealtimeSequence)
+				journal, err := filepath.Glob(filepath.Join(intentDirectory, "*", "*.json"))
+				require.NoError(t, err)
+				require.Len(t, journal, 1, "the observed turn remains durable while its SQL receipt is unavailable")
+				var before model.User
+				require.NoError(t, db.First(&before, user.Id).Error)
+				assert.Equal(t, 90, before.Quota)
+				for _, item := range []struct{ kind, id string }{{"response.create", "blocked-create"}, {"input_audio_buffer.append", "blocked-audio"}, {"input_audio_buffer.commit", "blocked-commit"}} {
+					audio := "AAA="
+					if item.kind == "input_audio_buffer.append" {
+						audio = strings.Repeat("A", 64000)
+					}
+					send(client, fmt.Sprintf(`{"type":%q,"event_id":%q,"audio":%q}`, item.kind, item.id, audio))
+					rejected := read(client)
+					require.Equal(t, "error", rejected.Type)
+					require.Equal(t, item.id, rejected.EventId)
+					require.NotNil(t, rejected.Error)
+					assert.Equal(t, "billing_pending", rejected.Error.Code)
+				}
+				// A marker proves none of the rejected generation/audio events leaked.
+				send(client, `{"type":"response.cancel","event_id":"cancel-pending"}`)
+				require.Equal(t, "cancel-pending", read(peer).EventId)
+				send(client, `{"type":"input_audio_buffer.clear","event_id":"clear-pending"}`)
+				require.Equal(t, "clear-pending", read(peer).EventId)
+				failReceipt.Store(false)
+				if !disconnectPending {
+					blockBudget.Store(true)
+					queuedType := "response.create"
+					if scenario == "cleared_audio_append" {
+						queuedType = "input_audio_buffer.append"
+					}
+					if scenario == "cleared_audio_commit" {
+						queuedType = "input_audio_buffer.commit"
+					}
+					queued := fmt.Sprintf(`{"type":%q,"event_id":"queued-event","audio":%q}`, queuedType, strings.Repeat("A", 64000))
+					send(client, queued)
+					admissionDeadline := time.After(5 * time.Second)
+				waitBudget:
+					for {
+						select {
+						case <-budgetEntered:
+							break waitBudget
+						case read := <-clientEvents:
+							require.NoError(t, read.err)
+							require.Equal(t, "queued-event", read.event.EventId)
+							require.NotNil(t, read.event.Error)
+							require.Equal(t, "billing_pending", read.event.Error.Code)
+							// Receiving an error may precede the previous task's deferred slot
+							// release. Retry only after its explicit response, never a timed sleep.
+							send(client, queued)
+						case out := <-result:
+							t.Fatalf("session ended during admission: %v", out.err)
+						case <-admissionDeadline:
+							t.Fatal("admission did not reach its SQL balance check")
+						}
+					}
+					if scenario == "targeted_cancel" {
+						send(client, `{"type":"response.cancel","event_id":"cancel-during-sql","response_id":"an-older-upstream-response"}`)
+					} else {
+						send(client, `{"type":"response.cancel","event_id":"cancel-during-sql"}`)
+					}
+					require.Equal(t, "cancel-during-sql", read(peer).EventId)
+					send(client, `{"type":"input_audio_buffer.clear","event_id":"clear-during-sql"}`)
+					require.Equal(t, "clear-during-sql", read(peer).EventId)
+					send(client, `{"type":"response.create","event_id":"bounded-extra-create"}`)
+					busy := read(client)
+					require.Equal(t, "error", busy.Type)
+					require.Equal(t, "bounded-extra-create", busy.EventId)
+					require.NotNil(t, busy.Error)
+					assert.Equal(t, "billing_pending", busy.Error.Code)
+					blockBudget.Store(false)
+					unblock()
+					if scenario == "targeted_cancel" {
+						require.Equal(t, "queued-event", read(peer).EventId, "cancelling an explicit older response cannot revoke a queued new create")
+					} else {
+						fresh := `{"type":"response.create","event_id":"fresh-create"}`
+						send(client, fresh)
+						forwardDeadline := time.After(5 * time.Second)
+					waitFresh:
+						for {
+							select {
+							case forwarded := <-peerEvents:
+								require.NoError(t, forwarded.err)
+								require.Equal(t, "fresh-create", forwarded.event.EventId, "cancelled or cleared queued events must never be sent after their control frame")
+								break waitFresh
+							case reply := <-clientEvents:
+								require.NoError(t, reply.err)
+								require.Equal(t, "fresh-create", reply.event.EventId)
+								require.NotNil(t, reply.event.Error)
+								require.Equal(t, "billing_pending", reply.event.Error.Code)
+								send(client, fresh)
+							case <-forwardDeadline:
+								t.Fatal("new create did not pass after cancelled admission released its slot")
+							}
+						}
+					}
+					if scenario == "recover" || scenario == "targeted_cancel" {
+						send(peer, `{"type":"response.done","event_id":"turn-2","response":{"usage":{"total_tokens":20,"input_tokens":10,"output_tokens":10,"input_token_details":{"text_tokens":10},"output_token_details":{"text_tokens":10}}}}`)
+						require.Equal(t, "turn-2", read(client).EventId)
+						turns = 2
+					}
+					// Audio variants disconnect without another usage event masking an invalid
+					// local count from the cleared, never-forwarded audio frame.
+				}
+			}
+			expected := 20 * turns
+			require.NoError(t, client.Close())
+			select {
+			case out := <-result:
+				require.NoError(t, out.err)
+				require.NotNil(t, out.usage)
+				assert.Equal(t, expected, out.usage.TotalTokens)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Realtime final settlement did not finish")
+			}
+			require.NoError(t, service.WaitSystemComponentRequests(t.Context()))
+			waitForLogPublication()
+			for range 2 {
+				require.NoError(t, model.DeliverRequestSettlementLog(t.Context(), "realtime-pending-session"))
+			}
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, initialBalance-expected, user.Quota)
+			assert.Equal(t, expected, user.UsedQuota)
+			assert.Equal(t, 1, user.RequestCount)
+			assert.Equal(t, 100-expected, token.RemainQuota)
+			assert.Equal(t, expected, token.UsedQuota)
+			var daily model.UserDailyQuota
+			require.NoError(t, db.First(&daily, "user_id = ? AND day = ?", user.Id, model.DailyQuotaDay(started.Unix())).Error)
+			assert.EqualValues(t, expected, daily.Used)
+			assert.Zero(t, daily.Reserved)
+			var receipts, outbox int64
+			require.NoError(t, db.Model(&model.RequestRealtimeReceipt{}).Where("request_id = ?", "realtime-pending-session").Count(&receipts).Error)
+			assert.EqualValues(t, turns, receipts)
+			var logs []model.Log
+			require.NoError(t, db.Where("request_id = ?", "realtime-pending-session").Find(&logs).Error)
+			require.Len(t, logs, 1)
+			assert.Equal(t, expected, logs[0].Quota)
+			assert.Equal(t, 10*turns, logs[0].PromptTokens)
+			assert.Equal(t, 10*turns, logs[0].CompletionTokens)
+			require.NoError(t, db.Model(&model.SatelliteLogOutbox{}).Where("kind = ? AND source_id = ?", "log", fmt.Sprint(logs[0].Id)).Count(&outbox).Error)
+			assert.EqualValues(t, 1, outbox)
+		})
+	}
+}
+
+// This test process mirrors the actual HTTP shutdown + hijacked-handler join.
+// It uses the production Realtime handler, not a mocked WebSocket lifecycle.
+func TestRealtimeMaintenanceProcess(t *testing.T) {
+	upstream := os.Getenv("TEST_REALTIME_UPSTREAM")
+	if upstream == "" {
+		return
+	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	result := make(chan *dto.RealtimeUsage, 1)
+	server := httptest.NewServer(service.TrackSystemComponentRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer client.Close()
+		target, _, err := websocket.DefaultDialer.Dial(upstream, nil)
+		if err != nil {
+			return
+		}
+		defer target.Close()
+		ctx, _ := gin.CreateTestContext(w)
+		ctx.Request = r
+		info := &relaycommon.RelayInfo{ClientWs: client, TargetWs: target, UsePrice: true, OriginModelName: "fixture", ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "fixture"}}
+		_, usage := OpenaiRealtimeHandler(ctx, info)
+		result <- usage
+	})))
+	defer server.Close()
+	ready := os.NewFile(3, "ready")
+	require.NotNil(t, ready)
+	_, err := fmt.Fprintln(ready, server.URL)
+	require.NoError(t, err)
+	require.NoError(t, ready.Close())
+	<-signals
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = server.Config.Shutdown(expired)
+	draining := os.NewFile(4, "draining")
+	require.NotNil(t, draining)
+	_, err = fmt.Fprintln(draining, "draining")
+	require.NoError(t, err)
+	require.NoError(t, draining.Close())
+	require.NoError(t, service.WaitSystemComponentRequests(context.Background()))
+	usage := <-result
+	require.NotNil(t, usage)
+	require.Equal(t, 20, usage.TotalTokens)
+}
+
+func TestRealtimeMaintenanceSIGTERMDoesNotCloseSession(t *testing.T) {
+	peerCh := make(chan *websocket.Conn, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err == nil {
+			peerCh <- conn
+		}
+	}))
+	defer upstream.Close()
+	readyR, readyW, err := os.Pipe()
+	require.NoError(t, err)
+	defer readyR.Close()
+	drainR, drainW, err := os.Pipe()
+	require.NoError(t, err)
+	defer drainR.Close()
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, executable, "-test.run=^TestRealtimeMaintenanceProcess$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "TEST_REALTIME_UPSTREAM=ws"+strings.TrimPrefix(upstream.URL, "http"), "GORACE=atexit_sleep_ms=0")
+	cmd.ExtraFiles = []*os.File{readyW, drainW}
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	require.NoError(t, cmd.Start())
+	require.NoError(t, readyW.Close())
+	require.NoError(t, drainW.Close())
+	joined := false
+	defer func() {
+		if !joined {
+			cancel()
+			_ = cmd.Wait()
+		}
+	}()
+	address, err := bufio.NewReader(readyR).ReadString('\n')
+	require.NoError(t, err)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(strings.TrimSpace(address), "http"), nil)
+	require.NoError(t, err)
+	defer client.Close()
+	peer := <-peerCh
+	defer peer.Close()
+	require.NoError(t, cmd.Process.Signal(syscall.SIGTERM))
+	state, err := bufio.NewReader(drainR).ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "draining\n", state)
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create"}`)))
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, event, err := peer.ReadMessage()
+	require.NoError(t, err)
+	assert.Contains(t, string(event), "response.create")
+	require.NoError(t, peer.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.done","response":{"usage":{"total_tokens":20,"input_tokens":10,"output_tokens":10}}}`)))
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, event, err = client.ReadMessage()
+	require.NoError(t, err)
+	assert.Contains(t, string(event), "response.done")
+	require.NoError(t, client.Close())
+	err = cmd.Wait()
+	joined = true
+	require.NoError(t, err, output.String())
 }

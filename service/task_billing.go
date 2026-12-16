@@ -399,8 +399,16 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 // 当任务成功且返回了 totalTokens 时，根据模型倍率和分组倍率重新计算实际扣费额度，
 // 与预扣费的差额进行补扣或退还。支持钱包和订阅计费来源。
 func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTokens int) bool {
+	actual, reason, clamp, ok := taskQuotaByTokens(task, totalTokens)
+	if ok {
+		RecalculateTaskQuota(ctx, task, actual, reason, clamp)
+	}
+	return ok
+}
+
+func taskQuotaByTokens(task *model.Task, totalTokens int) (int, *common.Message, *common.QuotaClamp, bool) {
 	if totalTokens <= 0 {
-		return false
+		return 0, nil, nil, false
 	}
 
 	modelName := taskModelName(task)
@@ -409,7 +417,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 	modelRatio, hasRatioSetting, _ := ratio_setting.GetModelRatio(modelName)
 	// 只有配置了倍率(非固定价格)时才按 token 重新计费
 	if !hasRatioSetting || modelRatio <= 0 {
-		return false
+		return 0, nil, nil, false
 	}
 	// The ratio frozen at submit already reflects the serving channel's price,
 	// which cannot be rebuilt here: this runs long after the request and the
@@ -427,7 +435,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		}
 	}
 	if group == "" {
-		return false
+		return 0, nil, nil, false
 	}
 
 	groupRatio := ratio_setting.GetGroupRatio(group)
@@ -462,8 +470,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		"group_ratio":      fmt.Sprintf("%.2f", finalGroupRatio),
 		"other_multiplier": fmt.Sprintf("%.4f", otherMultiplier),
 	})
-	RecalculateTaskQuota(ctx, task, actualQuota, reason, clamp)
-	return true
+	return actualQuota, reason, clamp, true
 }
 
 // EvaluateTaskCompletionUsage evaluates actual facts against the frozen task
@@ -481,4 +488,144 @@ func EvaluateTaskCompletionUsage(snap *billingexpr.BillingSnapshot, facts map[st
 		err = fmt.Errorf("task completion expression produced an invalid cost")
 	}
 	return result, usage, err
+}
+
+func durableTaskSettlementEnabled() bool {
+	return !common.UsingLogDatabase(common.DatabaseTypeClickHouse) && !common.BatchUpdateEnabled
+}
+
+// prepareTaskSettlement computes against the submit snapshot before terminal
+// CAS, without moving funds. The result is durable even if this process exits.
+func prepareTaskSettlement(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, result *relaycommon.TaskInfo) (int, *model.Log) {
+	actual := task.Quota
+	if task.Status == model.TaskStatusFailure {
+		actual = 0
+	}
+	reason := common.NewMessage("Adjusted by the channel adaptor")
+	var clamp *common.QuotaClamp
+	bc := task.PrivateData.BillingContext
+	switch {
+	case bc != nil && bc.TieredSnapshot != nil:
+		if task.Status != model.TaskStatusFailure {
+			settlement, facts, err := EvaluateTaskCompletionUsage(bc.TieredSnapshot, result.UsageFacts)
+			if err != nil {
+				logger.LogWarn(ctx, common.LogText("task %s expression settlement failed, keeping the pre-consumed quota: %v", task.TaskID, err))
+			} else {
+				actual, clamp = settlement.ActualQuotaAfterGroup, settlement.Clamp
+				bc.TieredSnapshot.UsageFacts, bc.TieredSnapshot.EstimatedTier = facts, settlement.MatchedTier
+				reason = common.NewMessage("Settled by the task usage expression")
+			}
+		}
+	case bc != nil && bc.PerCallBilling:
+	default:
+		adjustment := 0
+		if adaptor != nil {
+			adjustment = adaptor.AdjustBillingOnComplete(task, result)
+		}
+		if adjustment > 0 {
+			actual, clamp = common.QuotaFromFloatChecked(float64(adjustment))
+		} else {
+			tokens := result.TotalTokens
+			if tokens == 0 {
+				tokens = result.CompletionTokens
+			}
+			if quota, message, saturation, ok := taskQuotaByTokens(task, tokens); ok {
+				actual, reason, clamp = quota, message, saturation
+			}
+		}
+	}
+	delta := actual - task.Quota
+	if delta == 0 {
+		return actual, nil
+	}
+	logType, logQuota := model.LogTypeConsume, delta
+	if delta < 0 {
+		logType, logQuota = model.LogTypeRefund, -delta
+	}
+	if logType == model.LogTypeConsume && !common.LogConsumeEnabled {
+		return actual, nil
+	}
+	other := taskBillingOther(task)
+	other.SetPublic("task_id", task.TaskID)
+	other.SetPublic("pre_consumed_quota", task.Quota)
+	other.SetPublic("actual_quota", actual)
+	if task.Status == model.TaskStatusFailure {
+		other.SetPublic("reason", task.FailReason)
+	}
+	attachQuotaSaturationToOther(other, clamp)
+	return actual, model.NewTaskBillingLog(model.RecordTaskBillingLogParams{
+		UserId: task.UserId, ClientIP: task.PrivateData.ClientIP, LogType: logType,
+		Content: []*common.Message{reason}, ChannelId: task.ChannelId, ModelName: taskModelName(task),
+		Quota: logQuota, TokenId: task.PrivateData.TokenId, Group: task.Group, Other: other, NodeName: task.PrivateData.NodeName,
+	})
+}
+
+func commitPolledTask(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, from model.TaskStatus, result *relaycommon.TaskInfo) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !durableTaskSettlementEnabled() {
+		return task.UpdateWithStatus(from)
+	}
+	actual, log := prepareTaskSettlement(ctx, adaptor, task, result)
+	return model.CommitTaskTerminal(ctx, task, from, actual, log, dailyQuotaAccounting.Load())
+}
+
+func finishTaskSettlement(ctx context.Context, task *model.Task) error {
+	delta, err := model.ApplyTaskSettlement(ctx, "task", task.ID)
+	if err != nil {
+		return err
+	}
+	if delta != 0 {
+		perfmetrics.RecordBilledQuota(taskModelName(task), task.ChannelId, delta)
+	}
+	if err := model.DeliverTaskSettlementLog(ctx, "task", task.ID); err != nil {
+		return err
+	}
+	if err := model.DB.WithContext(ctx).First(task, task.ID).Error; err != nil {
+		return err
+	}
+	claimed, err := model.ClaimTaskSettlementReport(ctx, "task", task.ID)
+	if err != nil {
+		return err
+	}
+	if claimed {
+		reportFinalTask(task)
+	}
+	return nil
+}
+
+func recoverTaskSettlements(ctx context.Context) {
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return
+	}
+	rows, err := model.PendingTaskSettlements(ctx, 64)
+	if err != nil {
+		logger.LogWarn(ctx, "task settlement recovery query failed: "+err.Error())
+		return
+	}
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			return
+		}
+		if row.Entity == "midjourney" {
+			var task model.Midjourney
+			if err := model.DB.WithContext(ctx).First(&task, row.TaskID).Error; err != nil {
+				logger.LogWarn(ctx, "Midjourney settlement recovery load failed: "+err.Error())
+				continue
+			}
+			if err := finishMidjourneySettlement(ctx, &task); err != nil {
+				logger.LogWarn(ctx, "Midjourney settlement recovery is pending: "+err.Error())
+			}
+			continue
+		}
+		var task model.Task
+		if err := model.DB.WithContext(ctx).First(&task, row.TaskID).Error; err != nil {
+			logger.LogWarn(ctx, "task settlement recovery load failed: "+err.Error())
+			continue
+		}
+		if err := finishTaskSettlement(ctx, &task); err != nil {
+			logger.LogWarn(ctx, "task settlement recovery is pending: "+err.Error())
+		}
+	}
 }

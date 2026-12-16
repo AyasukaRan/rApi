@@ -1,0 +1,169 @@
+name: new-api-component-split
+
+x-lab: &lab
+  restart: "no"
+  networks: [lab]
+  labels:
+    io.new-api.experiment: component-split-120
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: json-file
+    options: {max-size: 5m, max-file: "2"}
+
+x-app-env: &app-env
+  SQL_DSN: postgres://component:${LAB_DB_PASSWORD:?prepare lab.env}@postgres:5432/component?sslmode=disable
+  LOG_SQL_DSN: postgres://component:${LAB_DB_PASSWORD:?prepare lab.env}@postgres:5432/component_logs?sslmode=disable
+  REDIS_CONN_STRING: redis://redis:6379/0
+  SESSION_SECRET: ${LAB_SESSION_SECRET:?prepare lab.env}
+  CRYPTO_SECRET: ${LAB_CRYPTO_SECRET:?prepare lab.env}
+  PORT: "3000"
+  GOMAXPROCS: "1"
+  GOMEMLIMIT: 384MiB
+  MEMORY_CACHE_ENABLED: "true"
+  BATCH_UPDATE_ENABLED: "false"
+  REQUEST_SETTLEMENT_ENABLED: "false"
+  ERROR_LOG_ENABLED: "true"
+  DEFAULT_LANGUAGE: en
+  NODE_NAME: lab-primary
+  METRICS_TOKEN: ${LAB_METRICS_TOKEN:?prepare lab metrics}
+  DASHBOARD_OBSERVATIONS_ENABLED: "true"
+  PROMETHEUS_QUERY_URL: http://prometheus:9090
+  DASHBOARD_BUSINESS_SOURCE: '{"id":"component-lab","nodes":["lab-primary"],"log_local_node":"lab-primary"}'
+
+x-app: &app
+  <<: *lab
+  image: ${LAB_APP_IMAGE:-new-api:component-split-unbuilt}
+  command: ["--log-dir="]
+  cpus: 0.5
+  mem_limit: 512m
+  memswap_limit: 512m
+  pids_limit: 128
+  stop_grace_period: 10m
+  cap_drop: [ALL]
+  depends_on:
+    postgres: {condition: service_healthy}
+    redis: {condition: service_healthy}
+  healthcheck:
+    test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:3000/internal/health]
+    interval: 5s
+    timeout: 2s
+    retries: 12
+
+services:
+  postgres:
+    <<: *lab
+    image: ${LAB_POSTGRES_IMAGE:?prepare lab.env}
+    cpus: 1
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 128
+    environment:
+      POSTGRES_USER: component
+      POSTGRES_PASSWORD: ${LAB_DB_PASSWORD:?prepare lab.env}
+      POSTGRES_DB: component
+    volumes:
+      - ${LAB_ROOT:?prepare lab.env}/data/postgres:/var/lib/postgresql/data
+      - ./init-postgres.sql:/docker-entrypoint-initdb.d/10-component.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U component -d component]
+      interval: 3s
+      timeout: 2s
+      retries: 30
+
+  mysql:
+    <<: *lab
+    image: ${LAB_MYSQL_IMAGE:?prepare lab.env}
+    profiles: [matrix]
+    cpus: 0.5
+    mem_limit: 768m
+    memswap_limit: 768m
+    pids_limit: 128
+    environment:
+      MYSQL_ROOT_PASSWORD: ${LAB_DB_PASSWORD:?prepare lab.env}
+      MYSQL_ROOT_HOST: "%"
+      MYSQL_DATABASE: component
+    command: [--innodb-buffer-pool-size=128M, --max-connections=40, --performance-schema=OFF]
+    volumes:
+      - ${LAB_ROOT:?prepare lab.env}/data/mysql:/var/lib/mysql
+      - ./init-mysql.sql:/docker-entrypoint-initdb.d/10-component.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysqladmin ping --silent -h 127.0.0.1']
+      interval: 3s
+      timeout: 2s
+      retries: 40
+
+  redis:
+    <<: *lab
+    image: ${LAB_REDIS_IMAGE:?prepare lab.env}
+    cpus: 0.25
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 64
+    command: [redis-server, --maxmemory, 128mb, --maxmemory-policy, noeviction, --appendonly, "yes"]
+    volumes:
+      - ${LAB_ROOT:?prepare lab.env}/data/redis:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  all:
+    <<: *app
+    image: ${LAB_ALL_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}
+    profiles: [monolith]
+    environment: {<<: *app-env, APP_COMPONENT: all, REQUEST_SETTLEMENT_INTENT_DIR: /var/lib/new-api/financial-intents}
+    volumes: ["${LAB_ROOT}/data/all:/data", "${LAB_ROOT}/financial-intents:/var/lib/new-api/financial-intents"]
+
+  gateway:
+    <<: *app
+    image: ${LAB_GATEWAY_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}
+    profiles: [split]
+    cpus: 1
+    mem_limit: 1g
+    memswap_limit: 1g
+    environment: {<<: *app-env, APP_COMPONENT: gateway, REQUEST_SETTLEMENT_INTENT_DIR: /var/lib/new-api/financial-intents, GOMEMLIMIT: 768MiB, TRACE_HANDOFF_DIR: /var/lib/new-api/trace-handoff, WEB_ACCEL_REDIRECT: "true"}
+    volumes: ["${LAB_ROOT}/financial-intents:/var/lib/new-api/financial-intents", "${LAB_ROOT}/data/gateway:/data", "${LAB_ROOT}/trace-handoff:/var/lib/new-api/trace-handoff"]
+
+  management:
+    <<: *app
+    image: ${LAB_MANAGEMENT_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}
+    profiles: [split]
+    environment: {<<: *app-env, APP_COMPONENT: management}
+    volumes: ["${LAB_ROOT}/data/management:/data"]
+
+  sync:
+    <<: *app
+    image: ${LAB_SYNC_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}
+    profiles: [split]
+    environment: {<<: *app-env, APP_COMPONENT: sync}
+    volumes: ["${LAB_ROOT}/data/sync:/data"]
+
+  trace:
+    <<: *app
+    image: ${LAB_TRACE_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}
+    profiles: [split]
+    environment: {<<: *app-env, APP_COMPONENT: trace, TRACE_HANDOFF_DIR: /var/lib/new-api/trace-handoff}
+    volumes: ["${LAB_ROOT}/data/trace:/data", "${LAB_ROOT}/trace-handoff:/var/lib/new-api/trace-handoff"]
+
+  jobs:
+    <<: *app
+    image: ${LAB_JOBS_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}
+    profiles: [split]
+    environment: {<<: *app-env, APP_COMPONENT: jobs, REQUEST_SETTLEMENT_INTENT_DIR: /var/lib/new-api/financial-intents}
+    volumes: ["${LAB_ROOT}/data/jobs:/data", "${LAB_ROOT}/financial-intents:/var/lib/new-api/financial-intents"]
+
+  migrate:
+    <<: *app
+    image: ${LAB_MIGRATE_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}
+    profiles: [migrate]
+    environment: {<<: *app-env, APP_COMPONENT: migrate}
+    volumes: ["${LAB_ROOT}/data/migrate:/data"]
+    healthcheck: {disable: true}
+
+networks:
+  lab:
+    name: new-api-component-split
+    internal: true
+    labels:
+      io.new-api.experiment: component-split-120

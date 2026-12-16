@@ -119,6 +119,7 @@ func MergeBillingUsageNonZero(current *BillingUsage, incoming *BillingUsage) *Bi
 	}
 
 	merged := CloneBillingUsage(current)
+	merged.locallyConstructed = current.IsLocallyConstructed() && incoming.IsLocallyConstructed()
 	if incoming.Source != "" {
 		merged.Source = incoming.Source
 	}

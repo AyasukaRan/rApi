@@ -1,27 +1,95 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
-
 	"github.com/bytedance/gopkg/util/gopool"
 )
 
 const systemInstanceReportInterval = 30 * time.Second
 
 var systemInstanceReporterOnce sync.Once
+var systemInstanceReporterDone = make(chan struct{})
+var systemInstanceReporterWake = make(chan struct{}, 1)
+
+const (
+	SystemComponentStarting = "starting"
+	SystemComponentReady    = "ready"
+	SystemComponentDraining = "draining"
+	SystemComponentStopped  = "stopped"
+)
+
+var systemComponentLifecycle = struct {
+	sync.Mutex
+	state     string
+	changedAt int64
+}{state: SystemComponentStarting, changedAt: common.GetTimestamp()}
+var systemComponentRequests atomic.Int64
+var systemComponentRequestsIdle = make(chan struct{}, 1)
+
+// TrackSystemComponentRequests preserves the original writer, including its
+// Flusher/Hijacker. A held WebSocket handler counts once until it returns.
+func TrackSystemComponentRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/health" || r.URL.Path == "/internal/metrics" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		systemComponentRequests.Add(1)
+		defer func() {
+			if systemComponentRequests.Add(-1) == 0 {
+				select {
+				case systemComponentRequestsIdle <- struct{}{}:
+				default:
+				}
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// WaitSystemComponentRequests includes hijacked handlers that http.Server.Shutdown
+// does not join. It must be called only after new admission has stopped.
+func WaitSystemComponentRequests(ctx context.Context) error {
+	for systemComponentRequests.Load() != 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-systemComponentRequestsIdle:
+		}
+	}
+	return nil
+}
+
+func SetSystemComponentState(state string) {
+	systemComponentLifecycle.Lock()
+	if systemComponentLifecycle.state != state {
+		systemComponentLifecycle.state = state
+		systemComponentLifecycle.changedAt = common.GetTimestamp()
+	}
+	systemComponentLifecycle.Unlock()
+	select {
+	case systemInstanceReporterWake <- struct{}{}:
+	default:
+	}
+}
 
 // systemInstanceReportMu orders the heartbeat and the writes after a sync, so
 // an older snapshot never lands after a newer one.
@@ -30,6 +98,8 @@ var systemInstanceReportMu sync.Mutex
 type SystemInstanceInfo struct {
 	SchemaVersion int                       `json:"schema_version"`
 	Node          common.NodeIdentity       `json:"node"`
+	Component     *SystemComponentIdentity  `json:"component,omitempty"`
+	Components    []SystemComponentSnapshot `json:"components,omitempty"`
 	Role          SystemInstanceRoleInfo    `json:"role"`
 	Runtime       SystemInstanceRuntimeInfo `json:"runtime"`
 	Host          SystemInstanceHostInfo    `json:"host"`
@@ -40,6 +110,24 @@ type SystemInstanceInfo struct {
 	ConsumeLogging *model.SatelliteConsumeLogging `json:"consume_logging,omitempty"`
 	Extra          map[string]any                 `json:"extra,omitempty"`
 }
+
+type SystemComponentIdentity struct {
+	Name           string `json:"name"`
+	Lane           string `json:"lane,omitempty"`
+	Instance       string `json:"instance"`
+	State          string `json:"state,omitempty"`
+	StateChangedAt int64  `json:"state_changed_at,omitempty"`
+	ActiveRequests *int64 `json:"active_requests,omitempty"`
+}
+
+type SystemComponentSnapshot struct {
+	Component  SystemComponentIdentity   `json:"component"`
+	Runtime    SystemInstanceRuntimeInfo `json:"runtime"`
+	Host       SystemInstanceHostInfo    `json:"host"`
+	LastSeenAt int64                     `json:"last_seen_at"`
+}
+
+var componentInstanceID = common.GetUUID()
 
 type SystemInstanceRoleInfo struct {
 	IsMaster    bool `json:"is_master"`
@@ -75,27 +163,60 @@ type SystemInstanceStorageMetrics struct {
 }
 
 func StartSystemInstanceReporter() {
+	StartSystemInstanceReporterContext(context.Background())
+}
+
+func StartSystemInstanceReporterContext(ctx context.Context) <-chan struct{} {
 	systemInstanceReporterOnce.Do(func() {
 		gopool.Go(func() {
+			defer close(systemInstanceReporterDone)
 			reportSystemInstanceWithLog()
 
-			ticker := time.NewTicker(systemInstanceReportInterval)
+			interval := systemInstanceReportInterval
+			if common.AppComponent != common.ComponentAll {
+				interval = 5 * time.Second
+			}
+			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
-			for range ticker.C {
-				reportSystemInstanceWithLog()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					reportSystemInstanceWithLog()
+				case <-systemInstanceReporterWake:
+					if ctx.Err() == nil {
+						reportSystemInstanceWithLog()
+					}
+				}
 			}
 		})
 	})
+	return systemInstanceReporterDone
 }
 
 func ReportCurrentSystemInstance() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return ReportCurrentSystemInstanceContext(ctx)
+}
+
+func ReportCurrentSystemInstanceContext(ctx context.Context) error {
 	systemInstanceReportMu.Lock()
 	defer systemInstanceReportMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	info, err := currentSystemInstanceInfo()
 	if err != nil {
 		return err
 	}
-	return model.UpsertSystemInstance(info.Node.Name, info, info.Runtime.StartedAt, common.GetTimestamp())
+	key := info.Node.Name
+	if info.Component != nil {
+		// Process identity is separate from the stable node used by billing and synchronization.
+		key = fmt.Sprintf("%s/%s/%s/%s", string([]rune(info.Node.Name)[:min(32, len([]rune(info.Node.Name)))]), info.Component.Name, info.Component.Lane, info.Component.Instance)
+	}
+	return model.UpsertSystemInstanceContext(ctx, key, info, info.Runtime.StartedAt, common.GetTimestamp())
 }
 
 func currentSystemInstanceInfo() (*SystemInstanceInfo, error) {
@@ -144,6 +265,14 @@ func currentSystemInstanceInfo() (*SystemInstanceInfo, error) {
 		},
 		Sync: NodeSyncStates(),
 	}
+	if common.AppComponent != common.ComponentAll {
+		info.Component = &SystemComponentIdentity{Name: common.AppComponent, Lane: os.Getenv("SYNC_LANE"), Instance: componentInstanceID}
+		systemComponentLifecycle.Lock()
+		info.Component.State, info.Component.StateChangedAt = systemComponentLifecycle.state, systemComponentLifecycle.changedAt
+		systemComponentLifecycle.Unlock()
+		active := systemComponentRequests.Load()
+		info.Component.ActiveRequests = &active
+	}
 	if info.Role.IsSatellite {
 		info.Role.IsMaster = false
 		info.Sync = nil
@@ -153,6 +282,128 @@ func currentSystemInstanceInfo() (*SystemInstanceInfo, error) {
 		cancel()
 	}
 	return &info, nil
+}
+
+// The heartbeat sender reads each component's report; its own empty counters
+// must not replace a gateway or a different synchronization lane's progress.
+func currentSatelliteNodeInfo(ctx context.Context) (*SystemInstanceInfo, error) {
+	if common.AppComponent == common.ComponentAll {
+		return currentSystemInstanceInfo()
+	}
+	rows, err := model.ListSystemInstancesContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := common.GetTimestamp()
+	var gateway *SystemInstanceInfo
+	progress := SatelliteSyncProgress{UpdatedAt: now}
+	latest := map[string]int64{}
+	latestComponents := map[string]SystemComponentSnapshot{}
+	var freshComponents []SystemComponentSnapshot
+	for _, row := range rows {
+		var info SystemInstanceInfo
+		if common.UnmarshalJsonStr(row.Info, &info) != nil || info.Node.Name != common.SatelliteNodeID() || info.Component == nil {
+			continue
+		}
+		component := info.Component
+		snapshot := SystemComponentSnapshot{Component: *component, Runtime: info.Runtime, Host: info.Host, LastSeenAt: row.LastSeenAt}
+		if !validSystemComponentSnapshot(snapshot, now) {
+			continue
+		}
+		key := component.Name + ":" + component.Lane
+		if previous, seen := latestComponents[key]; !seen || compareSystemComponentSnapshots(snapshot, previous) < 0 {
+			latestComponents[key] = snapshot
+		}
+		if row.LastSeenAt < now-model.SystemInstanceStaleAfterSeconds || component.State == SystemComponentStopped {
+			continue
+		}
+		freshComponents = append(freshComponents, snapshot)
+		slices.SortFunc(freshComponents, compareSystemComponentSnapshots)
+		if len(freshComponents) > 64 {
+			freshComponents = freshComponents[:64]
+		}
+		if component.Name == common.ComponentGateway && (gateway == nil || info.Runtime.StartedAt > gateway.Runtime.StartedAt) {
+			gateway = &info
+		}
+		if info.SatelliteSync == nil {
+			continue
+		}
+		if previous, seen := latest[key]; seen && row.StartedAt <= previous {
+			continue
+		}
+		latest[key] = row.StartedAt
+		switch component.Name {
+		case common.ComponentTrace:
+			progress.Traces = info.SatelliteSync.Traces
+		case common.ComponentSync:
+			if component.Lane == "" || component.Lane == SatelliteSyncModeConfig {
+				progress.Config = info.SatelliteSync.Config
+			}
+			if component.Lane == "" || component.Lane == SatelliteSyncModeLogs {
+				progress.Logs = info.SatelliteSync.Logs
+			}
+			if component.Lane == "" || component.Lane == "daily_quota" {
+				progress.DailyQuota = info.SatelliteSync.DailyQuota
+			}
+		}
+	}
+	if gateway == nil {
+		return nil, errors.New("no live gateway component report")
+	}
+	gateway.Component = nil
+	gateway.SatelliteSync = &progress
+	seen := map[string]bool{}
+	for _, snapshot := range latestComponents {
+		gateway.Components = append(gateway.Components, snapshot)
+		seen[snapshot.Component.Instance] = true
+	}
+	slices.SortFunc(gateway.Components, compareSystemComponentSnapshots)
+	for _, snapshot := range freshComponents {
+		if len(gateway.Components) == 64 {
+			break
+		}
+		if !seen[snapshot.Component.Instance] {
+			gateway.Components = append(gateway.Components, snapshot)
+			seen[snapshot.Component.Instance] = true
+		}
+	}
+	return gateway, nil
+}
+
+func compareSystemComponentSnapshots(a, b SystemComponentSnapshot) int {
+	if result := cmp.Compare(b.Runtime.StartedAt, a.Runtime.StartedAt); result != 0 {
+		return result
+	}
+	if result := cmp.Compare(b.LastSeenAt, a.LastSeenAt); result != 0 {
+		return result
+	}
+	return strings.Compare(a.Component.Instance, b.Component.Instance)
+}
+
+func validSystemComponentSnapshot(snapshot SystemComponentSnapshot, now int64) bool {
+	component := snapshot.Component
+	if !slices.Contains([]string{common.ComponentAll, common.ComponentGateway, common.ComponentManagement, common.ComponentSync, common.ComponentTrace, common.ComponentJobs}, component.Name) ||
+		(component.Name != common.ComponentSync && component.Lane != "") ||
+		(component.Name == common.ComponentSync && !slices.Contains([]string{"", "config", "logs", "heartbeat", "key_usage", "daily_quota", "archive", "observations"}, component.Lane)) ||
+		len(component.Instance) == 0 || len(component.Instance) > 64 ||
+		!slices.Contains([]string{"", SystemComponentStarting, SystemComponentReady, SystemComponentDraining, SystemComponentStopped}, component.State) ||
+		(component.State == "" && component.StateChangedAt != 0) ||
+		(component.State != "" && (component.StateChangedAt < snapshot.Runtime.StartedAt || component.StateChangedAt > snapshot.LastSeenAt)) ||
+		(component.ActiveRequests != nil && (*component.ActiveRequests < 0 || component.State == SystemComponentStopped && *component.ActiveRequests != 0)) ||
+		snapshot.Runtime.StartedAt <= 0 || snapshot.LastSeenAt < snapshot.Runtime.StartedAt || snapshot.LastSeenAt > now+90 {
+		return false
+	}
+	for _, char := range component.Instance {
+		if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '-' || char == '_' || char == '.') {
+			return false
+		}
+	}
+	for _, value := range []string{snapshot.Runtime.Version, snapshot.Runtime.GOOS, snapshot.Runtime.GOARCH, snapshot.Host.Hostname} {
+		if len(value) > 256 || !utf8.ValidString(value) || strings.ContainsFunc(value, func(r rune) bool { return r < 32 || r == 127 }) {
+			return false
+		}
+	}
+	return true
 }
 
 var ErrInvalidSatelliteInstance = errors.New("invalid satellite instance heartbeat")
@@ -176,6 +427,17 @@ func RecordSatelliteSystemInstance(ctx context.Context, nodeID string, info *Sys
 		Runtime:       info.Runtime,
 		Host:          info.Host,
 		Resources:     info.Resources,
+	}
+	if len(info.Components) > 64 {
+		return ErrInvalidSatelliteInstance
+	}
+	seenComponents := make(map[string]bool, len(info.Components))
+	for _, snapshot := range info.Components {
+		if !validSystemComponentSnapshot(snapshot, receivedAt) || seenComponents[snapshot.Component.Instance] {
+			return ErrInvalidSatelliteInstance
+		}
+		seenComponents[snapshot.Component.Instance] = true
+		safe.Components = append(safe.Components, snapshot)
 	}
 	if progress := info.SatelliteSync; progress != nil {
 		if progress.UpdatedAt < 0 || progress.UpdatedAt > receivedAt+90 {
@@ -219,7 +481,7 @@ func RecordSatelliteSystemInstance(ctx context.Context, nodeID string, info *Sys
 		safe.ConsumeLogging = &model.SatelliteConsumeLogging{Enabled: logging.Enabled, Since: logging.Since}
 	}
 	encoded, err := common.Marshal(safe)
-	if err != nil || len(encoded) > 16*1024 {
+	if err != nil || len(encoded) > 60*1024 {
 		return ErrInvalidSatelliteInstance
 	}
 	return model.UpsertSatelliteSystemInstance(ctx, nodeID, string(encoded), safe.Runtime.StartedAt, receivedAt)

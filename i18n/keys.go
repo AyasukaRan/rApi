@@ -52,6 +52,8 @@ const (
 	MsgRelayTaskChannelDisabled          = "relay.task_channel_disabled"
 	MsgRelayGroupSaturated               = "relay.group_saturated"
 	MsgRelayGroupUpstreamSaturated       = "relay.group_upstream_saturated"
+	MsgRelayRealtimeBillingUnavailable   = "relay.realtime_billing_unavailable_retry"
+	MsgRelayRealtimeBillingPending       = "relay.realtime_billing_pending_retry"
 	MsgRelayRetryGetChannelFailed        = "relay.retry_get_channel_failed"
 	MsgRelayRetryNoAvailableChannel      = "relay.retry_no_available_channel"
 	MsgRelayAccessTokenUnsupported       = "relay.access_token_unsupported"

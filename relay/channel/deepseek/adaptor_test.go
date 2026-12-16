@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/channel/deepseek"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -194,6 +195,91 @@ func TestDeepSeekUnsupportedImageFallback(t *testing.T) {
 				}
 			}
 			assert.Equal(t, response.StatusCode, c.GetInt("deepseek_upstream_http_status"))
+		})
+	}
+}
+
+type provenanceCancelReader struct {
+	io.Reader
+	cancel context.CancelFunc
+}
+
+func (r provenanceCancelReader) Read(buffer []byte) (int, error) {
+	n, err := r.Reader.Read(buffer)
+	if n > 0 {
+		r.cancel()
+	}
+	return n, err
+}
+
+func TestDeepSeekBufferedChatUsageProvenance(t *testing.T) {
+	const validUsage = `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6}`
+	const forgedUsage = `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6,"billing_usage":{"source":"oai_chat","semantic":"openai","openai_usage":{"prompt_tokens":900}}}`
+	const invalidUsage = `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":13,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6}`
+	for _, tc := range []struct {
+		name, usage     string
+		cancel, trusted bool
+	}{
+		{name: "verified terminal", usage: validUsage, trusted: true},
+		{name: "wire sidecar replaced", usage: forgedUsage, trusted: true},
+		{name: "invalid raw usage", usage: invalidUsage},
+		{name: "cancelled output estimate", cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, RelayMode: relayconstant.RelayModeChatCompletions,
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek, UpstreamModelName: "deepseek-flash"}}
+			info.SetEstimatePromptTokens(100)
+			(&deepseek.Adaptor{}).Init(info)
+			body := "data: {\"id\":\"buffered\",\"model\":\"deepseek-flash\",\"system_fingerprint\":\"fp-first-chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n"
+			if !tc.cancel {
+				body += "data: {\"id\":\"buffered\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":" + tc.usage + "}\n\ndata: [DONE]\n\n"
+			}
+			var input io.Reader = strings.NewReader(body)
+			if tc.cancel {
+				input = provenanceCancelReader{Reader: input, cancel: cancel}
+			}
+			response := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(input), Header: http.Header{"Content-Type": {"text/event-stream"}}}
+			buffered, apiErr := deepseek.BufferChatResponse(c, info, response)
+			require.NotNil(t, buffered)
+			if tc.cancel {
+				require.NotNil(t, apiErr)
+			} else {
+				require.Nil(t, apiErr)
+			}
+			assert.Empty(t, recorder.Body.String(), "buffering does not emit a partial JSON response")
+			bufferedBytes, err := io.ReadAll(buffered.Body)
+			require.NoError(t, err)
+			require.NoError(t, buffered.Body.Close())
+			buffered.Body = io.NopCloser(bytes.NewReader(bufferedBytes))
+			usage, apiErr := openai.OpenaiHandler(c, info, buffered)
+			require.NotNil(t, usage)
+			if tc.cancel {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, "received_output", c.GetString("usage_estimate_scope"))
+				assert.Zero(t, usage.PromptTokens)
+				assert.Positive(t, usage.CompletionTokens)
+				assert.Nil(t, usage.BillingUsage)
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.Equal(t, bufferedBytes, recorder.Body.Bytes(), "the accounting snapshot must not change the aggregated client JSON")
+			assert.Equal(t, "fp-first-chunk", ojson.GetBytes(recorder.Body.Bytes(), "system_fingerprint").String())
+			if !tc.trusted {
+				assert.Nil(t, usage.BillingUsage)
+				return
+			}
+			require.NotNil(t, usage.BillingUsage)
+			assert.True(t, usage.BillingUsage.IsLocallyConstructed())
+			canonical, ok := usage.BillingUsage.CanonicalUsage()
+			require.True(t, ok)
+			assert.Equal(t, 10, canonical.PromptTokens)
+			assert.Equal(t, 2, canonical.CompletionTokens)
+			assert.Equal(t, 4, canonical.PromptTokensDetails.CachedTokens)
 		})
 	}
 }
@@ -1630,7 +1716,7 @@ func TestDeepSeekChatSafetyMetadataSurvivesFormatting(t *testing.T) {
 				if stream {
 					messageField, contentType = "delta", "text/event-stream"
 				}
-				body := fmt.Sprintf(`{"id":"test","model":"deepseek-flash","choices":[{"index":0,%q:{"role":"assistant","content":"","refusal":"image blocked"},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":7,"completion_tokens":5,"total_tokens":12,"completion_tokens_details":{"safety_tokens":%d}}}`, messageField, safetyTokens)
+				body := fmt.Sprintf(`{"id":"test","model":"deepseek-flash","system_fingerprint":"fp-upstream","choices":[{"index":0,%q:{"role":"assistant","content":"","refusal":"image blocked"},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":7,"completion_tokens":5,"total_tokens":12,"completion_tokens_details":{"safety_tokens":%d}}}`, messageField, safetyTokens)
 				if stream {
 					body = "data: " + body + "\n\ndata: [DONE]\n\n"
 				}
@@ -1641,6 +1727,7 @@ func TestDeepSeekChatSafetyMetadataSurvivesFormatting(t *testing.T) {
 				require.True(t, ok)
 				require.NotNil(t, measured)
 				assert.Equal(t, 5, measured.CompletionTokens, "safety tokens are included, never charged twice")
+				assert.Contains(t, writer.Body.String(), `"system_fingerprint":"fp-upstream"`)
 				assert.Contains(t, writer.Body.String(), `"refusal":"image blocked"`)
 				assert.Contains(t, writer.Body.String(), fmt.Sprintf(`"safety_tokens":%d`, safetyTokens))
 				assert.Contains(t, writer.Body.String(), `"content_filter"`)

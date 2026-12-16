@@ -30,10 +30,15 @@ import {
 import dayjs from '@/lib/dayjs'
 import { cn } from '@/lib/utils'
 
-import type { LogTimePreset } from '../lib/time-range'
+import {
+  getRelativeLogTimeRange,
+  type LogTimePreset,
+  type LogTimeShortcut,
+} from '../lib/time-range'
 
-const presetLabels: Record<LogTimePreset, string> = {
+const presetLabels: Record<LogTimeShortcut, string> = {
   today: 'Today',
+  yesterday: 'Yesterday',
   '7d': '7 Days',
   week: 'This week',
   '30d': '30 Days',
@@ -46,7 +51,7 @@ interface CompactDateTimeRangePickerProps {
   onChange: (range: { start?: Date; end?: Date }) => void
   className?: string
   preset?: LogTimePreset
-  onPresetSelect?: (preset: LogTimePreset) => void
+  onPresetSelect?: (preset: LogTimeShortcut) => void
 }
 
 function toInputValue(date?: Date): string {
@@ -71,6 +76,12 @@ export function CompactDateTimeRangePicker({
   const [open, setOpen] = useState(false)
   const [draftStart, setDraftStart] = useState(toInputValue(start))
   const [draftEnd, setDraftEnd] = useState(toInputValue(end))
+  const yesterday = !preset && getRelativeLogTimeRange('yesterday')
+  const isYesterday =
+    yesterday &&
+    start?.getTime() === yesterday.start.getTime() &&
+    end?.getTime() === yesterday.end.getTime()
+  const selected = isYesterday ? 'yesterday' : preset
 
   const label = useMemo(() => {
     if (!start && !end) return t('Date Range')
@@ -103,7 +114,7 @@ export function CompactDateTimeRangePicker({
     setOpen(false)
   }
 
-  const applyPreset = (kind: LogTimePreset) => {
+  const applyPreset = (kind: LogTimeShortcut) => {
     if (onPresetSelect) {
       onPresetSelect(kind)
       setOpen(false)
@@ -111,6 +122,7 @@ export function CompactDateTimeRangePicker({
     }
     const now = dayjs()
     const presets = {
+      yesterday: getRelativeLogTimeRange('yesterday', now.toDate()),
       today: {
         start: now.startOf('day').toDate(),
         end: now.endOf('day').toDate(),
@@ -156,9 +168,9 @@ export function CompactDateTimeRangePicker({
         }
       >
         <CalendarDays className='text-muted-foreground size-4 shrink-0' />
-        {preset && (
+        {selected && (
           <span className='text-primary shrink-0 text-xs font-medium'>
-            {t(presetLabels[preset])}
+            {t(presetLabels[selected])}
           </span>
         )}
         <span className='hidden truncate sm:block'>{label}</span>
@@ -213,6 +225,16 @@ export function CompactDateTimeRangePicker({
               aria-pressed={preset === 'today'}
             >
               {t('Today')}
+            </Button>
+            <Button
+              type='button'
+              variant='secondary'
+              size='sm'
+              className='h-7 flex-1 px-2 text-xs'
+              onClick={() => applyPreset('yesterday')}
+              aria-pressed={isYesterday}
+            >
+              {t('Yesterday')}
             </Button>
             <Button
               type='button'

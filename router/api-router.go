@@ -15,9 +15,15 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func SetApiRouter(router *gin.Engine) {
+func SetDashboardTelemetryRouter(router *gin.Engine) {
 	router.GET("/internal/dashboard/observations", gzip.Gzip(gzip.BestSpeed), controller.ExportDashboardObservations)
 	router.POST("/internal/dashboard/business", gzip.Gzip(gzip.BestSpeed), controller.ExportDashboardBusiness)
+}
+
+func SetApiRouter(router *gin.Engine) {
+	if common.AppComponent == common.ComponentAll {
+		SetDashboardTelemetryRouter(router)
+	}
 	apiRouter := router.Group("/api")
 	if common.IsSatellite() {
 		apiRouter.GET("/status", controller.GetStatus)
@@ -337,6 +343,13 @@ func SetApiRouter(router *gin.Engine) {
 			systemTaskRoute.GET("/:task_id", controller.GetSystemTask)
 		}
 		systemInfoRoute := apiRouter.Group("/system-info")
+		operationsRoute := apiRouter.Group("/operations", middleware.RootAuth(), middleware.DisableCache())
+		operationsRoute.GET("/targets", controller.Operations)
+		operationsRoute.GET("/releases", controller.Operations)
+		operationsRoute.GET("/runs", controller.Operations)
+		operationsRoute.GET("/runs/:id", controller.Operations)
+		operationsRoute.POST("/runs", middleware.UserCriticalRateLimit("operations"), controller.Operations)
+		operationsRoute.POST("/runs/:id/actions", middleware.UserCriticalRateLimit("operations"), controller.Operations)
 		systemInfoRoute.Use(middleware.RootAuth())
 		{
 			systemInfoRoute.GET("/instances", controller.ListSystemInstances)

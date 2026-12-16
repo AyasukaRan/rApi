@@ -21,6 +21,8 @@ import dayjs from '@/lib/dayjs'
 export const LOG_TIME_PRESETS = ['today', '7d', 'week', '30d', 'month'] as const
 
 export type LogTimePreset = (typeof LOG_TIME_PRESETS)[number]
+// Yesterday is a shortcut to a closed range, never a live subscription.
+export type LogTimeShortcut = LogTimePreset | 'yesterday'
 
 export function getLogTimePreset(
   search: Record<string, unknown>
@@ -32,12 +34,19 @@ export function getLogTimePreset(
 }
 
 export function getRelativeLogTimeRange(
-  preset: LogTimePreset,
+  preset: LogTimeShortcut,
   now: Date = new Date()
 ): { start: Date; end: Date } {
   const current = dayjs(now)
   let start = current.startOf('day')
   switch (preset) {
+    case 'yesterday': {
+      const yesterday = current.subtract(1, 'day')
+      return {
+        start: yesterday.startOf('day').toDate(),
+        end: yesterday.endOf('day').toDate(),
+      }
+    }
     case '7d':
       start = current.subtract(6, 'day').startOf('day')
       break

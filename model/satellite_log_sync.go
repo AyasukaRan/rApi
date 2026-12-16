@@ -32,7 +32,7 @@ type SatelliteLogOutbox struct {
 	Payload   string `json:"payload" gorm:"type:text"`
 	CreatedAt int64  `json:"created_at" gorm:"type:bigint;index:idx_satellite_outbox_kind_id_created_at,priority:3"`
 	// Local scheduling only: 0 awaits trace classification, -1 was checked,
-	// and 1 delivers a failed exchange and its shared chunks first.
+	// 1 delivers failures first, then 2 delivers low-cache exchanges.
 	Priority int `json:"-" gorm:"default:0;index:idx_satellite_outbox_kind_priority_id,priority:2"`
 }
 
@@ -146,7 +146,11 @@ func createSatelliteLog(log *Log) error {
 }
 
 func createSatelliteTraces(traces []*RequestTrace) error {
-	err := satelliteLogStore(LOG_DB).Transaction(func(tx *gorm.DB) error {
+	return createSatelliteTracesInDB(LOG_DB, traces)
+}
+
+func createSatelliteTracesInDB(db *gorm.DB, traces []*RequestTrace) error {
+	err := satelliteLogStore(db).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&traces).Error; err != nil {
 			return err
 		}
@@ -176,7 +180,11 @@ func createSatelliteTraces(traces []*RequestTrace) error {
 }
 
 func createSatelliteTraceChunks(chunks []RequestTracePayloadChunk) error {
-	err := satelliteLogStore(LOG_DB).Transaction(func(tx *gorm.DB) error {
+	return createSatelliteTraceChunksInDB(LOG_DB, chunks)
+}
+
+func createSatelliteTraceChunksInDB(db *gorm.DB, chunks []RequestTracePayloadChunk) error {
+	err := satelliteLogStore(db).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&chunks).Error; err != nil {
 			return err
 		}
@@ -197,16 +205,27 @@ func createSatelliteTraceChunks(chunks []RequestTracePayloadChunk) error {
 // A byte budget bounds each delivery, while one larger event remains deliverable.
 // Read IDs first so pending large requests do not all enter memory at once.
 func PendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, kinds ...string) ([]SatelliteLogEvent, error) {
-	return pendingSatelliteLogEvents(ctx, limit, maxBytes, true, kinds...)
+	return pendingSatelliteLogEvents(ctx, limit, maxBytes, true, nil, kinds...)
 }
 
 // Periodic FIFO delivery lets an older large trace use the full byte budget.
 // Otherwise it may never fit beside a continuous stream of priority events.
 func PendingSatelliteTraceEventsFIFO(ctx context.Context, limit, maxBytes int) ([]SatelliteLogEvent, error) {
-	return pendingSatelliteLogEvents(ctx, limit, maxBytes, false, "trace", "trace_chunk")
+	return pendingSatelliteLogEvents(ctx, limit, maxBytes, false, nil, "trace", "trace_chunk")
 }
 
-func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, prioritizeTraces bool, kinds ...string) ([]SatelliteLogEvent, error) {
+// PendingSatelliteTraceBatch lets a single dispatcher prepare the next
+// disjoint upload while earlier batches await their durable receipts. The
+// exclusions are volatile: after a crash the entire outbox is eligible again.
+func PendingSatelliteTraceBatch(ctx context.Context, maxBytes int, fifo bool, inFlight []int64) ([]SatelliteLogEvent, error) {
+	// Leave room for the 128 spool candidates even with SQLite's 999 binds.
+	if len(inFlight) > 5*128 {
+		return nil, errors.New("too many satellite trace events in flight")
+	}
+	return pendingSatelliteLogEvents(ctx, 128, maxBytes, !fifo, inFlight, "trace", "trace_chunk")
+}
+
+func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, prioritizeTraces bool, inFlight []int64, kinds ...string) ([]SatelliteLogEvent, error) {
 	limit = min(max(limit, 1), 128)
 	maxBytes = min(max(maxBytes, 1), SatelliteLogEventMaxBytes)
 	query := satelliteLogStore(LOG_DB).WithContext(ctx).Model(&SatelliteLogOutbox{})
@@ -217,6 +236,9 @@ func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, priorit
 	}
 	if len(kinds) > 0 {
 		query = query.Where("kind IN ?", kinds)
+	}
+	if len(inFlight) > 0 {
+		query = query.Where("id NOT IN ?", inFlight)
 	}
 	var priorityIDs, spoolIDs, ids []int64
 	keyUsageDelivery := len(kinds) == 1 && kinds[0] == "key_usage"
@@ -230,13 +252,15 @@ func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, priorit
 	}
 	if traceDelivery || keyUsageDelivery {
 		priorityLimit := limit
+		priorities := []int{1, 2}
 		if keyUsageDelivery {
 			priorityLimit = min(limit, 4)
+			priorities = []int{1}
 		}
-		if err := query.Session(&gorm.Session{}).Where("priority = ?", 1).Order("id").Limit(priorityLimit).Pluck("id", &priorityIDs).Error; err != nil {
+		if err := query.Session(&gorm.Session{}).Where("priority IN ?", priorities).Order("priority, id").Limit(priorityLimit).Pluck("id", &priorityIDs).Error; err != nil {
 			return nil, err
 		}
-		query = query.Where("priority <> ?", 1)
+		query = query.Where("priority NOT IN ?", priorities)
 		if traceDelivery && limit >= 3 && satelliteTraceSpoolEnabled() {
 			// Published file registrations bypass old inline previews without
 			// reading bodies or casting the indexed outbox source identity.
@@ -470,7 +494,7 @@ func prioritizeSatelliteTraceEvents(ctx context.Context) error {
 			requestIDs = append(requestIDs, trace.RequestId)
 		}
 	}
-	var failedTraces, failedRequests []string
+	var failedTraces, lowCacheTraces []string
 	if len(traceIDs) > 0 {
 		if err := db.Model(&RequestTrace{}).Where("trace_id IN ? AND status >= ?", traceIDs, 400).
 			Distinct().Pluck("trace_id", &failedTraces).Error; err != nil {
@@ -478,58 +502,106 @@ func prioritizeSatelliteTraceEvents(ctx context.Context) error {
 		}
 	}
 	if len(requestIDs) > 0 {
-		// This is the same terminal-result rule as the model log's failure filter,
-		// including failed HTTP 200 streams but excluding recovered diagnostics.
+		// Reuse the indexed log lookup and the model list's terminal outcome.
+		// Bound optional cache metadata so large legacy bodies stay in the DB.
+		var outcomes []struct {
+			RequestID    string
+			Result       string
+			PromptTokens int
+			Metadata     []byte
+		}
 		if err := db.Model(&Log{}).Table("?", clause.Table{Name: db.NamingStrategy.TableName("logs"), Alias: "logs"}).
-			Where("request_id IN ? AND type IN ?", requestIDs, []int{LogTypeConsume, LogTypeError}).
-			Where(logResultFilterSQL()+" = ?", "failure").Distinct().Pluck("request_id", &failedRequests).Error; err != nil {
+			Select("logs.request_id, logs.prompt_tokens, "+logResultFilterSQL()+" AS result, CASE WHEN LENGTH(logs.other) <= 65536 THEN logs.other ELSE '' END AS metadata").
+			Where("request_id IN ? AND type IN ?", requestIDs, []int{LogTypeConsume, LogTypeError}).Find(&outcomes).Error; err != nil {
 			return err
 		}
+		failedRequests, lowCacheRequests := make(map[string]bool), make(map[string]bool)
+		for _, outcome := range outcomes {
+			if outcome.Result == "failure" {
+				failedRequests[outcome.RequestID] = true
+			} else if satelliteTraceLowCache(outcome.PromptTokens, outcome.Metadata) {
+				lowCacheRequests[outcome.RequestID] = true
+			}
+		}
 		for _, trace := range traces {
-			if trace.TraceId != "" && slices.Contains(failedRequests, trace.RequestId) && !slices.Contains(failedTraces, trace.TraceId) {
+			if trace.TraceId == "" || slices.Contains(failedTraces, trace.TraceId) {
+				continue
+			}
+			if failedRequests[trace.RequestId] {
 				failedTraces = append(failedTraces, trace.TraceId)
+			} else if lowCacheRequests[trace.RequestId] && !slices.Contains(lowCacheTraces, trace.TraceId) {
+				lowCacheTraces = append(lowCacheTraces, trace.TraceId)
 			}
 		}
 	}
-	for _, traceID := range failedTraces {
-		// Inline bodies can be large. Only manifests are needed to promote the
-		// existing immutable chunks, including chunks shared with earlier successes.
-		var legs []RequestTrace
-		if err := db.Model(&RequestTrace{}).
-			Select("id, body_encoding, CASE WHEN body_encoding = ? THEN body ELSE '' END AS body", requestTraceChunksEncoding).
-			Where("trace_id = ?", traceID).Find(&legs).Error; err != nil {
-			return err
+	if err := promoteSatelliteTraces(db, failedTraces, 1); err != nil {
+		return err
+	}
+	if err := promoteSatelliteTraces(db, lowCacheTraces, 2); err != nil {
+		return err
+	}
+	return db.Model(&SatelliteLogOutbox{}).Where("id IN ? AND priority = ?", eventIDs, 0).Update("priority", -1).Error
+}
+
+func satelliteTraceLowCache(prompt int, other []byte) bool {
+	var usage struct {
+		Read     *int   `json:"cache_tokens"`
+		Estimate string `json:"usage_estimate_scope"`
+		Admin    struct {
+			Local bool `json:"local_count_tokens"`
+		} `json:"admin_info"`
+	}
+	if common.Unmarshal(other, &usage) != nil || usage.Read == nil || *usage.Read < 0 || usage.Estimate != "" || usage.Admin.Local {
+		return false
+	}
+	// Match the log UI, including explicit input totals and cache-exclusive
+	// Anthropic prompts. The cache price multiplier is not a hit rate.
+	var rates Stat
+	rates.addLogTokenRates(prompt, 0, other)
+	total := rates.InputTpm + rates.CacheTpm
+	return total >= 8192 && *usage.Read < total-*usage.Read
+}
+
+func promoteSatelliteTraces(db *gorm.DB, traceIDs []string, priority int) error {
+	if len(traceIDs) == 0 {
+		return nil
+	}
+	// Fetch all matching legs together. Never downgrade a failed exchange or
+	// a shared chunk already needed by a higher-priority request.
+	var legs []RequestTrace
+	if err := db.Model(&RequestTrace{}).
+		Select("id, body_encoding, CASE WHEN body_encoding = ? THEN body ELSE '' END AS body", requestTraceChunksEncoding).
+		Where("trace_id IN ?", traceIDs).Find(&legs).Error; err != nil {
+		return err
+	}
+	pendingLegs := make([]string, 0, len(legs))
+	var chunks []string
+	for _, leg := range legs {
+		pendingLegs = append(pendingLegs, strconv.Itoa(leg.Id))
+		if leg.BodyEncoding != requestTraceChunksEncoding {
+			continue
 		}
-		pendingLegs := make([]string, 0, len(legs))
-		for _, leg := range legs {
-			pendingLegs = append(pendingLegs, strconv.Itoa(leg.Id))
-			if leg.BodyEncoding != requestTraceChunksEncoding {
-				continue
-			}
-			var manifest requestTraceBodyManifest
-			if err := common.UnmarshalJsonStr(leg.Body, &manifest); err != nil {
-				return errors.New("invalid satellite trace manifest")
-			}
-			for start := 0; start < len(manifest.Chunks); start += 128 {
-				identities := make([]string, 0, min(128, len(manifest.Chunks)-start))
-				for _, digest := range manifest.Chunks[start:min(start+128, len(manifest.Chunks))] {
-					identities = append(identities, requestTraceDigest([]byte(manifest.Owner+"/"+strconv.FormatInt(manifest.Bucket, 10)+"/"+digest)))
-				}
-				if err := db.Model(&SatelliteLogOutbox{}).Where("kind = ? AND source_id IN ? AND priority <> ?", "trace_chunk", identities, 1).
-					Update("priority", 1).Error; err != nil {
-					return err
-				}
-			}
+		var manifest requestTraceBodyManifest
+		if err := common.UnmarshalJsonStr(leg.Body, &manifest); err != nil {
+			return errors.New("invalid satellite trace manifest")
 		}
-		// Publish the priority only after all referenced pending chunks are promoted.
-		if len(pendingLegs) > 0 {
-			if err := db.Model(&SatelliteLogOutbox{}).Where("kind = ? AND source_id IN ? AND priority <> ?", "trace", pendingLegs, 1).
-				Update("priority", 1).Error; err != nil {
+		for _, digest := range manifest.Chunks {
+			chunks = append(chunks, requestTraceDigest([]byte(manifest.Owner+"/"+strconv.FormatInt(manifest.Bucket, 10)+"/"+digest)))
+		}
+	}
+	// Publish the priority only after all referenced pending chunks are promoted.
+	for _, group := range []struct {
+		kind    string
+		sources []string
+	}{{"trace_chunk", chunks}, {"trace", pendingLegs}} {
+		for ids := range slices.Chunk(group.sources, 128) {
+			if err := db.Model(&SatelliteLogOutbox{}).Where("kind = ? AND source_id IN ? AND (priority <= 0 OR priority > ?)", group.kind, ids, priority).
+				Update("priority", priority).Error; err != nil {
 				return err
 			}
 		}
 	}
-	return db.Model(&SatelliteLogOutbox{}).Where("id IN ? AND priority = ?", eventIDs, 0).Update("priority", -1).Error
+	return nil
 }
 
 func HasSatelliteModelLogBacklog(ctx context.Context) (bool, error) {

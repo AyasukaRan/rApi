@@ -64,6 +64,7 @@ export interface RequestOriginDestination {
 export interface RequestOriginRoute {
   source_location_id: string
   destination_id: string
+  node_id?: string
   count: number
   last_seen: number
 }
@@ -284,6 +285,10 @@ export function isRequestOriginRoute(
   return (
     typeof route.source_location_id === 'string' &&
     typeof route.destination_id === 'string' &&
+    (route.node_id === undefined ||
+      (typeof route.node_id === 'string' &&
+        route.node_id.length > 0 &&
+        route.node_id.length <= 128)) &&
     Number.isSafeInteger(route.count) &&
     route.count >= 0 &&
     Number.isFinite(route.last_seen)

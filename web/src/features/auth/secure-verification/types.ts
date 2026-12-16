@@ -25,6 +25,7 @@ export type VerificationMethod =
   | 'oauth'
   | 'session'
 export type SecurityProofScope =
+  | 'operations.release'
   | 'channel.key.read'
   | 'channel.sub2api.manage'
   | 'sub2api.account.manage'
@@ -53,6 +54,15 @@ export type SecurityProofScope =
 export type AdminUserManageAction = 'disable' | 'enable' | 'promote' | 'demote'
 
 export type VerificationOperation =
+  | {
+      scope: 'operations.release'
+      context: {
+        run_id: string
+        action: 'apply' | 'pause' | 'resume' | 'rollback'
+        expected_revision: number
+        request_id: string
+      }
+    }
   | { scope: 'channel.key.read'; context: { channel_id: number } }
   | {
       scope: 'channel.sub2api.manage'
@@ -120,6 +130,7 @@ export type VerificationOperation =
   | {
       scope: Exclude<
         SecurityProofScope,
+        | 'operations.release'
         | 'channel.key.read'
         | 'channel.sub2api.manage'
         | 'sub2api.account.manage'

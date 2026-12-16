@@ -23,7 +23,7 @@ import { runRequest } from "../../vendor/grafana/public/app/features/query/state
 import { initializeNativeRuntime } from "../runtime";
 import { locationService } from "../adapters/location-service";
 import { NewApiDataSource } from "../metric-datasource";
-import { SharedMetrics } from "../shared-metrics";
+import { SharedMetrics, type MetricUpdate } from "../shared-metrics";
 import {
   CustomVariable,
   EmbeddedScene,
@@ -128,6 +128,70 @@ function keyPanelRequest(
 }
 
 describe("retained Grafana runRequest", () => {
+  it.each([
+    {
+      metric: "monitor_cache_hit_p95_percent" as const,
+      reason: "monitoring_cache_hit_distribution",
+      status: "ok" as const,
+      severity: "info",
+    },
+    {
+      metric: "monitor_cache_hit_p99_percent" as const,
+      reason: "monitoring_cache_hit_partial",
+      status: "partial" as const,
+      severity: "warning",
+    },
+  ])(
+    "renders $metric as a percentage with gaps and truthful $status coverage",
+    async ({ metric, reason, status, severity }) => {
+      const transport = vi.spyOn(SharedMetrics.prototype, "observe").mockReturnValue(
+        of({
+          streaming: true,
+          batch: {
+            from: 0,
+            to: 60_000,
+            coverage: [
+              {
+                refId: "A",
+                metric,
+                source: "prometheus",
+                status,
+                reason,
+                unit: "percent",
+                effective_interval_ms: 1000,
+              },
+            ],
+            series: [
+              {
+                refId: "A",
+                metric,
+                labels: {},
+                points: [
+                  { ts: 0, value: 0 },
+                  { ts: 1000, value: null },
+                  { ts: 2000, value: 97.5 },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      try {
+        const result = await firstValueFrom(
+          new NewApiDataSource().query({ ...request(), targets: [{ refId: "A", metric }] }),
+        );
+        const value = result.data[0].fields[1];
+        expect(value.values).toEqual([0, null, 97.5]);
+        expect(value.config.unit).toBe("percent");
+        expect(value.config.displayNameFromDS).toContain(i18n.t("Overall"));
+        expect(result.data[0].meta?.notices?.[0].severity).toBe(severity);
+        expect(result.data[0].meta?.notices?.[0].text).not.toBe(i18n.t("Data is incomplete."));
+      } finally {
+        transport.mockRestore();
+      }
+    },
+  );
+
   it("queries an inbound absolute URL and all five native variable filters instead of the saved live scope", async () => {
     const previous = useAuthStore.getState().auth.user;
     const transport = vi
@@ -1270,6 +1334,85 @@ describe("retained Grafana runRequest", () => {
   });
 
   it.each([
+    ["monitor_success_rate", "%", 99.8],
+    ["monitor_latency_p95_ms", "ms", 450],
+  ] as const)(
+    "renders the server's %s aggregate without averaging node values or filling gaps",
+    async (metric, unit, total) => {
+      const previous = useAuthStore.getState().auth.user;
+      const transport = vi.spyOn(SharedMetrics.prototype, "observe").mockReturnValue(
+        of<MetricUpdate>({
+          streaming: false,
+          batch: {
+            from: 0,
+            to: 60_000,
+            series: [
+              {
+                refId: "A",
+                metric,
+                labels: { node: "home" },
+                points: [
+                  { ts: 0, value: 100 },
+                  { ts: 10_000, value: 100 },
+                ],
+              },
+              {
+                refId: "A",
+                metric,
+                labels: { node: "us" },
+                points: [
+                  { ts: 0, value: 50 },
+                  { ts: 10_000, value: 50 },
+                ],
+              },
+              {
+                refId: "TOTAL1",
+                metric,
+                labels: {},
+                points: [
+                  { ts: 0, value: total },
+                  { ts: 10_000, value: null },
+                ],
+              },
+            ],
+            coverage: ["A", "TOTAL1"].map((refId) => ({
+              refId,
+              metric,
+              source: "prometheus" as const,
+              status: "ok" as const,
+              reason: "prometheus_sampled",
+              unit,
+              effective_interval_ms: 10_000,
+            })),
+          },
+        }),
+      );
+      try {
+        useAuthStore
+          .getState()
+          .auth.setUser({ id: 1, username: "root", email: "", role: ROLE.SUPER_ADMIN });
+        const input = keyPanelRequest(metric, "timeseries", false, ["2"]);
+        input.targets = [
+          { refId: "A", metric, groupBy: "node", filters: { nodes: ["home", "us"] } },
+          { refId: "TOTAL1", metric, filters: { nodes: ["home", "us"] } },
+        ];
+        const response = await firstValueFrom(new NewApiDataSource().query(input));
+        const queries = transport.mock.calls[0][0].queries;
+        expect(queries[1].filters).toEqual(queries[0].filters);
+        expect(queries[1].filters).toMatchObject({ channels: [2], nodes: ["home", "us"] });
+        expect(queries[1].groupBy).toBeUndefined();
+        const value = response.data[2].fields[1];
+        expect(value.config.displayNameFromDS).toContain(i18n.t("Overall"));
+        expect(response.data[0].fields[1].config.displayNameFromDS).toContain("home");
+        expect(value.values).toEqual([total, null]);
+      } finally {
+        transport.mockRestore();
+        useAuthStore.getState().auth.setUser(previous);
+      }
+    },
+  );
+
+  it.each([
     ["monitor_container_cpu_cores", "cores"],
     ["monitor_container_memory_working_set_bytes", "bytes"],
   ] as const)(
@@ -1336,7 +1479,7 @@ describe("retained Grafana runRequest", () => {
           .slice(0, 4)
           .map((frame) => frame.fields.find((field: Field) => field.type === "number")!);
         expect(values.map((field: Field) => field.config.unit)).toEqual([unit, unit, unit, unit]);
-        expect(values[0].config.displayNameFromDS).toContain(i18n.t("Total"));
+        expect(values[0].config.displayNameFromDS).toContain(i18n.t("Overall"));
         expect(values[1].config.displayNameFromDS).toContain(`home · ${i18n.t("Total")}`);
         expect(values[2].config.displayNameFromDS).toContain("home · gateway");
         expect(values[3].config.displayNameFromDS).toContain("us · gateway");

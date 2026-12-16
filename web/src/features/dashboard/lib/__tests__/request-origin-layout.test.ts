@@ -209,6 +209,15 @@ describe('request origin map layout', () => {
       topology
     )
     expect(unknown?.arrival).toEqual(projectRequestOrigin(host.location))
+    expect(
+      createRequestOriginPulseRoute(
+        source,
+        host,
+        { nodes: [], edges: [] },
+        0,
+        'unconfigured-processor'
+      )?.arrival
+    ).toEqual(projectRequestOrigin(host.location))
 
     const unmapped = { ...host, status: 'unmapped' as const }
     expect(createRequestOriginPulseRoute(source, unmapped, topology)).toBeNull()
@@ -223,6 +232,36 @@ describe('request origin map layout', () => {
     ).toEqual(arrival)
     topology.nodes[0].locationMode = 'auto'
 
+    const secondProcessor = { ...processor, longitude: -96.8, latitude: 32.8 }
+    topology.nodes.push({
+      id: 'second-processor',
+      name: 'Second processor',
+      kind: 'processor',
+      hosts: [],
+      nodeId: 'satellite',
+      locationMode: 'manual',
+      location: secondProcessor,
+    })
+    topology.edges.push({
+      id: 'second-branch',
+      source: 'entry',
+      target: 'second-processor',
+      kind: 'forward',
+      label: '',
+    })
+    topology.nodes[0].locationMode = 'logical'
+    expect(
+      createRequestOriginPulseRoute(source, host, topology, 0, 'home')?.arrival
+    ).toEqual(arrival)
+    expect(
+      createRequestOriginPulseRoute(source, host, topology, 0, 'satellite')
+        ?.arrival
+    ).toEqual(projectRequestOrigin(secondProcessor))
+    expect(
+      createRequestOriginPulseRoute(source, host, topology, 0, 'unknown')
+    ).toBeNull()
+    topology.nodes[0].locationMode = 'auto'
+
     topology.edges.push({
       id: 'branch',
       source: 'entry',
@@ -233,6 +272,20 @@ describe('request origin map layout', () => {
     expect(
       createRequestOriginPulseRoute(source, host, topology)?.arrival
     ).toEqual(projectRequestOrigin(host.location))
+    expect(
+      createRequestOriginPulseRoute(source, host, topology, 0, 'home')
+    ).toBeNull()
+    topology.edges.pop()
+    topology.edges.push({
+      id: 'cycle',
+      source: 'relay',
+      target: 'entry',
+      kind: 'forward',
+      label: '',
+    })
+    expect(
+      createRequestOriginPulseRoute(source, host, topology, 0, 'home')
+    ).toBeNull()
     topology.nodes[0].locationMode = 'logical'
     expect(createRequestOriginPulseRoute(source, host, topology)).toBeNull()
     expect(

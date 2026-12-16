@@ -22,27 +22,34 @@ import (
 // Metrics stay in memory on the relay path. Prometheus pulls them independently
 // of database flushing, the dashboard, and satellite log/trace synchronization.
 type prometheusMetrics struct {
-	registry      *prometheus.Registry
-	handler       http.Handler
-	secret        [32]byte
-	mu            sync.Mutex
-	series        map[[2]string]struct{}
-	active        prometheus.Gauge
-	started       prometheus.Counter
-	requests      *prometheus.CounterVec
-	attempts      *prometheus.CounterVec
-	latency       *prometheus.HistogramVec
-	ttft          *prometheus.HistogramVec
-	generation    *prometheus.CounterVec
-	output        *prometheus.CounterVec
-	tokens        *prometheus.CounterVec
-	requestTokens *prometheus.HistogramVec
-	cache         *prometheus.CounterVec
-	tasks         *prometheus.CounterVec
-	billed        *prometheus.CounterVec
-	refunded      *prometheus.CounterVec
-	upstreamHTTP  *prometheus.HistogramVec
-	upstreamEnd   *prometheus.CounterVec
+	registry          *prometheus.Registry
+	handler           http.Handler
+	secret            [32]byte
+	mu                sync.Mutex
+	series            map[[2]string]struct{}
+	active            prometheus.Gauge
+	started           prometheus.Counter
+	requests          *prometheus.CounterVec
+	attempts          *prometheus.CounterVec
+	latency           *prometheus.HistogramVec
+	ttft              *prometheus.HistogramVec
+	generation        *prometheus.CounterVec
+	output            *prometheus.CounterVec
+	tokens            *prometheus.CounterVec
+	requestTokens     *prometheus.HistogramVec
+	cache             *prometheus.CounterVec
+	cacheHit          *prometheus.HistogramVec
+	cacheHitStart     prometheus.Gauge
+	cacheHitDrops     prometheus.Counter
+	cacheHitLastDrop  prometheus.Gauge
+	cacheHitQueue     chan requestCacheHitSample
+	cacheHitGate      sync.RWMutex
+	cacheHitAccepting bool
+	tasks             *prometheus.CounterVec
+	billed            *prometheus.CounterVec
+	refunded          *prometheus.CounterVec
+	upstreamHTTP      *prometheus.HistogramVec
+	upstreamEnd       *prometheus.CounterVec
 }
 
 var exportedMetrics *prometheusMetrics
@@ -64,10 +71,18 @@ func newPrometheusMetrics(secret string) *prometheusMetrics {
 			Name: "new_api_request_tokens", Help: "Reported tokens per completed logical request, including cached input. Missing usage and known local estimates are excluded; cache fields use normalized usage defaults. Realtime sessions and asynchronous tasks are excluded.",
 			Buckets: []float64{0, 1, 8, 32, 128, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576, 1572864, 2097152, 4194304, 8388608, 16777216, 2147483647},
 		}, []string{"model", "channel", "kind"}),
-		cache:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_cache_tokens_total", Help: "Cache tokens within input usage; only reported write durations are labelled."}, []string{"model", "channel", "kind", "ttl"}),
-		tasks:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_tasks_total", Help: "Asynchronous tasks observed at their terminal transition, separate from synchronous requests."}, []string{"model", "channel", "outcome"}),
-		billed:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_billed_quota_total", Help: "User billed quota units observed during settlement, not upstream cost."}, labels),
-		refunded: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_refunded_quota_total", Help: "Negative quota adjustments observed during settlement, represented as positive refunded units."}, labels),
+		cache: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_cache_tokens_total", Help: "Cache tokens within input usage; only reported write durations are labelled."}, []string{"model", "channel", "kind", "ttl"}),
+		cacheHit: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name: "new_api_request_cache_hit_ratio", Help: "Reported cache-read / inclusive-input ratio per completed logical request. Valid reported usage only; bucket quantiles are approximate. Collected asynchronously, independent of billing and tracing.",
+			Buckets: []float64{0, .01, .025, .05, .1, .2, .3, .4, .5, .6, .7, .8, .85, .9, .925, .95, .975, .98, .99, .995, .999, 1},
+		}, labels),
+		cacheHitStart:    prometheus.NewGauge(prometheus.GaugeOpts{Name: "new_api_request_cache_hit_collector_started_seconds", Help: "Start time of the independent per-request cache-hit collector; zero when not accepting observations."}),
+		cacheHitDrops:    prometheus.NewCounter(prometheus.CounterOpts{Name: "new_api_request_cache_hit_dropped_total", Help: "Valid request cache-hit samples omitted by the bounded nonblocking collector handoff."}),
+		cacheHitLastDrop: prometheus.NewGauge(prometheus.GaugeOpts{Name: "new_api_request_cache_hit_last_drop_seconds", Help: "Last omitted cache-hit observation time; preserves first-drop visibility without a counter baseline."}),
+		cacheHitQueue:    make(chan requestCacheHitSample, 4096),
+		tasks:            prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_tasks_total", Help: "Asynchronous tasks observed at their terminal transition, separate from synchronous requests."}, []string{"model", "channel", "outcome"}),
+		billed:           prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_billed_quota_total", Help: "User billed quota units observed during settlement, not upstream cost."}, labels),
+		refunded:         prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_refunded_quota_total", Help: "Negative quota adjustments observed during settlement, represented as positive refunded units."}, labels),
 		upstreamHTTP: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name: "new_api_deepseek_http_phase_seconds", Help: "DeepSeek HTTP phase elapsed spans per transport attempt. Repeated connection operations span first start to last completion and may overlap. Connection acquisition includes new connection setup; request_write includes headers, body writing and scheduling, not pure wire time; response_headers measures request-written to first response-header byte. Body includes upstream generation and consumer read time. Unobserved phases are absent.",
 			Buckets: []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60, 90, 120, 300, 600, 1800},
@@ -76,7 +91,7 @@ func newPrometheusMetrics(secret string) *prometheusMetrics {
 			Name: "new_api_deepseek_http_results_total", Help: "DeepSeek HTTP headers and body terminal results. Cause comes from the original transport error; client_context is an independent observation, not an attribution. Closed bodies without EOF are not successful reads.",
 		}, []string{"stage", "cause", "client_context", "protocol"}),
 	}
-	p.registry.MustRegister(p.active, p.started, p.requests, p.attempts, p.latency, p.ttft, p.generation, p.output, p.tokens, p.requestTokens, p.cache, p.tasks, p.billed, p.refunded, p.upstreamHTTP, p.upstreamEnd,
+	p.registry.MustRegister(p.active, p.started, p.requests, p.attempts, p.latency, p.ttft, p.generation, p.output, p.tokens, p.requestTokens, p.cache, p.cacheHit, p.cacheHitStart, p.cacheHitDrops, p.cacheHitLastDrop, p.tasks, p.billed, p.refunded, p.upstreamHTTP, p.upstreamEnd,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "new_api_quota_per_usd", Help: "Configured quota units per billing USD."}, func() float64 { return common.QuotaPerUnit }),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "new_api_usd_to_cny", Help: "Configured CNY display value per billing USD; not a market or historical exchange rate."}, func() float64 {
@@ -141,6 +156,9 @@ func (p *prometheusMetrics) recordRequestTokens(info *relaycommon.RelayInfo) {
 	p.requestTokens.WithLabelValues(labels[0], labels[1], "output").Observe(float64(usage.Output))
 	p.requestTokens.WithLabelValues(labels[0], labels[1], "cache_read").Observe(float64(usage.CacheRead))
 	p.requestTokens.WithLabelValues(labels[0], labels[1], "cache_write").Observe(float64(usage.CacheWrite))
+	if info.PerformanceCacheHitValid && usage.Input > 0 && usage.CacheRead >= 0 && usage.CacheRead <= usage.Input {
+		p.enqueueCacheHit(requestCacheHitSample{model: labels[0], channel: labels[1], input: usage.Input, read: usage.CacheRead})
+	}
 }
 
 // RecordRequestUsage snapshots canonical provider usage independently of pricing
@@ -150,6 +168,7 @@ func RecordRequestUsage(info *relaycommon.RelayInfo, usage *dto.Usage, exclusive
 		return
 	}
 	info.PerformanceTokenUsage = relaycommon.PerformanceTokenUsage{}
+	info.PerformanceCacheHitValid = false
 	if !dto.HasOpenAIUsageTokens(usage) || usage.BillingUsage != nil && usage.BillingUsage.Estimated {
 		return
 	}
@@ -167,10 +186,23 @@ func RecordRequestUsage(info *relaycommon.RelayInfo, usage *dto.Usage, exclusive
 	if output == 0 {
 		output = int64(min(max(0, usage.OutputTokens), common.MaxQuota))
 	}
+	// Keep the existing token snapshot and settlement semantics unchanged. A
+	// malformed or saturated upstream count cannot become a plausible 0%/100%.
+	validCacheHit := input > 0 && read <= input && usage.PromptTokens >= 0 && usage.PromptTokens <= common.MaxQuota && usage.PromptTokensDetails.CachedTokens >= 0 && usage.PromptTokensDetails.CachedTokens <= common.MaxQuota
+	if !exclusiveInput && usage.PromptTokens == 0 {
+		validCacheHit = validCacheHit && usage.InputTokens >= 0 && usage.InputTokens <= common.MaxQuota
+	}
+	if exclusiveInput {
+		for _, count := range [...]int{usage.PromptTokensDetails.CacheWriteTokens, usage.PromptTokensDetails.CachedCreationTokens, usage.PromptTokensDetails.CacheCreationInputTokens, usage.ClaudeCacheCreation5mTokens, usage.ClaudeCacheCreation1hTokens} {
+			validCacheHit = validCacheHit && count >= 0 && count <= common.MaxQuota
+		}
+		validCacheHit = validCacheHit && int64(usage.ClaudeCacheCreation5mTokens)+int64(usage.ClaudeCacheCreation1hTokens) <= common.MaxQuota && int64(usage.PromptTokens)+read+write <= common.MaxQuota
+	}
 	info.PerformanceTokenUsage = relaycommon.PerformanceTokenUsage{
 		Input: input, Output: output,
 		CacheRead: read, CacheWrite: write, Recorded: true,
 	}
+	info.PerformanceCacheHitValid = validCacheHit
 }
 
 // RecordBilledQuota observes a successful financial mutation at its originating

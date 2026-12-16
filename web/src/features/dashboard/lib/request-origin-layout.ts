@@ -16,7 +16,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { RequestOriginTopology } from './request-origin-topology'
+import type {
+  RequestOriginTopology,
+  RequestOriginTopologyEdge,
+} from './request-origin-topology'
 import type {
   RequestOriginDestination,
   RequestOriginPoint,
@@ -76,6 +79,61 @@ export function buildRequestOriginForwardPaths(
     paths.push(path)
   }
   return paths
+}
+
+export function findRequestOriginTopologyPath(
+  topology: RequestOriginTopology,
+  sourceId: string,
+  targetId: string,
+  kind: RequestOriginTopologyEdge['kind']
+): RequestOriginTopology['nodes'] | null {
+  const nodes = new Map(topology.nodes.map((node) => [node.id, node]))
+  const source = nodes.get(sourceId)
+  if (!source || !nodes.has(targetId)) return null
+  const outgoing = new Map<string, RequestOriginTopologyEdge[]>()
+  const incoming = new Map<string, RequestOriginTopologyEdge[]>()
+  for (const edge of topology.edges) {
+    if (
+      edge.kind !== kind ||
+      !nodes.has(edge.source) ||
+      !nodes.has(edge.target) ||
+      edge.source === targetId ||
+      (edge.source !== sourceId && nodes.get(edge.source)?.kind === 'processor')
+    ) {
+      continue
+    }
+    const next = outgoing.get(edge.source) ?? []
+    next.push(edge)
+    outgoing.set(edge.source, next)
+    const previous = incoming.get(edge.target) ?? []
+    previous.push(edge)
+    incoming.set(edge.target, previous)
+  }
+  const reachable = new Set([targetId])
+  const pending = [targetId]
+  for (let index = 0; index < pending.length; index++) {
+    for (const edge of incoming.get(pending[index]) ?? []) {
+      if (reachable.has(edge.source)) continue
+      reachable.add(edge.source)
+      pending.push(edge.source)
+    }
+  }
+  if (!reachable.has(sourceId)) return null
+  const path = [source]
+  const visited = new Set([sourceId])
+  let current = source
+  while (current.id !== targetId) {
+    const next = (outgoing.get(current.id) ?? []).filter((edge) =>
+      reachable.has(edge.target)
+    )
+    if (next.length !== 1 || visited.has(next[0].target)) return null
+    const target = nodes.get(next[0].target)
+    if (!target) return null
+    path.push(target)
+    visited.add(target.id)
+    current = target
+  }
+  return path
 }
 
 export interface RequestOriginPosition {
@@ -234,13 +292,14 @@ export function createRequestOriginRoute(
   return `M ${origin.x} ${origin.y} Q ${controlX} ${controlY} ${gateway.x} ${gateway.y}`
 }
 
-// A live request may follow only a unique configured forwarding chain. The
-// snapshot does not identify which branch was used, and sync edges are separate.
+// Recorded processors disambiguate shared Hosts; legacy rows follow only a
+// unique forwarding chain and never infer a branch from DNS.
 export function createRequestOriginPulseRoute(
   source: OriginCoordinates,
   destination: RequestOriginDestination,
   topology: RequestOriginTopology,
-  bendOffset = 0
+  bendOffset = 0,
+  processorNodeId = ''
 ): { path: string; arrival: RequestOriginPosition } | null {
   const host = destination.host.trim().toLowerCase()
   const nodes = new Map(topology.nodes.map((node) => [node.id, node]))
@@ -250,23 +309,55 @@ export function createRequestOriginPulseRoute(
       node = entry
     }
   }
-  if (node?.locationMode === 'logical') return null
   let location =
     destination.status === 'located' ? destination.location : undefined
   if (node?.locationMode === 'manual') location = node.location
-  if (!location) return null
-  const waypoints: OriginCoordinates[] = [source, location]
-  const visited = new Set<string>()
-  while (node && node.kind !== 'processor') {
-    visited.add(node.id)
-    const next = topology.edges.filter(
-      (edge) => edge.kind === 'forward' && edge.source === node?.id
+  const waypoints: OriginCoordinates[] = [source]
+  const processors = processorNodeId
+    ? topology.nodes.filter((entry) => entry.nodeId === processorNodeId)
+    : []
+  if (processors.length > 0) {
+    if (processors.length !== 1 || processors[0].kind !== 'processor') {
+      return null
+    }
+    const target = processors[0]
+    if (!target.location || target.locationMode === 'logical') return null
+    const path = findRequestOriginTopologyPath(
+      topology,
+      node?.id ?? target.id,
+      target.id,
+      'forward'
     )
-    if (next.length !== 1 || visited.has(next[0].target)) break
-    const target = nodes.get(next[0].target)
-    if (!target?.location || target.locationMode === 'logical') break
-    waypoints.push(target.location)
-    node = target
+    if (!path) return null
+    if (!node && location) waypoints.push(location)
+    for (const entry of path) {
+      if (entry.locationMode === 'logical') continue
+      const position = entry.id === node?.id ? location : entry.location
+      if (!position) return null
+      waypoints.push(position)
+    }
+  } else {
+    if (
+      !location ||
+      node?.locationMode === 'logical' ||
+      (processorNodeId && node?.kind === 'processor')
+    ) {
+      return null
+    }
+    waypoints.push(location)
+    const visited = new Set<string>()
+    // An unconfigured recorded processor still proves the ingress, not a branch.
+    while (!processorNodeId && node && node.kind !== 'processor') {
+      visited.add(node.id)
+      const next = topology.edges.filter(
+        (edge) => edge.kind === 'forward' && edge.source === node?.id
+      )
+      if (next.length !== 1 || visited.has(next[0].target)) break
+      const target = nodes.get(next[0].target)
+      if (!target?.location || target.locationMode === 'logical') break
+      waypoints.push(target.location)
+      node = target
+    }
   }
   let path = ''
   for (let index = 1; index < waypoints.length; index++) {

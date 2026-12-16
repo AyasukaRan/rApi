@@ -156,6 +156,18 @@ func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, 
 	if !constant.ErrorLogEnabled || !types.IsRecordErrorLog(err) {
 		return
 	}
+	if relayInfo != nil {
+		if session, ok := relayInfo.Billing.(*BillingSession); ok && session.durable {
+			session.mu.Lock()
+			hasConsumeLog := session.terminalStaged && session.terminalPayload != nil && session.terminalPayload.Log != nil
+			session.mu.Unlock()
+			if hasConsumeLog {
+				// The recovery outbox owns this consumption log. Do not add a
+				// second error row while its separate log database is unavailable.
+				return
+			}
+		}
+	}
 	userId := c.GetInt("id")
 	tokenName := c.GetString("token_name")
 	modelName := c.GetString("original_model")

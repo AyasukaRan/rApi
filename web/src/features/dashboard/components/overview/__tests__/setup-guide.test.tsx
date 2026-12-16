@@ -136,6 +136,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   client.clear()
   useAuthStore.setState(useAuthStore.getInitialState(), true)
   useSystemConfigStore.setState(useSystemConfigStore.getInitialState(), true)
@@ -217,7 +218,10 @@ describe('overview setup guide', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('keeps gateway diagnostics and finance on the same window even when the admin has no personal usage', async () => {
+  it('keeps gateway diagnostics and finance on the selected calendar range without changing personal trends', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const now = new Date(2027, 0, 1, 10, 7, 9)
+    vi.setSystemTime(now)
     useAuthStore
       .getState()
       .auth.setUser({ id: 42, username: 'admin', role: 10, quota: 0 })
@@ -231,42 +235,74 @@ describe('overview setup guide', () => {
     expect(
       await site.findByRole('region', { name: 'Financial summary' })
     ).toBeVisible()
-    const week = site.getByRole('button', { name: 'Last 7 days' })
-    await userEvent.click(week)
-    expect(week).toHaveAttribute('aria-pressed', 'true')
-    await waitFor(() => {
-      expect(api.get).toHaveBeenCalledWith(
-        '/api/data/perf-metrics/summary',
-        expect.objectContaining({
-          params: expect.objectContaining({ hours: 168, diagnostics: true }),
-        })
-      )
-      const siteQuery = [...vi.mocked(api.get).mock.calls]
-        .reverse()
-        .find(([url]) => url === '/api/data/')?.[1]?.params
-      if (
-        !siteQuery ||
-        typeof siteQuery !== 'object' ||
-        !('end_timestamp' in siteQuery) ||
-        typeof siteQuery.end_timestamp !== 'number' ||
-        !('start_timestamp' in siteQuery) ||
-        typeof siteQuery.start_timestamp !== 'number'
-      ) {
-        throw new Error('Expected a numeric sitewide reporting window')
+    expect(site.queryByRole('button', { name: 'Last 24 hours' })).toBeNull()
+    for (const [name, start, end, description] of [
+      ['Today', new Date(2027, 0, 1), now, 'today'],
+      [
+        'Yesterday',
+        new Date(2026, 11, 31),
+        new Date(2026, 11, 31, 23, 59, 59),
+        'yesterday',
+      ],
+      ['Last 7 days', new Date(2026, 11, 26), now, 'last 7 days'],
+    ] as const) {
+      const button = site.getByRole('button', { name })
+      if (name !== 'Today') await userEvent.click(button)
+      expect(button).toHaveAttribute('aria-pressed', 'true')
+      const range = {
+        start_timestamp: start.getTime() / 1000,
+        end_timestamp: end.getTime() / 1000,
       }
-      expect(
-        siteQuery.end_timestamp - siteQuery.start_timestamp
-      ).toBeGreaterThanOrEqual(167 * 3600)
-      expect(siteQuery.end_timestamp - siteQuery.start_timestamp).toBeLessThan(
-        168 * 3600
-      )
-    })
+      await waitFor(() => {
+        expect(api.get).toHaveBeenCalledWith(
+          '/api/data/perf-metrics/summary',
+          expect.objectContaining({ params: { ...range, diagnostics: true } })
+        )
+        expect(api.get).toHaveBeenCalledWith('/api/data/', {
+          params: { ...range, default_time: 'hour' },
+        })
+        expect(
+          site.getAllByText(`Monitored gateway requests · ${description}`)
+        ).toHaveLength(3)
+        expect(site.getByText(`All users · ${name}`)).toBeVisible()
+      })
+    }
     expect(
       within(screen.getByRole('region', { name: 'My usage trends' })).getByRole(
         'button',
         { name: 'Last 24 hours' }
       )
     ).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('moves yesterday forward when the overview resumes after midnight', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(2026, 11, 31, 23, 59, 58))
+    useAuthStore
+      .getState()
+      .auth.setUser({ id: 42, username: 'admin', role: 10, quota: 0 })
+    await renderOverview()
+    const site = within(
+      await screen.findByRole('region', { name: 'Gateway activity' })
+    )
+    await userEvent.click(site.getByRole('button', { name: 'Yesterday' }))
+    vi.setSystemTime(new Date(2027, 0, 1, 0, 0, 2))
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    const range = {
+      start_timestamp: new Date(2026, 11, 31).getTime() / 1000,
+      end_timestamp: new Date(2026, 11, 31, 23, 59, 59).getTime() / 1000,
+    }
+    await waitFor(() => {
+      expect(api.get).toHaveBeenCalledWith(
+        '/api/data/perf-metrics/summary',
+        expect.objectContaining({ params: { ...range, diagnostics: true } })
+      )
+      expect(api.get).toHaveBeenCalledWith('/api/data/', {
+        params: { ...range, default_time: 'hour' },
+      })
+    })
   })
 
   it('toggles the completed guide with the keyboard and restores focus after hiding it', async () => {

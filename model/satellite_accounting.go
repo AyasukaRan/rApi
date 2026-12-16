@@ -57,7 +57,7 @@ var ErrSatelliteAccounting = errors.New("invalid satellite accounting state")
 // PostConsumeUserSubscriptionDeltaForRequest preserves the period selected at
 // pre-consume. A late refund must never credit the next subscription period.
 func PostConsumeUserSubscriptionDeltaForRequest(subscriptionID int, requestID string, delta int64) error {
-	if !common.IsSatellite() {
+	if !RequestQuotaSQLAuthoritative() {
 		return PostConsumeUserSubscriptionDelta(subscriptionID, delta)
 	}
 	if requestID == "" || subscriptionID <= 0 {
@@ -102,16 +102,30 @@ func applySatelliteSubscriptionDelta(tx *gorm.DB, sub *UserSubscription, generat
 	return recordSatelliteAccountingMutation(tx, before, 0, delta, 0)
 }
 
-func refundSatelliteSubscription(requestID string) error {
+func refundSubscriptionReservation(requestID string) error {
 	// Read only to locate the parent lock. The record is re-read after locking
 	// the subscription, matching normal settlement's lock order.
 	var initial SubscriptionPreConsumeRecord
 	if err := DB.Where("request_id = ?", requestID).First(&initial).Error; err != nil {
 		return err
 	}
+	if initial.Status == "refunded" {
+		return nil
+	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var sub UserSubscription
 		if err := lockForUpdate(tx).First(&sub, initial.UserSubscriptionId).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				// A concurrent refund may have completed before its grant was
+				// removed. Only that same completed receipt proves this retry safe.
+				var completed SubscriptionPreConsumeRecord
+				if receiptErr := lockForUpdate(tx).Where("id = ? AND request_id = ? AND user_subscription_id = ? AND user_id = ?", initial.Id, requestID, initial.UserSubscriptionId, initial.UserId).First(&completed).Error; receiptErr != nil {
+					return receiptErr
+				}
+				if completed.Status == "refunded" {
+					return nil
+				}
+			}
 			return err
 		}
 		var record SubscriptionPreConsumeRecord
@@ -214,7 +228,7 @@ func satelliteAccountingEntity(tx *gorm.DB, entity string, id int, locked bool) 
 		return anchor, "", err
 	case "token":
 		var row Token
-		err := query.Unscoped().Select("id", commonKeyCol, "remain_quota", "used_quota").First(&row, id).Error
+		err := query.Unscoped().Select("id", "key", "remain_quota", "used_quota").First(&row, id).Error
 		anchor.Quota, anchor.UsedQuota = int64(row.RemainQuota), int64(row.UsedQuota)
 		return anchor, row.Key, err
 	case "channel":

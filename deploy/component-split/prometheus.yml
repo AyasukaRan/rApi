@@ -1,0 +1,40 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+scrape_configs:
+  - job_name: new_api_home
+    metrics_path: /internal/metrics
+    authorization:
+      type: Bearer
+      credentials_file: /run/secrets/metrics-token
+    sample_limit: 50000
+    label_limit: 20
+    body_size_limit: 8MB
+    static_configs:
+      - targets: [all:3000]
+        labels: {node: lab-primary, slot: all, component: all}
+      - targets: [gateway:3000]
+        labels: {node: lab-primary, slot: gateway, component: gateway}
+      - targets: [gateway-next:3000]
+        labels: {node: lab-primary, slot: gateway-next, component: gateway}
+      - targets: [management:3000]
+        labels: {node: lab-primary, slot: management, component: management}
+      - targets: [jobs:3000]
+        labels: {node: lab-primary, slot: jobs, component: jobs}
+      - targets: [trace:3000]
+        labels: {node: lab-primary, slot: trace, component: trace}
+      - targets: [sync-config:3000]
+        labels: {node: lab-primary, slot: sync-config, component: config}
+      - targets: [sync-logs:3000]
+        labels: {node: lab-primary, slot: sync-logs, component: logs}
+      - targets: [sync-heartbeat:3000]
+        labels: {node: lab-primary, slot: sync-heartbeat, component: heartbeat}
+      - targets: [sync-key-usage:3000]
+        labels: {node: lab-primary, slot: sync-key-usage, component: key_usage}
+      - targets: [sync-daily-quota:3000]
+        labels: {node: lab-primary, slot: sync-daily-quota, component: daily_quota}
+      - targets: [sync-archive:3000]
+        labels: {node: lab-primary, slot: sync-archive, component: archive}
+      - targets: [sync-observations:3000]
+        labels: {node: lab-primary, slot: sync-observations, component: observations}

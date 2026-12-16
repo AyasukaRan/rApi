@@ -9,8 +9,10 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -32,6 +34,7 @@ type requestOriginDestination struct {
 type requestOriginRoute struct {
 	SourceLocationID string `json:"source_location_id"`
 	DestinationID    string `json:"destination_id"`
+	NodeID           string `json:"node_id,omitempty"`
 	Count            int    `json:"count"`
 	LastSeen         int64  `json:"last_seen"`
 }
@@ -225,7 +228,7 @@ func addRequestOriginDestinations(ctx context.Context, result *requestOriginSnap
 			result.DestinationUnmapped += destination.Count
 		}
 	}
-	byRoute := make(map[[2]string]int)
+	byRoute := make(map[[3]string]int)
 	for _, row := range rows {
 		host := common.NormalizeRequestIngressHost(row.IngressHost)
 		index, exists := byHost[host]
@@ -236,12 +239,16 @@ func addRequestOriginDestinations(ctx context.Context, result *requestOriginSnap
 		// Preserve the observed Host even when GeoIP has no coordinates;
 		// the map may have an administrator-configured location for it.
 		destination := result.Destinations[index].DestinationID
-		key := [2]string{origin, destination}
+		nodeID := row.NodeName
+		if len(nodeID) > 128 || strings.IndexFunc(nodeID, unicode.IsControl) >= 0 {
+			nodeID = ""
+		}
+		key := [3]string{origin, destination, nodeID}
 		route, exists := byRoute[key]
 		if !exists {
 			route = len(result.Routes)
 			byRoute[key] = route
-			result.Routes = append(result.Routes, requestOriginRoute{SourceLocationID: origin, DestinationID: destination})
+			result.Routes = append(result.Routes, requestOriginRoute{SourceLocationID: origin, DestinationID: destination, NodeID: nodeID})
 		}
 		result.Routes[route].Count++
 		result.Routes[route].LastSeen = max(result.Routes[route].LastSeen, row.CreatedAt)
@@ -253,6 +260,9 @@ func addRequestOriginDestinations(ctx context.Context, result *requestOriginSnap
 		if order := cmp.Compare(a.SourceLocationID, b.SourceLocationID); order != 0 {
 			return order
 		}
-		return cmp.Compare(a.DestinationID, b.DestinationID)
+		if order := cmp.Compare(a.DestinationID, b.DestinationID); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.NodeID, b.NodeID)
 	})
 }

@@ -242,6 +242,11 @@ func ValidateUserToken(key string) (token *Token, err error) {
 			}
 			return token, ErrTokenInvalid
 		}
+		token, err = RefreshTokenQuotaForAdmission(token, 1)
+		if err != nil {
+			return nil, err
+		}
+
 		if !token.UnlimitedQuota && token.RemainQuota <= 0 {
 			if !common.RedisEnabled {
 				token.Status = common.TokenStatusExhausted
@@ -259,6 +264,31 @@ func ValidateUserToken(key string) (token *Token, err error) {
 		return nil, ErrTokenInvalid
 	}
 	return nil, fmt.Errorf("%w: %v", ErrDatabase, err)
+}
+
+// RefreshTokenQuotaForAdmission only reads SQL when a cached monetary balance
+// would reject a request on a SQL-authoritative writer. Authentication failures
+// are never converted to quota refreshes or bypassed by this fallback.
+func RefreshTokenQuotaForAdmission(token *Token, required int) (*Token, error) {
+	if token == nil {
+		return nil, ErrTokenInvalid
+	}
+	if !common.RedisEnabled || !RequestQuotaSQLAuthoritative() || token.UnlimitedQuota || token.RemainQuota >= max(required, 1) {
+		return token, nil
+	}
+	var current Token
+	if err := DB.Select("id", "user_id", "status", "expired_time", "remain_quota", "unlimited_quota").Where(commonKeyCol+" = ?", token.Key).First(&current, token.Id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrTokenInvalid
+		}
+		return nil, fmt.Errorf("%w: %v", ErrDatabase, err)
+	}
+	if current.UserId != token.UserId || current.Status != common.TokenStatusEnabled || current.ExpiredTime != -1 && current.ExpiredTime < common.GetTimestamp() {
+		return nil, ErrTokenInvalid
+	}
+	fresh := *token
+	fresh.RemainQuota, fresh.UnlimitedQuota = current.RemainQuota, current.UnlimitedQuota
+	return &fresh, nil
 }
 
 func GetTokenByIds(id int, userId int) (*Token, error) {

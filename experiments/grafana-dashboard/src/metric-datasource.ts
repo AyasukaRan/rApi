@@ -21,6 +21,7 @@ import {
   isChannelKeyMetric,
   isContainerMetric,
   isConsumedMetric,
+  isMonitoringMetric,
   isNodeWideMetric,
   metricLabels,
   type Dimension,
@@ -32,6 +33,7 @@ import { metricCoverageLabels, type MetricCoverage, type MetricSeries } from "./
 
 const dimensions: Dimension[] = ["users", "models", "groups", "channels", "nodes"];
 const informationalCoverage = new Set([
+  "dashboard_source_preparing",
   "ledger_snapshot",
   "ledger_snapshot_pending",
   "completed_log_records_include_retry_attempts",
@@ -47,6 +49,7 @@ const informationalCoverage = new Set([
   "channel_key_single_channel_required",
   "no_records",
   "prometheus_sampled",
+  "monitoring_cache_hit_distribution",
   "monitoring_peak_envelope",
   "monitoring_history_preparing",
   "monitoring_history_snapshot",
@@ -428,6 +431,16 @@ export class NewApiDataSource extends RuntimeDataSource {
       })
       .filter((target) => !target.hide);
     if (!queries.length) return of({ data: [], state: LoadingState.Done });
+    const overallRefs = new Set(
+      queries
+        .filter(
+          (target) =>
+            !target.groupBy &&
+            isMonitoringMetric(target.metric) &&
+            target.metric !== "monitor_collector_up",
+        )
+        .map((target) => target.refId),
+    );
     let calendarDayTimezone: string | undefined;
     if (request.range.raw.from === "now/d" && request.range.raw.to === "now") {
       const zone = scene ? sceneGraph.getTimeRange(scene).getTimeZone() : request.timezone;
@@ -540,8 +553,10 @@ export class NewApiDataSource extends RuntimeDataSource {
             });
             if (isContainerMetric(series.metric)) {
               displayLabels = [series.labels.node, series.labels.container].filter(Boolean);
-              if (!series.labels.container) displayLabels.push(i18n.t("Total"));
+              if (series.labels.node && !series.labels.container)
+                displayLabels.push(i18n.t("Total"));
             }
+            if (overallRefs.has(series.refId)) displayLabels.unshift(i18n.t("Overall"));
             if (isChannelKeyMetric(series.metric)) {
               displayLabels = [series.labels.key || series.labels.account].filter(Boolean);
               if (series.labels.key_identity === "unknown" || series.labels.key === "Unknown key")

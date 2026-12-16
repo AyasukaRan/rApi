@@ -191,7 +191,7 @@ func storeRequestTraceBody(db *gorm.DB, trace *RequestTrace, body string, userID
 		for start := 0; start < len(missing); start += 32 {
 			batch := missing[start:min(start+32, len(missing))]
 			if common.IsSatellite() {
-				if err := createSatelliteTraceChunks(batch); err != nil {
+				if err := createSatelliteTraceChunksInDB(db, batch); err != nil {
 					return err
 				}
 			} else if err := query.Create(&batch).Error; err != nil {

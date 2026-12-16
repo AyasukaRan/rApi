@@ -131,8 +131,8 @@ func TestRequestOriginsDatabaseMatrix(t *testing.T) {
 			require.NoError(t, mainDB.Create(&model.User{Id: 2, Username: "bob", AffCode: "geo-bob"}).Error)
 			now := time.Now().Unix()
 			rows := []model.Log{
-				{Id: 101, UserId: 1, Username: "alice", Ip: "8.8.8.8", CreatedAt: now - 20, RequestId: "alice-success", Type: model.LogTypeConsume, Other: `{"root_info":{"ingress_host":"US2.Example.Test.","node_name":"home"},"admin_info":{"ingress_host":"ignored.example.test"},"request_body":"private prompt"}`},
-				{Id: 102, UserId: 2, Username: "bob", Ip: "1.1.1.1", CreatedAt: now - 15, RequestId: "bob-success", Type: model.LogTypeConsume, Other: `{"admin_info":{"ingress_host":"8.8.4.4:8079"}}`},
+				{Id: 101, UserId: 1, Username: "alice", Ip: "8.8.8.8", CreatedAt: now - 20, RequestId: "alice-success", Type: model.LogTypeConsume, Other: `{"root_info":{"ingress_host":"US2.Example.Test.","node_name":"home"},"admin_info":{"ingress_host":"ignored.example.test","node_name":"ignored"},"request_body":"private prompt"}`},
+				{Id: 102, UserId: 2, Username: "bob", Ip: "1.1.1.1", CreatedAt: now - 15, RequestId: "bob-success", Type: model.LogTypeConsume, Other: `{"admin_info":{"ingress_host":"8.8.4.4:8079","node_name":"ran-us2b"}}`},
 				{Id: 103, UserId: 1, Username: "alice", Ip: "192.168.1.1", CreatedAt: now - 10, RequestId: "alice-error", Type: model.LogTypeError, Other: `{"root_info":`},
 				{Id: 104, UserId: 1, Username: "alice", CreatedAt: now - 10, Type: model.LogTypeManage},
 				{Id: 105, UserId: 1, Username: "alice", CreatedAt: now - 10, Type: model.LogTypeTestConsume},
@@ -180,6 +180,7 @@ func TestRequestOriginsDatabaseMatrix(t *testing.T) {
 			assert.NotContains(t, string(encoded), "192.168.1.1")
 			assert.NotContains(t, string(encoded), "alice")
 			assert.NotContains(t, string(encoded), "example.test")
+			assert.NotContains(t, string(encoded), "node_id")
 			assert.Empty(t, data["destinations"])
 			assert.Empty(t, data["routes"])
 			all := callLogHandler(t, GetAllRequestOrigins, 3, common.RoleAdminUser, query)[0]
@@ -200,18 +201,47 @@ func TestRequestOriginsDatabaseMatrix(t *testing.T) {
 			require.Len(t, changed, 1)
 			assert.Equal(t, "alice-success", changed[0].RequestId)
 			assert.Equal(t, "US2.Example.Test.", changed[0].IngressHost)
+			assert.Equal(t, "home", changed[0].NodeName, "the recorded processor takes precedence over legacy metadata")
+			allRows, _, err := model.GetRequestOriginRows(context.Background(), model.LogFilter{StartTimestamp: now - 100}, 0, nil, true)
+			require.NoError(t, err)
+			observedNodes := make(map[int]string)
+			for _, row := range allRows {
+				observedNodes[row.Id] = row.NodeName
+			}
+			assert.Equal(t, map[int]string{101: "home", 102: "ran-us2b", 103: ""}, observedNodes, "malformed JSON does not break the snapshot or invent a processor")
+			if tc.kind == "postgres" {
+				// Preloaded processor metadata cannot select which rows are visible.
+				filter := model.LogFilter{StartTimestamp: now - 100, Username: "bob"}
+				bob, _, err := model.GetRequestOriginRows(t.Context(), filter, 0, nil, true)
+				require.NoError(t, err)
+				require.Len(t, bob, 1)
+				assert.Equal(t, "ran-us2b", bob[0].NodeName)
+				updated := `{"root_info":{"ingress_host":"8.8.4.4:8079","node_name":"new-node"}}`
+				require.NoError(t, db.Model(&model.Log{}).Where("id = ?", 102).UpdateColumn("other", updated).Error)
+				bob, _, err = model.GetRequestOriginRows(t.Context(), filter, 0, nil, true)
+				require.NoError(t, err)
+				require.Len(t, bob, 1)
+				assert.Equal(t, "new-node", bob[0].NodeName)
+				plain, _, err := model.GetRequestOriginRows(t.Context(), filter, 2, nil, false)
+				require.NoError(t, err)
+				require.Len(t, plain, 1)
+				assert.Empty(t, plain[0].NodeName)
+				assert.Empty(t, plain[0].IngressHost)
+				require.NoError(t, db.Model(&model.Log{}).Where("id = ?", 102).UpdateColumn("other", rows[1].Other).Error)
+			}
 			ordinary, _, err := model.GetRequestOriginRows(context.Background(), model.LogFilter{StartTimestamp: now - 100}, 1, refs, false)
 			require.NoError(t, err)
 			require.Len(t, ordinary, 1)
 			assert.Empty(t, ordinary[0].IngressHost)
+			assert.Empty(t, ordinary[0].NodeName, "ordinary user projections do not select processing-node metadata")
 			for i, metadata := range []string{
-				`{"root_info":{"ingress_host":123},"admin_info":{"ingress_host":"1.1.1.1"}}`,
-				`{"root_info":{"ingress_host":null},"admin_info":{"ingress_host":["must not escape"]}}`,
-				`{"root_info":{"ingress_host":"us2.ex\u0061mple.test"}}`,
-				`{"ROOT_INFO":{"ingress_host":"wrong.example"},"root_info":{"Ingress_Host":"wrong.example"},"admin_info":{"ingress_host":"fallback.example"}}`,
-				`{"root_info":[],"admin_info":{"ingress_host":"fallback.example"}}`,
-				`{"root_info":{"ingress_host":"first.example","ingress_host":"last.example"}}`,
-				`{"root_info":{"ingress_host":"` + strings.Repeat("x", 300) + `"}}`,
+				`{"root_info":{"ingress_host":123,"node_name":123},"admin_info":{"ingress_host":"1.1.1.1","node_name":"legacy"}}`,
+				`{"root_info":{"ingress_host":null,"node_name":null},"admin_info":{"ingress_host":["must not escape"],"node_name":["must not escape"]}}`,
+				`{"root_info":{"ingress_host":"us2.ex\u0061mple.test","node_name":" RAN-US2 "}}`,
+				`{"ROOT_INFO":{"ingress_host":"wrong.example","node_name":"wrong"},"root_info":{"Ingress_Host":"wrong.example","Node_Name":"wrong"},"admin_info":{"ingress_host":"fallback.example","node_name":"fallback"}}`,
+				`{"root_info":[],"admin_info":{"ingress_host":"fallback.example","node_name":"legacy"}}`,
+				`{"root_info":{"ingress_host":"first.example","ingress_host":"last.example","node_name":""},"admin_info":{"node_name":"fallback"}}`,
+				`{"root_info":{"ingress_host":"` + strings.Repeat("x", 300) + `","node_name":"ran-us2b"}}`,
 			} {
 				untrusted := "not-from-stored-metadata.example"
 				row := model.Log{Id: 110 + i, UserId: 1, CreatedAt: now - 1000, RequestId: fmt.Sprintf("metadata-%d", i), Type: model.LogTypeConsume, Other: metadata, IngressHost: &untrusted}
@@ -232,6 +262,7 @@ func TestRequestOriginsDatabaseMatrix(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, projected, 1)
 				assert.Equal(t, want, projected[0].IngressHost)
+				assert.Equal(t, []string{"legacy", "", "RAN-US2", "fallback", "legacy", "fallback", "ran-us2b"}[i], projected[0].NodeName)
 			}
 			var legacyBefore []model.Log
 			require.NoError(t, model.LOG_DB.Where("id BETWEEN 101 AND 107").Order("id").Find(&legacyBefore).Error)
@@ -677,6 +708,98 @@ func TestRequestOriginDNSBounds(t *testing.T) {
 			assert.Equal(t, 1, blocking.calls["one.test"], "concurrent viewers must share an outstanding DNS lookup")
 		})
 	})
+}
+
+func TestRequestOriginRoutesKeepProcessorIdentity(t *testing.T) {
+	geo := requestOriginFixtureResolver{
+		"11.0.0.1": {CountryCode: "CN", City: "Beijing", Latitude: 39.9, Longitude: 116.4},
+		"1.1.1.1":  {CountryCode: "US", City: "Dallas", Latitude: 32.8, Longitude: -96.8},
+	}
+	rows := []model.RequestOriginRow{
+		{Ip: "11.0.0.1", IngressHost: "1.1.1.1", NodeName: "ran-us2", CreatedAt: 10},
+		{Ip: "11.0.0.1", IngressHost: "1.1.1.1", NodeName: "ran-us2b", CreatedAt: 20},
+		{Ip: "11.0.0.1", IngressHost: "1.1.1.1", NodeName: "ran-us2", CreatedAt: 30},
+		{Ip: "11.0.0.1", IngressHost: "1.1.1.1", CreatedAt: 40},
+		{Ip: "11.0.0.1", IngressHost: "1.1.1.1", NodeName: strings.Repeat("n", 129), CreatedAt: 40},
+		{Ip: "11.0.0.1", IngressHost: "1.1.1.1", NodeName: "ran-us2\nprivate", CreatedAt: 40},
+	}
+	result := aggregateRequestOrigins(rows, geo)
+	addRequestOriginDestinations(context.Background(), &result, rows, geo, nil)
+	require.Len(t, result.Points, 1)
+	require.Len(t, result.Destinations, 1, "the shared Host remains one ingress")
+	assert.Equal(t, 6, result.Destinations[0].Count)
+	require.Len(t, result.Routes, 3, "known processors and historical unknown requests remain distinct")
+	assert.Equal(t, []requestOriginRoute{
+		{SourceLocationID: result.Points[0].LocationID, DestinationID: result.Destinations[0].DestinationID, Count: 3, LastSeen: 40},
+		{SourceLocationID: result.Points[0].LocationID, DestinationID: result.Destinations[0].DestinationID, NodeID: "ran-us2", Count: 2, LastSeen: 30},
+		{SourceLocationID: result.Points[0].LocationID, DestinationID: result.Destinations[0].DestinationID, NodeID: "ran-us2b", Count: 1, LastSeen: 20},
+	}, result.Routes)
+	slices.Reverse(rows)
+	again := aggregateRequestOrigins(rows, geo)
+	addRequestOriginDestinations(context.Background(), &again, rows, geo, nil)
+	assert.Equal(t, result.Routes, again.Routes)
+}
+
+func TestRequestOriginSyncUsesUniqueTransitPaths(t *testing.T) {
+	previous := operation_setting.RequestOriginTopologyJSONString()
+	t.Cleanup(func() { require.NoError(t, operation_setting.LoadRequestOriginTopologyJSON(previous)) })
+	info := `{"role":{"is_satellite":true},"satellite_sync":{"updated_at":100,"config":{},"logs":{},"traces":{}}}`
+	for _, tc := range []struct {
+		name   string
+		kind   string
+		extra  []operation_setting.RequestOriginTopologyEdge
+		mutate func(*operation_setting.RequestOriginTopology)
+		want   bool
+	}{
+		{name: "configuration crosses relay", kind: "config_sync", want: true},
+		{name: "usage crosses relay", kind: "usage_sync", want: true},
+		{name: "unrelated branch cannot hide a unique route", kind: "config_sync", want: true, extra: []operation_setting.RequestOriginTopologyEdge{{ID: "dead-end", Source: "relay", Target: "other", Kind: "config_sync"}}},
+		{name: "two routes to the same processor are ambiguous", kind: "config_sync", extra: []operation_setting.RequestOriginTopologyEdge{{ID: "direct", Source: "home", Target: "peer", Kind: "config_sync"}}},
+		{name: "cycle on the route is rejected", kind: "config_sync", extra: []operation_setting.RequestOriginTopologyEdge{{ID: "cycle", Source: "relay", Target: "home", Kind: "config_sync"}}},
+		{name: "wrong synchronization direction is excluded", kind: "usage_sync", mutate: func(topology *operation_setting.RequestOriginTopology) {
+			for index := range topology.Edges {
+				topology.Edges[index].Source, topology.Edges[index].Target = topology.Edges[index].Target, topology.Edges[index].Source
+			}
+		}},
+		{name: "processor cannot act as a transparent relay", kind: "config_sync", mutate: func(topology *operation_setting.RequestOriginTopology) { topology.Nodes[1].Kind = "processor" }},
+		{name: "duplicate processor identity is excluded", kind: "config_sync", mutate: func(topology *operation_setting.RequestOriginTopology) { topology.Nodes[3].NodeID = "ran-us2b" }},
+		{name: "duplicate primary identity is excluded", kind: "config_sync", mutate: func(topology *operation_setting.RequestOriginTopology) { topology.Nodes[3].NodeID = "ran-110" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			topology := operation_setting.RequestOriginTopology{
+				Nodes: []operation_setting.RequestOriginTopologyNode{
+					{ID: "home", Name: "Home", Kind: "processor", Hosts: []string{}, NodeID: "ran-110", LocationMode: "logical"},
+					{ID: "relay", Name: "Transit", Kind: "relay", Hosts: []string{}, LocationMode: "logical"},
+					{ID: "peer", Name: "Dallas", Kind: "processor", Hosts: []string{}, NodeID: "ran-us2b", LocationMode: "logical"},
+					{ID: "other", Name: "Other", Kind: "processor", Hosts: []string{}, LocationMode: "logical"},
+				},
+				Edges: []operation_setting.RequestOriginTopologyEdge{
+					{ID: "first", Source: "home", Target: "relay", Kind: tc.kind},
+					{ID: "second", Source: "relay", Target: "peer", Kind: tc.kind},
+				},
+			}
+			if tc.kind == "usage_sync" {
+				for index := range topology.Edges {
+					topology.Edges[index].Source, topology.Edges[index].Target = topology.Edges[index].Target, topology.Edges[index].Source
+				}
+			}
+			topology.Edges = append(topology.Edges, tc.extra...)
+			if tc.mutate != nil {
+				tc.mutate(&topology)
+			}
+			encoded, err := common.Marshal(topology)
+			require.NoError(t, err)
+			require.NoError(t, operation_setting.LoadRequestOriginTopologyJSON(string(encoded)))
+			snapshot, err := projectRequestOriginSync([]*model.SystemInstance{{NodeName: "ran-us2b", Info: info}}, "ran-110", 110)
+			require.NoError(t, err)
+			if tc.want {
+				require.Len(t, snapshot.Nodes, 1)
+				assert.Equal(t, "ran-us2b", snapshot.Nodes[0].NodeID)
+			} else {
+				assert.Empty(t, snapshot.Nodes)
+			}
+		})
+	}
 }
 
 func TestRequestIngressHostLocationIPValidation(t *testing.T) {

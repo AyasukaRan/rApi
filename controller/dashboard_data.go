@@ -126,10 +126,11 @@ func ExportDashboardBusiness(c *gin.Context) {
 
 var dashboardQueries = struct {
 	sync.Mutex
-	entries map[[32]byte]dashboardQueryCacheEntry
-	flights singleflight.Group
-	slots   chan struct{}
-}{entries: map[[32]byte]dashboardQueryCacheEntry{}, slots: make(chan struct{}, 2)}
+	entries   map[[32]byte]dashboardQueryCacheEntry
+	flights   singleflight.Group
+	slots     chan struct{}
+	listeners map[[32]byte]map[chan *model.DashboardQueryResult]struct{}
+}{entries: map[[32]byte]dashboardQueryCacheEntry{}, slots: make(chan struct{}, 2), listeners: map[[32]byte]map[chan *model.DashboardQueryResult]struct{}{}}
 
 type dashboardQueryCacheEntry struct {
 	result  *model.DashboardQueryResult
@@ -193,7 +194,7 @@ func readDashboardQuery(c *gin.Context) (model.DashboardQuery, bool) {
 	return query, true
 }
 
-func cachedDashboardQuery(ctx context.Context, query model.DashboardQuery) (*model.DashboardQueryResult, error) {
+func cachedDashboardQuery(ctx context.Context, query model.DashboardQuery, progress ...func(*model.DashboardQueryResult)) (*model.DashboardQueryResult, error) {
 	encoded, err := common.Marshal(query)
 	if err != nil {
 		return nil, err
@@ -206,6 +207,24 @@ func cachedDashboardQuery(ctx context.Context, query model.DashboardQuery) (*mod
 		return entry.result, nil
 	}
 	dashboardQueries.Unlock()
+	var updates chan *model.DashboardQueryResult
+	if len(progress) > 0 {
+		updates = make(chan *model.DashboardQueryResult, 16)
+		dashboardQueries.Lock()
+		if dashboardQueries.listeners[key] == nil {
+			dashboardQueries.listeners[key] = map[chan *model.DashboardQueryResult]struct{}{}
+		}
+		dashboardQueries.listeners[key][updates] = struct{}{}
+		dashboardQueries.Unlock()
+		defer func() {
+			dashboardQueries.Lock()
+			delete(dashboardQueries.listeners[key], updates)
+			if len(dashboardQueries.listeners[key]) == 0 {
+				delete(dashboardQueries.listeners, key)
+			}
+			dashboardQueries.Unlock()
+		}()
+	}
 	result := dashboardQueries.flights.DoChan(fmt.Sprintf("%x", key), func() (any, error) {
 		work, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -215,7 +234,23 @@ func cachedDashboardQuery(ctx context.Context, query model.DashboardQuery) (*mod
 		case <-work.Done():
 			return nil, work.Err()
 		}
-		data, err := perfmetrics.QueryDashboardCompleteData(work, query)
+		var publishers []func(*model.DashboardQueryResult)
+		dashboardQueries.Lock()
+		observed := len(dashboardQueries.listeners[key]) > 0
+		dashboardQueries.Unlock()
+		if observed {
+			publishers = append(publishers, func(part *model.DashboardQueryResult) {
+				dashboardQueries.Lock()
+				defer dashboardQueries.Unlock()
+				for listener := range dashboardQueries.listeners[key] {
+					select {
+					case listener <- part:
+					default: // The final complete result is never dropped.
+					}
+				}
+			})
+		}
+		data, err := perfmetrics.QueryDashboardCompleteData(work, query, publishers...)
 		if err != nil {
 			return nil, err
 		}
@@ -229,14 +264,18 @@ func cachedDashboardQuery(ctx context.Context, query model.DashboardQuery) (*mod
 		dashboardQueries.Unlock()
 		return data, nil
 	})
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case value := <-result:
-		if value.Err != nil {
-			return nil, value.Err
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case part := <-updates:
+			progress[0](part)
+		case value := <-result:
+			if value.Err != nil {
+				return nil, value.Err
+			}
+			return value.Val.(*model.DashboardQueryResult), nil
 		}
-		return value.Val.(*model.DashboardQueryResult), nil
 	}
 }
 
@@ -259,7 +298,7 @@ func QueryDashboard(c *gin.Context) {
 
 // Permission checks precede every Key cache read, including SSE updates. Keep
 // denied targets out of the global query cache and never mutate shared results.
-func authorizedDashboardQuery(c *gin.Context, ctx context.Context, query model.DashboardQuery) (*model.DashboardQueryResult, error) {
+func authorizedDashboardQuery(c *gin.Context, ctx context.Context, query model.DashboardQuery, progress ...func(*model.DashboardQueryResult)) (*model.DashboardQueryResult, error) {
 	ordinary, keys, reports := query, query, query
 	ordinary.Queries, keys.Queries, reports.Queries = nil, nil, nil
 	for _, target := range query.Queries {
@@ -273,12 +312,15 @@ func authorizedDashboardQuery(c *gin.Context, ctx context.Context, query model.D
 	}
 	result := &model.DashboardQueryResult{From: query.From, To: query.To, Series: []model.DashboardSeries{}, Coverage: []model.DashboardCoverage{}}
 	if len(ordinary.Queries) > 0 {
-		cached, err := cachedDashboardQuery(ctx, ordinary)
+		cached, err := cachedDashboardQuery(ctx, ordinary, progress...)
 		if err != nil {
 			return nil, err
 		}
 		result.Series = append(result.Series, cached.Series...)
 		result.Coverage = append(result.Coverage, cached.Coverage...)
+		if len(progress) > 0 {
+			progress[0](cached)
+		}
 	}
 	if len(keys.Queries) > 0 && !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelRead) {
 		for _, target := range keys.Queries {
@@ -290,6 +332,9 @@ func authorizedDashboardQuery(c *gin.Context, ctx context.Context, query model.D
 		data := service.QueryChannelKeyDashboard(ctx, keys)
 		result.Series = append(result.Series, data.Series...)
 		result.Coverage = append(result.Coverage, data.Coverage...)
+		if len(progress) > 0 {
+			progress[0](data)
+		}
 	}
 	if len(reports.Queries) > 0 {
 		data, err := model.QueryDashboardConsumedReports(ctx, reports)
@@ -311,6 +356,9 @@ func authorizedDashboardQuery(c *gin.Context, ctx context.Context, query model.D
 		if err == nil {
 			result.Series = append(result.Series, data.Series...)
 			result.Coverage = append(result.Coverage, data.Coverage...)
+			if len(progress) > 0 {
+				progress[0](data)
+			}
 		} else {
 			reason := "consumed_report_unavailable"
 			if errors.Is(err, model.ErrDashboardQueryLimit) {
@@ -373,6 +421,7 @@ type dashboardDataUpdate struct {
 	*model.DashboardQueryResult
 	RemovedSeries []dashboardSeriesIdentity `json:"removed_series"`
 	RemovedPoints []dashboardPointRemoval   `json:"removed_points,omitempty"`
+	Complete      *bool                     `json:"complete,omitempty"`
 }
 
 type dashboardPointRemoval struct {
@@ -494,6 +543,51 @@ func acceptsDashboardGzip(header http.Header) bool {
 	return wildcard && wildcardAllowed
 }
 
+func rejectExpiredDashboardStream(c *gin.Context, expires int64) bool {
+	if expires <= 0 || time.Now().Unix() < expires {
+		return false
+	}
+	code, message := "ACCESS_TOKEN_EXPIRED", "Unauthorized, the access token has expired"
+	if _, session := middleware.GetSessionAuthIdentity(c); session {
+		code, message = "AUTH_TOKEN_EXPIRED", "Unauthorized, not logged in and no access token provided"
+	}
+	common.ApiErrorStatus(c, http.StatusUnauthorized, common.NewMessage(message), gin.H{"code": code})
+	return true
+}
+
+// A completed source replaces all of its RefIDs, including empty/unavailable
+// series. Intermediate delivery cannot expand the original full-query budget.
+func mergeDashboardProgress(previous, part *model.DashboardQueryResult) *model.DashboardQueryResult {
+	refs := map[string]bool{}
+	for _, coverage := range part.Coverage {
+		refs[coverage.RefID] = true
+	}
+	for _, series := range part.Series {
+		refs[series.RefID] = true
+	}
+	next := &model.DashboardQueryResult{From: previous.From, To: previous.To, Series: []model.DashboardSeries{}, Coverage: []model.DashboardCoverage{}}
+	for _, series := range previous.Series {
+		if !refs[series.RefID] {
+			next.Series = append(next.Series, series)
+		}
+	}
+	for _, coverage := range previous.Coverage {
+		if !refs[coverage.RefID] {
+			next.Coverage = append(next.Coverage, coverage)
+		}
+	}
+	next.Series = append(next.Series, part.Series...)
+	next.Coverage = append(next.Coverage, part.Coverage...)
+	points := 0
+	for _, series := range next.Series {
+		points += len(series.Points)
+	}
+	if points > 50000 || len(next.Series) > 2048 {
+		return previous // Wait for the final globally budgeted snapshot instead.
+	}
+	return next
+}
+
 func StreamDashboard(c *gin.Context) {
 	query, ok := readDashboardQuery(c)
 	if !ok {
@@ -505,8 +599,12 @@ func StreamDashboard(c *gin.Context) {
 		live := query.To >= time.Now().Add(-time.Minute).UnixMilli()
 		query.Rolling = &live
 	}
+	expires := middleware.DashboardAccessTokenExpiry(c)
+	if rejectExpiredDashboardStream(c, expires) {
+		return
+	}
 	lifetime := 10 * time.Minute
-	if expires := middleware.DashboardAccessTokenExpiry(c); expires > 0 {
+	if expires > 0 {
 		lifetime = min(lifetime, time.Until(time.Unix(expires, 0)))
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), lifetime)
@@ -516,7 +614,61 @@ func StreamDashboard(c *gin.Context) {
 	liveLogStreamsMu.Unlock()
 	stopShutdown := context.AfterFunc(generation, cancel)
 	defer stopShutdown()
-	initial, err := authorizedDashboardQuery(c, ctx, query)
+	initial := &model.DashboardQueryResult{From: query.From, To: query.To, Series: []model.DashboardSeries{}, Coverage: []model.DashboardCoverage{}}
+	for _, target := range query.Queries {
+		if !target.Hide {
+			initial.Coverage = append(initial.Coverage, model.DashboardCoverage{RefID: target.RefID, Metric: target.Metric, Source: "unavailable", Status: "partial", Reason: "dashboard_source_preparing", Unit: "short", EffectiveIntervalMS: query.IntervalMS})
+		}
+	}
+	type queryResult struct {
+		data *model.DashboardQueryResult
+		err  error
+	}
+	parts := make(chan *model.DashboardQueryResult, 16)
+	completed := make(chan queryResult, 1)
+	finished := make(chan struct{})
+	readContext := c.Copy()
+	go func() {
+		defer close(finished)
+		var progress []func(*model.DashboardQueryResult)
+		if c.GetHeader("X-Dashboard-Progressive") == "1" {
+			progress = append(progress, func(part *model.DashboardQueryResult) {
+				select {
+				case parts <- part:
+				default: // The original final result always follows.
+				}
+			})
+		}
+		data, err := authorizedDashboardQuery(readContext, ctx, query, progress...)
+		completed <- queryResult{data, err}
+	}()
+	defer func() {
+		cancel()
+		<-finished
+	}()
+	var err error
+	queryComplete := false
+	firstAvailable := false
+	for !firstAvailable && !queryComplete {
+		select {
+		case <-ctx.Done():
+			err, queryComplete = ctx.Err(), true
+		case part := <-parts:
+			initial = mergeDashboardProgress(initial, part)
+			for _, series := range initial.Series {
+				if slices.ContainsFunc(series.Points, func(point model.DashboardPoint) bool { return point.Value != nil }) {
+					firstAvailable = true
+					break
+				}
+			}
+		case result := <-completed:
+			initial, err, queryComplete = result.data, result.err, true
+		}
+	}
+	// Auth clock skew must not turn the stream's hard credential deadline into a service failure.
+	if rejectExpiredDashboardStream(c, expires) {
+		return
+	}
 	if err != nil {
 		if errors.Is(err, model.ErrDashboardQueryLimit) {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Dashboard query limit exceeded. Reduce the time range, panels, or distinct filters and groups."), gin.H{"code": "dashboard_query_limit", "max_combinations": model.DashboardMaxQueryCombinations})
@@ -563,9 +715,25 @@ func StreamDashboard(c *gin.Context) {
 		if ctx.Err() != nil || !middleware.RevalidateDashboardStream(c) {
 			return false
 		}
+		switch value := data.(type) {
+		case *model.DashboardQueryResult:
+			data = struct {
+				*model.DashboardQueryResult
+				Complete bool `json:"complete"`
+			}{value, queryComplete}
+		case dashboardDataUpdate:
+			value.Complete = &queryComplete
+			data = value
+		}
 		encoded, err := common.Marshal(data)
 		if err != nil {
-			return false
+			// Never log the payload or expose encoder details to the client.
+			common.SysError(common.LogText("failed to encode dashboard %s event %d (%T)", event, cursor+1, err))
+			event = "error"
+			encoded, err = common.Marshal(gin.H{"code": "dashboard_query_unavailable"})
+			if err != nil {
+				return false
+			}
 		}
 		cursor++
 		_ = writer.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -578,7 +746,7 @@ func StreamDashboard(c *gin.Context) {
 		}
 		_ = writer.SetWriteDeadline(time.Time{})
 		writeFailed = err != nil
-		return err == nil
+		return err == nil && event != "error"
 	}
 	if !write("snapshot", initial) {
 		return
@@ -598,7 +766,36 @@ func StreamDashboard(c *gin.Context) {
 			if !write("heartbeat", struct{}{}) {
 				return
 			}
+		case part := <-parts:
+			if queryComplete {
+				continue
+			}
+			next := mergeDashboardProgress(previous, part)
+			if next != previous {
+				if !write("update", dashboardDataDelta(previous, next, pointDeltas)) {
+					return
+				}
+				previous = next
+			}
+		case result := <-completed:
+			queryComplete = true
+			if result.err != nil {
+				code := "dashboard_query_unavailable"
+				if errors.Is(result.err, model.ErrDashboardQueryLimit) {
+					code = "dashboard_query_limit"
+				}
+				write("error", gin.H{"code": code})
+				return
+			}
+			if !write("update", dashboardDataDelta(previous, result.data, pointDeltas)) {
+				return
+			}
+			previous = result.data
+			updates.Reset(5 * time.Second)
 		case <-updates.C:
+			if !queryComplete {
+				continue
+			}
 			if !middleware.RevalidateDashboardStream(c) {
 				return
 			}
@@ -613,7 +810,11 @@ func StreamDashboard(c *gin.Context) {
 			}
 			next, err := authorizedDashboardQuery(c, ctx, query)
 			if err != nil {
-				write("error", gin.H{"code": "dashboard_query_unavailable"})
+				code := "dashboard_query_unavailable"
+				if errors.Is(err, model.ErrDashboardQueryLimit) {
+					code = "dashboard_query_limit"
+				}
+				write("error", gin.H{"code": code})
 				return
 			}
 			delta := dashboardDataDelta(previous, next, pointDeltas)

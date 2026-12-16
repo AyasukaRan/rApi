@@ -17,6 +17,8 @@ import time
 import urllib.request
 import urllib.parse
 
+import frontend_operations
+
 PROJECT = Path('/data/new-api-ran')
 COMPOSE, ENV = PROJECT / 'compose.yaml', PROJECT / '.env'
 EDGE_CONFIG = Path('/data/new-api-ran-edge/target.current.conf')
@@ -24,8 +26,151 @@ EDGE_TEMPLATE = Path('/data/new-api-ran-edge/conf/target-active.conf')
 APP, BRIDGE = 'new-api-ran-app', 'new-api-ran-bridge'
 DB, CACHE, EDGE = 'new-api-ran-postgres', 'new-api-ran-redis', 'new-api-ran-edge110'
 NETWORK = 'new-api-ran'
+APPLICATION_NETWORK = 'new-api-ran-v2'
+MANAGEMENT = 'new-api-operations-management'
+MANAGEMENT_ROOT = Path('/var/lib/new-api-independent-operations')
+NETWORK_DEPENDENCIES = {
+    DB: (3, 'postgres'), CACHE: (2, 'redis'), EDGE: (14, None),
+    'new-api-ran-prometheus': (5, 'new-api-ran-prometheus'),
+    'new-api-ran-grafana': (6, 'new-api-ran-grafana'),
+    'new-api-native-metrics-frp': (7, 'new-api-ran-native-metrics'),
+    'new-api-us2b-metrics-native': (12, 'new-api-ran-us2b-metrics'),
+}
 EDGE_TOOL = Path(__file__).with_name('edge_switch.py')
 REQUIRED_CHECKS = {'backend', 'standalone', 'typecheck', 'lint', 'frontend-tests', 'frontend-build', 'binary', 'image'}
+# These failures can be logged before a clean process exit, including at SYS
+# level. Absence is not proof that older binaries tracked every financial job.
+WRITE_FAILURES = (
+    'pending quota updates did not finish',
+    'request trace writes did not finish',
+    'failed to persist performance metrics during shutdown',
+    'server forced to shutdown',
+    '服务未能正常关闭，已强制退出',
+    'error refunding billing source:',
+    '退还资金来源出错:',
+    'error refunding subscription extra reserved quota:',
+    '退还订阅额外预扣的额度出错:',
+    'error refunding token quota:',
+    '退还令牌额度出错:',
+    'error adjusting token quota after funding settled (',
+    '资金来源已结算，调整令牌额度时出错 (',
+    'terminal financial intent is not confirmed durable; reservation retained; operator reconciliation required:',
+    '请求终态计费记录尚未确认持久化；保留预扣额度，需人工核对：',
+)
+
+
+def application_network(item):
+    networks = set(item['NetworkSettings']['Networks'])
+    check(len(networks) == 1 and networks <= {NETWORK, APPLICATION_NETWORK}, 'unexpected_application_network')
+    return next(iter(networks))
+
+
+def migration_network_binding(target, required_slots=0):
+    if target == NETWORK:
+        return None
+    check(target == APPLICATION_NETWORK, 'unexpected_application_network')
+    network = json.loads(command('docker', 'network', 'inspect', target))[0]
+    check(network['Name'] == target and network['Driver'] == 'bridge' and not network['Internal']
+          and network['IPAM']['Config'] == [{'Subnet': '172.17.8.0/24', 'Gateway': '172.17.8.1'}]
+          and (network.get('Labels') or {}).get('io.new-api.home.network') == 'v2', 'unapproved_application_network')
+    check(253 - len(network.get('Containers') or {}) >= required_slots, 'application_network_capacity_exhausted')
+    check(all(item.get('Name') in {*NETWORK_DEPENDENCIES, APP, BRIDGE, MANAGEMENT}
+              for item in (network.get('Containers') or {}).values()), 'unexpected_application_network_member')
+    peers = {}
+    for name, (suffix, alias) in NETWORK_DEPENDENCIES.items():
+        item = inspect(name)
+        endpoints = item['NetworkSettings']['Networks']
+        check(item['State']['Running'] and set(endpoints) == {NETWORK, target}, 'migration_dependency_networks_changed')
+        old, new = endpoints[NETWORK], endpoints[target]
+        check(old['IPAddress'] == '172.17.7.' + str(suffix) and old['Gateway'] == '172.17.7.1'
+              and old.get('GwPriority', 0) == 0 and new['IPAddress'] == '172.17.8.' + str(suffix)
+              and new['Gateway'] == '172.17.8.1' and new.get('GwPriority') == -1
+              and (alias is None or alias in (new.get('Aliases') or [])), 'migration_dependency_endpoint_changed')
+        peers[name] = {'id': item['Id'], 'started_at': item['State']['StartedAt'],
+                       'endpoints': {key: {field: value.get(field) for field in
+                           ('NetworkID', 'EndpointID', 'IPAddress', 'Gateway', 'GwPriority', 'Aliases')}
+                           for key, value in endpoints.items()}}
+    management = [(identity, item) for identity, item in (network.get('Containers') or {}).items()
+                  if item.get('Name') == MANAGEMENT]
+    check(len(management) <= 1, 'duplicate_operations_management')
+    if management:
+        peers[MANAGEMENT] = management_network_binding(network['Id'], management[0][0])
+    return {'id': network['Id'], 'peers': peers}
+
+
+def management_network_binding(network_id, container_id):
+    # Pin the independent service without tying its version to the app being replaced.
+    directory = MANAGEMENT_ROOT.lstat()
+    check(stat.S_ISDIR(directory.st_mode) and directory.st_uid == 0
+          and not directory.st_mode & 0o022, 'unsafe_operations_management_directory')
+    descriptor = os.open(MANAGEMENT_ROOT / 'compose.json', os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, 'rb') as stream:
+        metadata = os.fstat(stream.fileno())
+        check(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0
+              and stat.S_IMODE(metadata.st_mode) == 0o600, 'unsafe_operations_management_configuration')
+        raw = stream.read(65537)
+    check(len(raw) <= 65536, 'operations_management_configuration_too_large')
+    document = json.loads(raw)
+    check(set(document['services']) == {'management'}
+          and document['networks'] == {'private': {'name': APPLICATION_NETWORK, 'external': True}},
+          'unapproved_operations_management_configuration')
+    service = document['services']['management']
+    check(service['container_name'] == MANAGEMENT and service['networks'] == ['private']
+          and re.fullmatch(r'sha256:[a-f0-9]{64}', service['image'])
+          and service['labels'] == {'io.new-api.operations': 'management'},
+          'unapproved_operations_management_configuration')
+    item = inspect(MANAGEMENT)
+    env = environment(item['Config']['Env'])
+    endpoints = item['NetworkSettings']['Networks']
+    check(item['Id'] == container_id and item['Name'] == '/' + MANAGEMENT
+          and item['State']['Running'] and item['State'].get('Health', {}).get('Status') == 'healthy'
+          and item['Image'] == service['image']
+          and (item['Config'].get('Labels') or {}).get('io.new-api.operations') == 'management'
+          and set(endpoints) == {APPLICATION_NETWORK}
+          and endpoints[APPLICATION_NETWORK]['NetworkID'] == network_id,
+          'operations_management_identity_changed')
+    check(env == service['environment'] and env.get('APP_COMPONENT') == 'management'
+          and env.get('NODE_TYPE') == 'slave' and env.get('SESSION_COOKIE_SECURE') == 'true'
+          and env.get('OPERATIONS_SOCKET') == '/run/new-api-operations/operations.sock'
+          and env.get('SESSION_COOKIE_TRUSTED_URL', '').startswith('https://')
+          and item['Config']['Cmd'] == ['--log-dir=']
+          and item['Config'].get('Entrypoint') == inspect(service['image'], image=True)['Config'].get('Entrypoint'),
+          'operations_management_configuration_changed')
+    mounts = {mount['Destination']: (mount['Type'], mount['Source'], mount['RW']) for mount in item['Mounts']}
+    check(len(item['Mounts']) == 2 and mounts == {
+          '/run/new-api-operations': ('bind', str(MANAGEMENT_ROOT / 'run'), False),
+          '/data': ('bind', str(MANAGEMENT_ROOT / 'data'), True)}
+          and not item['HostConfig'].get('PortBindings') and not item['HostConfig'].get('Privileged')
+          and item['HostConfig'].get('CapDrop') == ['ALL']
+          and 'no-new-privileges:true' in (item['HostConfig'].get('SecurityOpt') or []),
+          'operations_management_isolation_changed')
+    return {'id': item['Id'], 'image': item['Image'], 'started_at': item['State']['StartedAt'],
+            'runtime': runtime_fingerprint(item), 'labels': item['Config']['Labels'],
+            'configuration_sha256': hashlib.sha256(raw).hexdigest(), 'endpoints': endpoints}
+
+
+def idle_application(item):
+    env = environment(item['Config']['Env'])
+    address = item['NetworkSettings']['Networks'][application_network(item)]['IPAddress']
+    request = urllib.request.Request('http://' + address + ':3000/internal/metrics',
+                                     headers={'Authorization': 'Bearer ' + env['METRICS_TOKEN'],
+                                              'Connection': 'close'})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=4) as response:
+        raw = response.read(4 * 1024 * 1024 + 1)
+    check(len(raw) <= 4 * 1024 * 1024, 'metrics_response_too_large')
+    matches = re.findall(rb'^new_api_requests_active ([0-9.eE+-]+)$', raw, re.M)
+    check(len(matches) == 1, 'active_request_metric_missing')
+    active = float(matches[0])
+    check(active >= 0 and active < float('inf'), 'invalid_active_request_metric')
+    node = env['NODE_NAME']
+    check(re.fullmatch(r'[A-Za-z0-9_-]{1,128}', node), 'invalid_task_owner')
+    sql = "SELECT json_build_object('locks',(SELECT count(*) FROM system_task_locks WHERE locked_until>extract(epoch from now()) AND locked_by LIKE '" + node + "-%'),'tasks',(SELECT count(*) FROM system_tasks WHERE status='running' AND locked_by LIKE '" + node + "-%'));"
+    counts = json.loads(command('docker', 'exec', '-i', '-e',
+                               'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=3000 -c lock_timeout=500',
+                               DB, 'sh', '-ec', 'exec psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+                               input=sql, timeout=5))
+    return {'active_requests': active, 'active_task_locks': counts['locks'], 'running_tasks': counts['tasks']}
 
 
 def check(condition, reason):
@@ -375,10 +520,114 @@ def json_bytes(value):
 
 def fetch(info, path):
     check(path.startswith('/') and not path.startswith('//'), 'invalid_asset_path')
-    address = info['NetworkSettings']['Networks'][NETWORK]['IPAddress']
+    address = info['NetworkSettings']['Networks'][application_network(info)]['IPAddress']
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open('http://' + address + ':3000' + path, timeout=4) as response:
         return response.read()
+
+
+def verified_document(reference, evidence_root=None, *, raw=False):
+    check(isinstance(reference, dict) and set(reference) == {'path', 'sha256'}
+          and isinstance(reference['path'], str) and re.fullmatch(r'[a-f0-9]{64}', reference.get('sha256', '')),
+          'invalid_frontend_binding_evidence')
+    path = Path(reference['path'])
+    check(path.is_absolute() and '..' not in path.parts, 'unsafe_frontend_binding_evidence')
+    if evidence_root is not None:
+        mirror = Path(evidence_root)
+        check(mirror.is_absolute() and '..' not in mirror.parts, 'unsafe_frontend_binding_evidence')
+        path = mirror / path.relative_to('/')
+    for entry in (path, *path.parents):
+        metadata = entry.lstat()
+        sticky_root = stat.S_ISDIR(metadata.st_mode) and metadata.st_mode & stat.S_ISVTX
+        check(metadata.st_uid == 0 and not stat.S_ISLNK(metadata.st_mode)
+              and (not metadata.st_mode & 0o022 or sticky_root), 'unsafe_frontend_binding_evidence')
+    check(path.is_file(), 'unsafe_frontend_binding_evidence')
+    content = path.read_bytes()
+    check(hashlib.sha256(content).hexdigest() == reference['sha256'], 'frontend_binding_evidence_changed')
+    return content if raw else json.loads(content)
+
+
+def verify_frontend_binding(receipt, manifest, root):
+    binding = verified_document(receipt['frontend_binding'])
+    check(set(binding) == {'schema', 'binding_only_no_test_execution', 'original_receipt', 'original_gates', 'frontend_release', 'evidence_root'}
+          and binding['schema'] == 1 and binding['binding_only_no_test_execution'] is True,
+          'invalid_frontend_binding')
+    evidence_root = binding['evidence_root']
+    check(isinstance(evidence_root, str), 'invalid_frontend_binding')
+    original = verified_document(binding['original_receipt'])
+    original_gates = verified_document(binding['original_gates'])
+    check('frontend_binding' not in original and original.get('frontend_operations'), 'invalid_frontend_binding_origin')
+    # Runtime baseline changes remain governed by the existing reverse/startup gates.
+    expected = dict(original, runtime_base=receipt['runtime_base'], runtime_base_id=receipt['runtime_base_id'],
+                    frontend_operations=receipt['frontend_operations'], frontend_binding=receipt['frontend_binding'])
+    check(receipt == expected, 'frontend_binding_runtime_changed')
+    old_attachment, attachment = original['frontend_operations'], receipt['frontend_operations']
+    check(attachment == dict(old_attachment, web_version=attachment['web_version'], artifact_digest=attachment['artifact_digest']),
+          'frontend_binding_configuration_changed')
+    original_tree = manifest.get('frontend_tree', manifest.get('web_tree'))
+    check(old_attachment['web_version'] == 'ran-web-' + original_tree[:9], 'frontend_binding_origin_tree_mismatch')
+    gates = read_json(root / ('release-' + receipt['version']) / 'gates.json')
+    check(original_gates.get('passed') is True and original_gates.get('commit') == receipt['commit']
+          and original_gates.get('manifest_sha256') == receipt['manifest_sha256']
+          and set(original_gates['checks']) <= set(gates['checks'])
+          and all(item in gates['evidence'] for item in original_gates['evidence'])
+          and all(item in gates['evidence'] for item in (binding['original_receipt'], binding['original_gates'], receipt['frontend_binding'])),
+          'frontend_binding_gates_changed')
+    frontend = verified_document(binding['frontend_release'])
+    source = Path(frontend['source'])
+    frontend_manifest = verified_document({'path': str(source.parent / 'source-manifest.json'), 'sha256': frontend['manifest_sha256']}, evidence_root)
+    verification = verified_document({'path': frontend['verification_path'], 'sha256': frontend['verification_sha256']}, evidence_root)
+    tree = frontend_manifest.get('frontend_tree')
+    check(frontend.get('result') == 'passed' and frontend.get('base_path', '/') == '/'
+          and isinstance(tree, str) and re.fullmatch(r'[a-f0-9]{64}', tree)
+          and frontend.get('frontend_tree') == tree and frontend.get('commit') == frontend_manifest.get('commit')
+          and frontend.get('version') == frontend.get('web_version') == attachment['web_version'] == 'ran-web-' + tree[:9]
+          and frontend.get('artifact_digest') == attachment['artifact_digest']
+          and frontend.get('archive_sha256') == frontend_manifest.get('archive_sha256')
+          and frontend.get('dist') == str(source / 'web/dist')
+          and re.fullmatch(r'[a-f0-9]{64}', frontend.get('index_sha256', ''))
+          and frontend.get('entry_assets')
+          and all(frontend.get('assets', {}).get(name) == value for name, value in frontend['entry_assets'].items()),
+          'frontend_binding_release_mismatch')
+    check(verification.get('passed') is True and verification.get('full_source_manifest_verified') is True
+          and verification.get('source_hashes_unchanged') is True
+          and verification.get('commit') == frontend['commit']
+          and verification.get('manifest_sha256') == frontend['manifest_sha256']
+          and verification.get('archive_sha256') == frontend['archive_sha256']
+          and verification.get('artifact_digest') == frontend['artifact_digest'],
+          'frontend_binding_validation_failed')
+    required = {'focused', 'typecheck', 'lint', 'owned-format-check', 'build', 'source-integrity', 'bun-version', 'node-version'}
+    stages = verification.get('stages', [])
+    stage_names = {item.get('name') for item in stages}
+    check(set(verification.get('required_stages', [])) == required
+          and len(stages) == len(stage_names) and required <= stage_names <= required | {'format-check', 'versions'}
+          and all(item.get('exit_code') == 0 for item in stages if item['name'] in required),
+          'frontend_binding_validation_failed')
+    logs = {}
+    for stage in verification['stages']:
+        logs[stage['name']] = verified_document({'path': stage['log'], 'sha256': stage['log_sha256']}, evidence_root, raw=True)
+    format_failure = next((item for item in stages if item['name'] == 'format-check' and item['exit_code'] != 0), None)
+    check(not format_failure or verification.get('baseline_diagnostics'), 'frontend_binding_baseline_missing')
+    if verification.get('baseline_diagnostics'):
+        diagnostic = verified_document(verification['baseline_diagnostics'], evidence_root)
+        baseline = verified_document({'path': diagnostic['baseline_manifest_path'], 'sha256': diagnostic['baseline_manifest_sha256']}, evidence_root)
+        check(format_failure and diagnostic.get('format_log_sha256') == format_failure['log_sha256']
+              and diagnostic.get('unchanged') is True and diagnostic.get('all_unchanged') is True
+              and diagnostic.get('baseline') == baseline.get('commit')
+              and diagnostic.get('candidate') == frontend['commit']
+              and diagnostic.get('baseline_archive_sha256') == baseline.get('archive_sha256')
+              and diagnostic.get('format_exit_code') == 1 and diagnostic.get('files')
+              and len({item['file'] for item in diagnostic['files']}) == len(diagnostic['files'])
+              and all(item.get('unchanged_from_baseline') is True
+                      and item['baseline_sha256'] == item['candidate_sha256']
+                      == baseline['files'].get(item['file']) == frontend_manifest['files'].get(item['file'])
+                      for item in diagnostic['files']), 'frontend_binding_baseline_changed')
+        failed_files = {'web/' + match[1] for match in re.finditer(r'^(.+) \(\d+ms\)$', logs['format-check'].decode('utf-8'), re.MULTILINE)}
+        check(failed_files == {item['file'] for item in diagnostic['files']}, 'frontend_binding_baseline_incomplete')
+    for name, expected in {'/index.html': frontend['index_sha256'], **frontend['entry_assets']}.items():
+        check(isinstance(name, str) and name.startswith('/') and '..' not in Path(name).parts, 'unsafe_frontend_binding_evidence')
+        verified_document({'path': str(Path(frontend['dist']) / name.lstrip('/')), 'sha256': expected}, evidence_root, raw=True)
+    return dict(frontend, dist=str(Path(evidence_root) / Path(frontend['dist']).relative_to('/')))
 
 
 def verify_release(path):
@@ -386,6 +635,16 @@ def verify_release(path):
     manifest_path = root / 'source-manifest.json'
     manifest = read_json(manifest_path)
     commit = receipt['commit']
+    check('frontend_binding' not in receipt or receipt.get('frontend_operations'), 'invalid_frontend_binding')
+    if receipt.get('frontend_operations'):
+        frontend_tree = manifest.get('frontend_tree', manifest.get('web_tree'))
+        tree_pattern = r'[a-f0-9]{64}' if 'frontend_tree' in manifest else r'[a-f0-9]{40}'
+        check(isinstance(manifest.get('web_tree'), str) and re.fullmatch(r'[a-f0-9]{40}', manifest['web_tree'])
+              and isinstance(frontend_tree, str) and re.fullmatch(tree_pattern, frontend_tree),
+              'frontend_web_tree_mismatch')
+        if 'frontend_binding' in receipt:
+            frontend_tree = verify_frontend_binding(receipt, manifest, root)['frontend_tree']
+        check(receipt['frontend_operations'].get('web_version') == 'ran-web-' + frontend_tree[:9], 'frontend_web_tree_mismatch')
     check(receipt['result'] == 'passed' and manifest['commit'] == commit and len(commit) == 40, 'invalid_release')
     check(receipt['version'] == 'ran-' + commit[:9] and receipt['image'] == 'new-api:' + receipt['version']
           and receipt['base_path'] == '/', 'release_identity_mismatch')
@@ -419,9 +678,10 @@ def verify_release(path):
     return receipt
 
 
-def preflight(release_path, backup_path):
+def preflight(release_path, backup_path, target_network=None):
     release = verify_release(release_path)
     document_pages_mount(release)
+    frontend_operations.validate(release, inspect)
     original = COMPOSE.read_bytes()
     compose, app, backup = json.loads(original), inspect(APP), read_json(backup_path)
     check(app['Image'] == release['runtime_base_id'] and app['Config']['Image'] == release['runtime_base'], 'base_image_mismatch')
@@ -429,8 +689,14 @@ def preflight(release_path, backup_path):
     check(inspect(BRIDGE, optional=True) is None, 'bridge_already_exists')
     service = compose['services']['new-api']
     check(service['image'] == release['runtime_base'] and service['container_name'] == APP, 'unexpected_compose')
-    check(not service.get('env_file') and service['networks'] == ['private']
-          and compose['networks']['private'] == {'name': NETWORK, 'external': True}, 'unexpected_compose_network_or_env')
+    current_network = application_network(app)
+    target_network = target_network or current_network
+    check(target_network in {NETWORK, APPLICATION_NETWORK}
+          and not (current_network == APPLICATION_NETWORK and target_network == NETWORK), 'unsupported_network_transition')
+    logical = 'private' if current_network == NETWORK else 'application'
+    check(not service.get('env_file') and service['networks'] == [logical]
+          and compose['networks'][logical] == {'name': current_network, 'external': True}, 'unexpected_compose_network_or_env')
+    network_binding = migration_network_binding(target_network, 2 if current_network != target_network else 1)
     env = environment(app['Config']['Env'])
     check(env.get('NODE_TYPE', 'master') != 'slave' and env.get('NODE_NAME'), 'unexpected_master_role')
     check(not env.get('LOG_SQL_DSN') or env.get('LOG_SQL_DSN') == env.get('SQL_DSN'), 'separate_log_database_needs_guard')
@@ -450,7 +716,9 @@ def preflight(release_path, backup_path):
              'old_id': app['Id'], 'old_version': release['runtime_base'].split(':', 1)[1],
              'old_runtime_sha256': runtime_fingerprint(app),
              'compose_sha256': digest(COMPOSE), 'env_sha256': digest(ENV), 'dependencies': dependencies(),
-             'logs_before': log_bounds(), 'edges': {}, 'started_at': datetime.datetime.now(datetime.timezone.utc).isoformat()}
+             'logs_before': log_bounds(), 'edges': {}, 'current_network': current_network,
+             'target_network': target_network, 'network_binding': network_binding,
+             'started_at': datetime.datetime.now(datetime.timezone.utc).isoformat()}
     return release, original, app, state
 
 
@@ -470,6 +738,12 @@ class Rollout:
         private_write(self.args.state, json_bytes(self.state))
 
     def guard(self):
+        target_network = self.state.get('target_network', NETWORK)
+        check((getattr(self.args, 'application_network', None) or self.state.get('current_network', NETWORK)) == target_network,
+              'application_network_option_changed')
+        check(migration_network_binding(target_network) == self.state.get('network_binding'), 'migration_network_changed')
+        if target_network == APPLICATION_NETWORK:
+            check(self.args.trusted_https_proxy in (None, '172.17.8.14/32'), 'untrusted_https_proxy')
         check(self.state.get('trusted_https_proxy') == self.args.trusted_https_proxy,
               'trusted_https_proxy_changed')
         check(self.state.get('allow_http_sub2api_management', False) == self.args.allow_http_sub2api_management,
@@ -478,6 +752,11 @@ class Rollout:
         check(self.state.get('satellite_sync_env') == sync_binding, 'satellite_sync_environment_changed')
         _, observability_binding = observability_environment(getattr(self.args, 'observability_env', None), allow_grafana=True)
         check(self.state.get('observability_env') == observability_binding, 'observability_environment_changed')
+        binding = None
+        if getattr(self.args, 'canary_receipt', None) is not None:
+            binding = frontend_operations.canary_binding(self.args.canary_receipt, EDGE_CONFIG, inspect(EDGE)['Id'])
+        check(binding == self.state.get('canary_receipt'), 'canary_receipt_changed')
+        frontend_operations.validate(self.release, inspect)
         check(digest(self.args.release) == self.state['release_sha256']
               and digest(self.args.backup) == self.state['backup_sha256'], 'receipt_changed')
         check(digest(self.args.release.parent / 'gates.json') == self.state['gates_sha256']
@@ -495,6 +774,19 @@ class Rollout:
         preserve_logs(self.state['logs_before'], log_bounds())
 
     def compose_up(self, bridge=False):
+        if not bridge and self.state.get('retired_restart_policies') and COMPOSE.read_bytes() == self.original:
+            item = inspect(APP, optional=True)
+            if item is not None and item['Id'] == self.state['old_id']:
+                policy = self.state.get('retired_restart_policies', {}).get(item['Id'])
+                if policy is not None:
+                    check(not item['State']['Running'] and policy == self.old['HostConfig']['RestartPolicy']
+                          and policy == {'Name': 'unless-stopped', 'MaximumRetryCount': 0},
+                          'old_restart_policy_restore_refused')
+                    command('docker', 'update', '--restart=unless-stopped', item['Id'])
+                    restored = inspect(APP)
+                    check(restored['Id'] == item['Id'] and not restored['State']['Running']
+                          and runtime_fingerprint(restored) == self.state['old_runtime_sha256'],
+                          'old_restart_policy_restore_failed')
         path = self.private / 'compose.bridge' if bridge else COMPOSE
         service = 'new-api-bridge' if bridge else 'new-api'
         project = json.loads(self.original)['name']
@@ -511,6 +803,12 @@ class Rollout:
         expected = copy.deepcopy(self.old)
         values = environment(expected['Config']['Env'])
         if not old:
+            target_network = self.state.get('target_network', NETWORK)
+            if target_network == APPLICATION_NETWORK:
+                expected['HostConfig']['NetworkMode'] = target_network
+                expected['NetworkSettings']['Networks'] = {target_network: {}}
+                values['TRUSTED_PROXIES'] = '172.17.8.14/32'
+                values['SUB2API_TRUSTED_HTTPS_PROXIES'] = '172.17.8.14/32'
             values['AUTH_CACHE_LEGACY_FENCE_KEYS'] = 'true'
             sync_values, sync_binding = satellite_sync_environment(getattr(self.args, 'satellite_sync_env', None))
             check(self.state.get('satellite_sync_env') == sync_binding, 'satellite_sync_environment_changed')
@@ -529,6 +827,20 @@ class Rollout:
                 expected['HostConfig']['Binds'] = list(expected['HostConfig'].get('Binds') or []) + [
                     'new-api-document-pages-socket:/run/document-pages:ro']
                 expected['Mounts'].append(mount)
+            mount = frontend_operations.validate(self.release, inspect)
+            if mount is not None:
+                binds = list(expected['HostConfig'].get('Binds') or [])
+                existing_binds = [bind for bind in binds if frontend_operations.CONTAINER_SOCKET_DIR in bind]
+                existing_mounts = [item for item in expected['Mounts']
+                                   if item.get('Destination') == frontend_operations.CONTAINER_SOCKET_DIR]
+                if existing_binds or existing_mounts:
+                    check(existing_binds == [frontend_operations.BIND] and existing_mounts == [mount]
+                          and all(values.get(key) == value for key, value in frontend_operations.ENVIRONMENT.items()),
+                          'frontend_operations_existing_configuration_mismatch')
+                else:
+                    expected['HostConfig']['Binds'] = binds + [frontend_operations.BIND]
+                    expected['Mounts'].append(mount)
+                values.update(frontend_operations.ENVIRONMENT)
         if name == BRIDGE:
             values.update(NODE_TYPE='slave', NODE_NAME=values['NODE_NAME'] + '-bridge')
             if not old:
@@ -543,7 +855,7 @@ class Rollout:
             item = inspect(name)
             check(item['Image'] == identity, 'application_image_mismatch')
             if name == BRIDGE:
-                check('new-api' not in (item['NetworkSettings']['Networks'][NETWORK].get('Aliases') or []), 'bridge_owns_master_alias')
+                check('new-api' not in (item['NetworkSettings']['Networks'][application_network(item)].get('Aliases') or []), 'bridge_owns_master_alias')
             check(runtime_fingerprint(item) == runtime_fingerprint(expected), 'application_configuration_changed')
             try:
                 status = json.loads(fetch(item, '/api/status'))
@@ -554,13 +866,29 @@ class Rollout:
             check(time.monotonic() < deadline, 'application_readiness_timeout')
             time.sleep(.5)
         if not old:
-            raw_index = (self.args.release.parent.parent / 'candidate/web/dist/index.html').read_bytes()
-            check(hashlib.sha256(raw_index).hexdigest() == self.release['index_sha256'], 'index_artifact_changed')
+            served_release = self.release
+            frontend_root = self.args.release.parent.parent / 'candidate/web/dist'
+            if 'frontend_binding' in self.release:
+                root = self.args.release.parent.parent
+                served_release = verify_frontend_binding(self.release, read_json(root / 'source-manifest.json'), root)
+                frontend_root = Path(served_release['dist'])
+            raw_index = (frontend_root / 'index.html').read_bytes()
+            check(hashlib.sha256(raw_index).hexdigest() == served_release['index_sha256'], 'index_artifact_changed')
             expected_index = raw_index.replace(b'<!--umami-->\n', b'<!--Umami QuantumNous-->\n').replace(
                 b'<!--Google Analytics-->\n', b'<!--Google Analytics QuantumNous-->\n')
-            check(fetch(item, '/usage-logs') == expected_index, 'served_index_mismatch')
-            for path, expected_hash in self.release['entry_assets'].items():
-                check(hashlib.sha256(fetch(item, path)).hexdigest() == expected_hash, 'served_asset_mismatch')
+            frontend = item
+            if self.release.get('frontend_operations'):
+                frontend = inspect(frontend_operations.CONTAINER)
+                expected_index = raw_index
+                address = item['NetworkSettings']['Networks'][application_network(item)]['IPAddress']
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                for path in ('/usage-logs', *served_release['entry_assets']):
+                    with opener.open('http://' + address + ':3000' + path, timeout=4) as response:
+                        check(response.status == 200 and response.headers.get('X-Accel-Redirect') == '/__component_web' + path
+                              and response.read(1) == b'', 'frontend_handoff_unavailable')
+            check(fetch(frontend, '/usage-logs') == expected_index, 'served_index_mismatch')
+            for path, expected_hash in served_release['entry_assets'].items():
+                check(hashlib.sha256(fetch(frontend, path)).hexdigest() == expected_hash, 'served_asset_mismatch')
 
     def edge(self, action, receipt, **kwargs):
         args = [sys.executable, str(EDGE_TOOL), action, '--receipt', str(receipt), '--timeout', str(self.args.drain_timeout)]
@@ -587,7 +915,11 @@ class Rollout:
         path = self.private / (key + '-' + str(len(receipts) + 1))
         receipts.append(path.name)
         self.save()
-        self.edge('switch', path, current=current, candidate=candidate, version=version)
+        networks = {}
+        if self.state.get('target_network', NETWORK) == APPLICATION_NETWORK:
+            networks = {'network': application_network(inspect(candidate)),
+                        'current-network': application_network(inspect(current))}
+        self.edge('switch', path, current=current, candidate=candidate, version=version, **networks)
 
     def drained(self, key):
         path = self.private / self.state['edges'][key][-1]
@@ -613,6 +945,11 @@ class Rollout:
         item = inspect(name)
         running = item['State']['Running']
         if running:
+            previous = self.state.get('term_intents', {}).get(item['Id'])
+            if previous is not None:
+                check(item['State']['StartedAt'] == previous['started_at']
+                      and item['State'].get('Pid') == previous['pid'], 'term_target_restarted')
+                return False
             # Edge worker drain does not prove that the application finished its
             # handlers: disconnected streams can remain in CLOSE_WAIT.
             pid = item['State'].get('Pid')
@@ -633,15 +970,41 @@ class Rollout:
             self.save(application_connections_pending=pending)
             if pending:
                 return False
-            command('docker', 'stop', '-t', '150', name, timeout=165)
+            idle = idle_application(item)
+            self.save(stop_readiness=idle)
+            if any(idle.values()):
+                return False
+            current = inspect(name)
+            check(current['Id'] == item['Id'] and current['State']['Pid'] == pid
+                  and current['State']['StartedAt'] == item['State']['StartedAt'], 'term_target_changed')
+            policies = dict(self.state.get('retired_restart_policies', {}))
+            original_policy = policies.get(item['Id'], self.old['HostConfig']['RestartPolicy'])
+            check(current['HostConfig']['RestartPolicy'] in (original_policy,
+                  {'Name': 'no', 'MaximumRetryCount': 0}), 'retired_restart_policy_changed')
+            policies[item['Id']] = original_policy
+            self.save(retired_restart_policies=policies)
+            if current['HostConfig']['RestartPolicy']['Name'] != 'no':
+                command('docker', 'update', '--restart=no', item['Id'])
+            current = inspect(name)
+            check(current['Id'] == item['Id'] and current['State']['Pid'] == pid
+                  and current['State']['StartedAt'] == item['State']['StartedAt']
+                  and current['HostConfig']['RestartPolicy'] == {'Name': 'no', 'MaximumRetryCount': 0},
+                  'retired_restart_policy_not_disabled')
+            intents = dict(self.state.get('term_intents', {}))
+            intents[item['Id']] = {'pid': pid, 'started_at': item['State']['StartedAt'],
+                                   'intent_at': time.time()}
+            self.save(term_intents=intents)
+            # A crash between durable intent and signal needs manual read-only diagnosis;
+            # resume never repeats TERM and never escalates to KILL.
+            command('docker', 'kill', '--signal=TERM', item['Id'])
+            return False
         item = inspect(name)
         # An unserved candidate may have exited during startup. Never accept a killed or OOM process.
-        permitted_exit = item['State']['ExitCode'] == 0 or (unserved and not running and item['State']['ExitCode'] in (1, 2))
+        permitted_exit = item['State']['ExitCode'] == 0 or (unserved and not running
+            and item['Id'] not in self.state.get('term_intents', {}) and item['State']['ExitCode'] in (1, 2))
         check(not item['State']['Running'] and permitted_exit and not item['State']['OOMKilled'], 'application_not_cleanly_stopped')
         logs = command('docker', 'logs', '--since', self.state['started_at'], name, stderr=True).lower()
-        check(not any(text in logs for text in ('pending quota updates did not finish', 'request trace writes did not finish',
-                                                'failed to persist performance metrics during shutdown',
-                                                'server forced to shutdown', '服务未能正常关闭，已强制退出')), 'application_writes_not_drained')
+        check(not any(text in logs for text in WRITE_FAILURES), 'application_writes_not_drained')
         after = log_bounds()
         preserve_logs(self.state.get('logs_drained', self.state['logs_before']), after)
         self.save(logs_drained=after)
@@ -649,6 +1012,8 @@ class Rollout:
 
     def finish(self, phase):
         self.guard()
+        if getattr(self.args, 'canary_receipt', None) is not None:
+            frontend_operations.canary_binding(self.args.canary_receipt, EDGE_CONFIG, inspect(EDGE)['Id'], bridge='__no_bridge__')
         self.require_route('to-main' if phase == 'complete' else 'restore-route', APP, old=phase == 'rolled_back')
         check(COMPOSE.read_bytes() == (self.final if phase == 'complete' else self.original), 'final_compose_mismatch')
         current = EDGE_CONFIG.read_bytes()
@@ -767,7 +1132,12 @@ def initialize(args):
     sync_values, sync_binding = satellite_sync_environment(getattr(args, 'satellite_sync_env', None))
     observability_values, observability_binding = observability_environment(
         getattr(args, 'observability_env', None), allow_grafana=True)
-    release, original, app, state = preflight(args.release, args.backup)
+    release, original, app, state = preflight(args.release, args.backup, getattr(args, 'application_network', None))
+    if state.get('target_network', NETWORK) == APPLICATION_NETWORK:
+        check(args.trusted_https_proxy in (None, '172.17.8.14/32'), 'untrusted_https_proxy')
+    state['canary_receipt'] = None
+    if getattr(args, 'canary_receipt', None) is not None:
+        state['canary_receipt'] = frontend_operations.canary_binding(args.canary_receipt, EDGE_CONFIG, inspect(EDGE)['Id'], bridge='__no_bridge__')
     state['trusted_https_proxy'] = args.trusted_https_proxy
     state['allow_http_sub2api_management'] = args.allow_http_sub2api_management
     state['satellite_sync_env'] = sync_binding
@@ -783,6 +1153,11 @@ def initialize(args):
     final = json.loads(original)
     service = final['services']['new-api']
     values = environment(service['environment'])
+    if state.get('target_network', NETWORK) == APPLICATION_NETWORK:
+        final['networks']['application'] = {'name': APPLICATION_NETWORK, 'external': True}
+        service['networks'] = ['application']
+        values['TRUSTED_PROXIES'] = '172.17.8.14/32'
+        values['SUB2API_TRUSTED_HTTPS_PROXIES'] = '172.17.8.14/32'
     values['AUTH_CACHE_LEGACY_FENCE_KEYS'] = 'true'
     values.update(sync_values)
     values.update(observability_values)
@@ -797,6 +1172,16 @@ def initialize(args):
         service.setdefault('volumes', []).append('new-api-document-pages-socket:/run/document-pages:ro')
         final.setdefault('volumes', {})['new-api-document-pages-socket'] = {
             'name': 'new-api-document-pages-socket', 'external': True}
+    if release.get('frontend_operations'):
+        existing_mounts = [volume for volume in service.get('volumes', [])
+                           if frontend_operations.CONTAINER_SOCKET_DIR in str(volume)]
+        if any(key in values for key in frontend_operations.ENVIRONMENT) or existing_mounts:
+            check(all(values.get(key) == value for key, value in frontend_operations.ENVIRONMENT.items())
+                  and existing_mounts == [frontend_operations.BIND],
+                  'frontend_operations_existing_configuration_mismatch')
+        else:
+            values.update(frontend_operations.ENVIRONMENT)
+            service.setdefault('volumes', []).append(frontend_operations.BIND)
     service.update(image=release['image'], environment=values)
     bridge = copy.deepcopy(final)
     service = bridge['services']['new-api']
@@ -822,8 +1207,13 @@ def main(argv=None):
     parser.add_argument('--release', type=Path, required=True)
     parser.add_argument('--backup', type=Path, required=True)
     parser.add_argument('--state', type=Path, required=True)
+    parser.add_argument('--canary-receipt', type=Path, help='Paused, watcher-free canary receipt matching the live edge')
+    parser.add_argument('--active-canary-preflight', action='store_true',
+                        help='Read-only initial artifact preflight; canary must still be paused before apply')
     parser.add_argument('--drain-timeout', type=float, default=20)
     parser.add_argument('--trusted-https-proxy', help='Explicitly trust only the current home edge peer for HTTPS metadata')
+    parser.add_argument('--application-network', choices=(NETWORK, APPLICATION_NETWORK),
+                        help='Use the pre-attached, verified application network; retain the legacy network')
     parser.add_argument('--allow-http-sub2api-management', action='store_true',
                         help='Explicitly allow Sub2API management over HTTP in the new home app and bridge')
     parser.add_argument('--satellite-sync-env', type=Path,
@@ -834,20 +1224,33 @@ def main(argv=None):
     args.release, args.backup, args.state = args.release.resolve(), args.backup.resolve(), args.state.resolve()
     os.umask(0o077)
     try:
+        check(not args.active_canary_preflight or
+              (not args.apply and not args.state.exists() and args.canary_receipt is not None),
+              'active_canary_preflight_requires_new_readonly_operation')
+        if args.canary_receipt is None and EDGE_CONFIG.exists():
+            check(b'newapi-canary' not in EDGE_CONFIG.read_bytes(), 'canary_receipt_required')
         check(0 < args.drain_timeout <= 30, 'invalid_drain_timeout')
         satellite_sync_environment(args.satellite_sync_env)
         observability_environment(args.observability_env, allow_grafana=True)
         if args.trusted_https_proxy is not None:
-            edge_ip = inspect(EDGE)['NetworkSettings']['Networks'][NETWORK]['IPAddress']
+            target_network = args.application_network or application_network(inspect(APP))
+            edge_ip = inspect(EDGE)['NetworkSettings']['Networks'][target_network]['IPAddress']
             check(args.trusted_https_proxy == edge_ip + '/32', 'untrusted_https_proxy')
         if not args.apply:
             if args.state.exists():
                 state = read_json(args.state)
-                Rollout(args, state).guard()
+                rollout = Rollout(args, state)
+                rollout.guard()
                 phase = state['phase']
+                if phase in ('complete', 'rolled_back'):
+                    rollout.require_route('to-main' if phase == 'complete' else 'restore-route', APP,
+                                          old=phase == 'rolled_back')
             else:
-                _, _, _, state = preflight(args.release, args.backup)
-                phase = 'preflight_passed'
+                _, _, _, state = preflight(args.release, args.backup, args.application_network)
+                if args.canary_receipt is not None:
+                    frontend_operations.canary_binding(args.canary_receipt, EDGE_CONFIG, inspect(EDGE)['Id'],
+                                                       bridge='__no_bridge__', allow_active=args.active_canary_preflight)
+                phase = 'preflight_requires_canary_pause' if args.active_canary_preflight else 'preflight_passed'
             print(json.dumps({'phase': phase, 'deployment_performed': False}))
             return 0
         args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

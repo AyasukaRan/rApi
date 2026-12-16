@@ -137,8 +137,13 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
 
+		deepSeekChat := info.ChannelType == constant.ChannelTypeDeepSeek && info.RelayMode == relayconstant.RelayModeChatCompletions
+		rectified := false
 		if req, ok := convertedRequest.(*dto.GeneralOpenAIRequest); ok {
 			applySystemPromptIfNeeded(c, info, req)
+			if deepSeekChat && len(info.ParamOverride) == 0 && !requestplugin.HasPlan(c) {
+				rectified = deepseek.RectifyChatMessages(c, info, req)
+			}
 		}
 
 		jsonData, err := common.Marshal(convertedRequest)
@@ -162,7 +167,10 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 				return newAPIErrorFromParamOverride(err)
 			}
 		}
-		if info.ChannelType == constant.ChannelTypeDeepSeek && info.RelayMode == relayconstant.RelayModeChatCompletions {
+		if deepSeekChat {
+			if !rectified {
+				jsonData = deepseek.RectifyRequest(c, info, jsonData, types.RelayFormatOpenAI)
+			}
 			jsonData = deepseek.CompleteJSONModePrompt(jsonData)
 		}
 		if bufferDeepSeekChat {

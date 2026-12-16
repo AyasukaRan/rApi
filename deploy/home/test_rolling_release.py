@@ -8,14 +8,42 @@ import io
 import json
 from pathlib import Path
 import socket
+import shutil
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import rolling_release as release
+import frontend_operations as frontend
 import satellite_release as satellite
 import build_receipt as build
+
+
+DRAIN_FAILURE_LOGS = (
+    'pending quota updates did not finish: database unavailable',
+    'request trace writes did not finish: disk unavailable',
+    'failed to persist performance metrics during shutdown: database unavailable',
+    'server forced to shutdown',
+    '服务未能正常关闭，已强制退出',
+    'error refunding billing source: database unavailable',
+    '退还资金来源出错: database unavailable',
+    'error refunding subscription extra reserved quota: database unavailable',
+    '退还订阅额外预扣的额度出错: database unavailable',
+    'error refunding token quota: database unavailable',
+    '退还令牌额度出错: database unavailable',
+    'error adjusting token quota after funding settled (userId=1, tokenId=2, delta=-3): database unavailable',
+    '资金来源已结算，调整令牌额度时出错 (userId=1, tokenId=2, delta=-3): database unavailable',
+    'Terminal financial intent is not confirmed durable; reservation retained; operator reconciliation required: request-1',
+    '请求终态计费记录尚未确认持久化；保留预扣额度，需人工核对：request-1',
+)
+DURABLE_PROJECTION_LOGS = '\n'.join((
+    'request wallet committed; quota cache projection failed: redis unavailable',
+    'request token committed; quota cache projection failed: redis unavailable',
+    'Terminal financial intent cleanup remains pending after SQL handoff: request-1',
+    'batch update finished',
+    'server exited',
+))
 
 
 @contextlib.contextmanager
@@ -174,6 +202,30 @@ class BuildReceiptTests(unittest.TestCase):
 
 
 class RollingReleaseTests(unittest.TestCase):
+    def test_read_only_terminal_resume_revalidates_serving_route(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / 'state.json'
+            for phase in ('complete', 'rolled_back'):
+                state.write_text(json.dumps({'phase': phase}))
+                for drifted in (False, True):
+                    with self.subTest(phase=phase, drifted=drifted), patch.object(release, 'EDGE_CONFIG', root / 'absent'), \
+                            patch.object(release, 'Rollout') as rollout, contextlib.redirect_stdout(io.StringIO()) as output:
+                        if drifted:
+                            rollout.return_value.require_route.side_effect = RuntimeError('serving_route_changed')
+                        code = release.main(['--release', str(root / 'release.json'), '--backup', str(root / 'backup.json'),
+                                             '--state', str(state)])
+                        self.assertEqual(code, 1 if drifted else 0)
+                        rollout.return_value.require_route.assert_called_once_with(
+                            'to-main' if phase == 'complete' else 'restore-route', release.APP, old=phase == 'rolled_back')
+                        rollout.return_value.cleanup_bridge.assert_not_called()
+                        rollout.return_value.run.assert_not_called()
+                        result = json.loads(output.getvalue())
+                        if drifted:
+                            self.assertEqual(result['error_code'], 'serving_route_changed')
+                        else:
+                            self.assertFalse(result['deployment_performed'])
+
     def test_dashboard_drain_requires_actual_image_capability_and_identity(self):
         item = app('immutable-image', 'container-id')
         image = {'Config': {'Labels': {}}}
@@ -896,6 +948,7 @@ class RollingReleaseTests(unittest.TestCase):
                     command.assert_not_called()
                     self.assertEqual(flow.state['application_connections_pending'], 1)
         flow = object.__new__(release.Rollout)
+        flow.state = {}
         live['State']['Pid'] = 123
         for failure in (PermissionError(), 'malformed'):
             with patch.object(release, 'inspect', return_value=live), \
@@ -906,31 +959,46 @@ class RollingReleaseTests(unittest.TestCase):
                     flow.stop(release.APP)
                 command.assert_not_called()
 
-    def test_application_stop_requires_stable_empty_application_sockets(self):
+    def test_stop_waits_then_signals_once_and_never_kills(self):
+        item = {'Id': 'candidate-id', 'State': {'Running': True, 'Pid': 123, 'StartedAt': 'start',
+                'ExitCode': 0, 'OOMKilled': False},
+                'HostConfig': {'RestartPolicy': {'Name': 'unless-stopped', 'MaximumRetryCount': 0}}}
         flow = object.__new__(release.Rollout)
-        flow.state = {'started_at': '2026-11-26T00:00:00Z', 'logs_before': {}}
+        flow.old = copy.deepcopy(item)
+        flow.state = {'started_at': 'now', 'logs_before': {'min_id': None}}
         flow.save = lambda **values: flow.state.update(values)
-        live = app('old', 'old')
-        live['State']['Pid'] = 123
-        stopped = app('old', 'old', running=False)
-        sockets = ('sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n'
-                   '0: 00000000:0BB8 00000000:0000 0A 0 0 0 0 0 1\n'
-                   '1: 00000000:1234 00000000:0BB8 01 0 0 0 0 0 2')
-        with patch.object(release.Path, 'read_text', return_value=sockets), \
-                patch.object(release, 'inspect', side_effect=[live, live, stopped]), \
-                patch.object(release, 'command', return_value='') as command, \
-                patch.object(release, 'log_bounds', return_value={}), \
-                patch.object(release, 'preserve_logs'):
-            self.assertTrue(flow.stop(release.APP))
-        self.assertEqual(command.call_args_list[0].args, ('docker', 'stop', '-t', '150', release.APP))
-        replaced = copy.deepcopy(live)
-        replaced['State']['Pid'] = 456
-        with patch.object(release.Path, 'read_text', return_value=sockets), \
-                patch.object(release, 'inspect', side_effect=[live, replaced]), \
-                patch.object(release, 'command') as command:
-            with self.assertRaisesRegex(RuntimeError, 'application_process_changed'):
-                flow.stop(release.APP)
+        empty = 'sl local_address rem_address st tx_queue rx_queue tr tm_when retrnsmt uid timeout inode\n'
+        readiness = {'active_requests': 1, 'active_task_locks': 0, 'running_tasks': 0}
+        def fake_command(*args, **_):
+            if args[:3] == ('docker', 'update', '--restart=no'):
+                item['HostConfig']['RestartPolicy'] = {'Name': 'no', 'MaximumRetryCount': 0}
+            return ''
+        with patch.object(release, 'inspect', side_effect=lambda *_, **__: copy.deepcopy(item)), \
+                patch.object(Path, 'read_text', return_value=empty), \
+                patch.object(release, 'idle_application', side_effect=lambda _: dict(readiness)), \
+                patch.object(release, 'command', side_effect=fake_command) as command, \
+                patch.object(release, 'log_bounds', return_value={'min_id': None}):
+            self.assertFalse(flow.stop(release.APP))
+            readiness.update(active_requests=0, active_task_locks=1)
+            self.assertFalse(flow.stop(release.APP))
+            readiness.update(active_task_locks=0, running_tasks=1)
+            self.assertFalse(flow.stop(release.APP))
             command.assert_not_called()
+            readiness['running_tasks'] = 0
+            self.assertFalse(flow.stop(release.APP))
+            self.assertEqual(command.call_args_list, [unittest.mock.call('docker', 'update', '--restart=no', 'candidate-id'),
+                unittest.mock.call('docker', 'kill', '--signal=TERM', 'candidate-id')])
+            self.assertFalse(flow.stop(release.APP))
+            self.assertEqual(command.call_count, 2)
+            item['State']['Pid'] = 124
+            with self.assertRaisesRegex(RuntimeError, 'term_target_restarted'):
+                flow.stop(release.APP)
+            item['State'].update(Pid=0, Running=False, ExitCode=137)
+            with self.assertRaisesRegex(RuntimeError, 'application_not_cleanly_stopped'):
+                flow.stop(release.APP)
+            item['State']['ExitCode'] = 0
+            self.assertTrue(flow.stop(release.APP))
+            self.assertFalse(any('stop' in call.args or '--signal=KILL' in call.args for call in command.call_args_list))
 
     def test_pending_application_stop_keeps_release_journal_in_stop_phase(self):
         for phase, route in (('stop_old', release.BRIDGE), ('stop_bridge', release.APP),
@@ -942,6 +1010,66 @@ class RollingReleaseTests(unittest.TestCase):
                 self.assertEqual(self.run_fake(flow), 'pending')
             self.assertEqual(flow.state['phase'], phase)
             self.assertTrue(all(v['State']['Running'] for v in flow.containers.values()))
+
+    def test_stop_rejects_financial_failures_even_after_clean_exit(self):
+        flow = object.__new__(release.Rollout)
+        flow.state = {'phase': 'stop_old', 'started_at': 'now', 'logs_before': {'min_id': None}}
+        item = app('old', 'old-id', running=False)
+        for failure in DRAIN_FAILURE_LOGS:
+            with self.subTest(failure=failure), \
+                    patch.object(release, 'inspect', return_value=item), \
+                    patch.object(release, 'command', return_value=f'[SYS] {failure}\nbatch update finished\nserver exited') as command, \
+                    patch.object(release, 'log_bounds') as bounds, \
+                    patch.object(flow, 'save') as save:
+                # Refund errors are not necessarily ERROR-level logs. A later
+                # successful flush or retrying the release must not erase them.
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, 'application_writes_not_drained'):
+                        flow.stop(release.APP)
+                self.assertEqual(command.call_args_list, [unittest.mock.call(
+                    'docker', 'logs', '--since', 'now', release.APP, stderr=True)] * 2)
+                bounds.assert_not_called()
+                save.assert_not_called()
+                self.assertEqual(flow.state['phase'], 'stop_old')
+
+    def test_stop_accepts_committed_finances_with_projection_warnings(self):
+        flow = object.__new__(release.Rollout)
+        flow.state = {'started_at': 'now', 'logs_before': {'min_id': None}}
+        flow.save = lambda **values: flow.state.update(values)
+        with patch.object(release, 'inspect', return_value=app('old', 'old-id', running=False)), \
+                patch.object(release, 'command', return_value=DURABLE_PROJECTION_LOGS), \
+                patch.object(release, 'log_bounds', return_value={'min_id': None}):
+            self.assertTrue(flow.stop(release.APP))
+        self.assertEqual(flow.state['logs_drained'], {'min_id': None})
+
+    def test_rollback_restores_policy_before_reusing_stopped_original(self):
+        original_policy = {'Name': 'unless-stopped', 'MaximumRetryCount': 0}
+        old = {'Id': 'old-id', 'Config': {'Env': ['A=old']}, 'HostConfig': {'RestartPolicy': original_policy},
+               'Mounts': [], 'NetworkSettings': {'Networks': {release.NETWORK: {}}}, 'State': {'Running': False}}
+        item = copy.deepcopy(old)
+        item['HostConfig']['RestartPolicy'] = {'Name': 'no', 'MaximumRetryCount': 0}
+        flow = object.__new__(release.Rollout)
+        flow.original = b'{"name":"synthetic"}'
+        flow.private = Path('/private')
+        flow.old = old
+        flow.state = {'old_id': 'old-id', 'old_runtime_sha256': release.runtime_fingerprint(old),
+                      'retired_restart_policies': {'old-id': original_policy}}
+        calls = []
+        def command(*args, **_):
+            calls.append(args)
+            if args[:3] == ('docker', 'update', '--restart=unless-stopped'):
+                item['HostConfig']['RestartPolicy'] = copy.deepcopy(original_policy)
+            return ''
+        with patch.object(Path, 'read_bytes', return_value=flow.original), \
+                patch.object(release, 'inspect', side_effect=lambda *_, **__: copy.deepcopy(item)), \
+                patch.object(release, 'command', side_effect=command):
+            flow.compose_up()
+            self.assertEqual(calls[0], ('docker', 'update', '--restart=unless-stopped', 'old-id'))
+            self.assertEqual(calls[1][:2], ('docker', 'compose'))
+            item['State']['Running'] = True
+            with self.assertRaisesRegex(RuntimeError, 'old_restart_policy_restore_refused'):
+                flow.compose_up()
+
 
     def test_bridge_compose_project_isolated_from_archived_same_service(self):
         flow = object.__new__(release.Rollout)
@@ -1017,11 +1145,12 @@ class RollingReleaseTests(unittest.TestCase):
             for path, content in ((root / 'candidate/main.go', b'code'), (root / 'source.tar.gz', b'archive'),
                                   (work / 'new-api', b'binary'), (dist / 'entry.js', b'entry'), (dist / 'index.html', b'index')):
                 path.write_bytes(content)
-            manifest = {'commit': commit, 'archive_sha256': release.digest(root / 'source.tar.gz'),
+            manifest = {'commit': commit, 'web_tree': 'b' * 40, 'archive_sha256': release.digest(root / 'source.tar.gz'),
                         'files': {'main.go': release.digest(root / 'candidate/main.go')}}
             (root / 'source-manifest.json').write_bytes(release.json_bytes(manifest))
             receipt = {'result': 'passed', 'commit': commit, 'version': 'ran-aaaaaaaaa', 'image': 'new-api:ran-aaaaaaaaa',
                        'base_path': '/', 'runtime_base': 'new-api:old', 'runtime_base_id': 'old-id', 'image_id': 'new-id',
+                       'frontend_operations': {'web_version': 'ran-web-bbbbbbbbb'},
                        'manifest_sha256': release.digest(root / 'source-manifest.json'), 'binary_sha256': release.digest(work / 'new-api'),
                        'assets': {'/entry.js': release.digest(dist / 'entry.js')}, 'entry_assets': {'/entry.js': release.digest(dist / 'entry.js')}}
             (work / 'release.json').write_bytes(release.json_bytes(receipt))
@@ -1039,6 +1168,133 @@ class RollingReleaseTests(unittest.TestCase):
                       'io.new-api.source-manifest-sha256': receipt['manifest_sha256'], 'io.new-api.frontend-base-path': '/'}
             with patch.object(release, 'inspect', side_effect=lambda name, **_kwargs: {'Id': 'old-id' if name == 'new-api:old' else 'new-id', 'Config': {'Labels': labels}}):
                 self.assertEqual(release.verify_release(work / 'release.json'), receipt)
+                manifest['frontend_tree'] = 'c' * 64
+                (root / 'source-manifest.json').write_bytes(release.json_bytes(manifest))
+                receipt['manifest_sha256'] = release.digest(root / 'source-manifest.json')
+                receipt['frontend_operations']['web_version'] = 'ran-web-ccccccccc'
+                (work / 'release.json').write_bytes(release.json_bytes(receipt))
+                gates['manifest_sha256'] = receipt['manifest_sha256']
+                (work / 'gates.json').write_bytes(release.json_bytes(gates))
+                labels['io.new-api.source-manifest-sha256'] = receipt['manifest_sha256']
+                self.assertEqual(release.verify_release(work / 'release.json'), receipt)
+                # A separately verified static release may advance while the runtime build stays immutable.
+                receipt['frontend_operations']['artifact_digest'] = 'd' * 64
+                original = root / 'original-release.json'
+                original.write_bytes(release.json_bytes(receipt))
+                original_gates = root / 'original-gates.json'
+                original_gates.write_bytes(release.json_bytes(gates))
+                frontend_root = root / 'frontend'
+                (frontend_root / 'candidate').mkdir(parents=True)
+                frontend_manifest = {'commit': 'e' * 40, 'frontend_tree': 'f' * 64, 'archive_sha256': '0' * 64}
+                (frontend_root / 'source-manifest.json').write_bytes(release.json_bytes(frontend_manifest))
+                log = frontend_root / 'frontend-check.log'
+                log.write_text('executed static frontend check passed\n')
+                verification = {'passed': True, 'commit': frontend_manifest['commit'],
+                                'manifest_sha256': release.digest(frontend_root / 'source-manifest.json'),
+                                'archive_sha256': frontend_manifest['archive_sha256'],
+                                'artifact_digest': '1' * 64,
+                                'full_source_manifest_verified': True, 'source_hashes_unchanged': True,
+                                'required_stages': ['focused', 'typecheck', 'lint', 'owned-format-check', 'build', 'source-integrity', 'bun-version', 'node-version']}
+                verification['stages'] = [{'name': name, 'exit_code': 0, 'log': str(log), 'log_sha256': release.digest(log)}
+                                          for name in verification['required_stages']]
+                verification_path = frontend_root / 'verification.json'
+                verification_path.write_bytes(release.json_bytes(verification))
+                new_dist = frontend_root / 'candidate/web/dist'
+                new_dist.mkdir(parents=True)
+                (new_dist / 'index.html').write_bytes(b'new static index')
+                (new_dist / 'new.js').write_bytes(b'new static entry')
+                frontend_receipt = {'result': 'passed', 'commit': frontend_manifest['commit'],
+                                    'version': 'ran-web-fffffffff', 'web_version': 'ran-web-fffffffff',
+                                    'frontend_tree': frontend_manifest['frontend_tree'], 'artifact_digest': '1' * 64,
+                                    'manifest_sha256': verification['manifest_sha256'], 'archive_sha256': verification['archive_sha256'],
+                                    'source': str(frontend_root / 'candidate'), 'verification_path': str(verification_path),
+                                    'dist': str(new_dist), 'index_sha256': release.digest(new_dist / 'index.html'),
+                                    'assets': {'/new.js': release.digest(new_dist / 'new.js')}, 'entry_assets': {'/new.js': release.digest(new_dist / 'new.js')},
+                                    'verification_sha256': release.digest(verification_path)}
+                frontend_path = frontend_root / 'release.json'
+                frontend_path.write_bytes(release.json_bytes(frontend_receipt))
+                mirror = root / 'protected-evidence'
+                shutil.copytree(frontend_root, mirror / frontend_root.relative_to('/'))
+                binding = {'schema': 1, 'binding_only_no_test_execution': True, 'evidence_root': str(mirror),
+                           'original_receipt': {'path': str(original), 'sha256': release.digest(original)},
+                           'original_gates': {'path': str(original_gates), 'sha256': release.digest(original_gates)},
+                           'frontend_release': {'path': str(frontend_path), 'sha256': release.digest(frontend_path)}}
+                binding_path = root / 'frontend-binding.json'
+                binding_path.write_bytes(release.json_bytes(binding))
+                rebound = copy.deepcopy(receipt)
+                rebound['frontend_operations'].update(web_version=frontend_receipt['web_version'], artifact_digest=frontend_receipt['artifact_digest'])
+                rebound['frontend_binding'] = {'path': str(binding_path), 'sha256': release.digest(binding_path)}
+                bound_gates = copy.deepcopy(gates)
+                bound_gates['evidence'] += [binding['original_receipt'], binding['original_gates'], rebound['frontend_binding']]
+                (work / 'gates.json').write_bytes(release.json_bytes(bound_gates))
+                (work / 'release.json').write_bytes(release.json_bytes(rebound))
+                self.assertEqual(release.verify_release(work / 'release.json'), rebound)
+                for name, candidate, code in (
+                    ('unbound frontend', {key: value for key, value in rebound.items() if key != 'frontend_binding'}, 'frontend_web_tree_mismatch'),
+                    ('runtime artifact', dict(rebound, binary_sha256='2' * 64), 'frontend_binding_runtime_changed'),
+                    ('frontend mount', dict(rebound, frontend_operations=dict(rebound['frontend_operations'], web_root='/arbitrary')), 'frontend_binding_configuration_changed'),
+                    ('frontend version', dict(rebound, frontend_operations=dict(rebound['frontend_operations'], web_version='ran-web-111111111')), 'frontend_binding_release_mismatch'),
+                    ('frontend digest', dict(rebound, frontend_operations=dict(rebound['frontend_operations'], artifact_digest='2' * 64)), 'frontend_binding_release_mismatch'),
+                    ('baseline without startup proof', dict(rebound, runtime_base='new-api:unverified', runtime_base_id='unverified'), 'missing_startup_matrix'),
+                ):
+                    with self.subTest(binding=name):
+                        (work / 'release.json').write_bytes(release.json_bytes(candidate))
+                        with self.assertRaisesRegex(RuntimeError, code):
+                            release.verify_release(work / 'release.json')
+                (work / 'release.json').write_bytes(release.json_bytes(rebound))
+                log = mirror / log.relative_to('/')
+                verification_path = mirror / verification_path.relative_to('/')
+                old_log = log.read_bytes()
+                log.write_bytes(b'changed validation log')
+                with self.assertRaisesRegex(RuntimeError, 'frontend_binding_evidence_changed'):
+                    release.verify_release(work / 'release.json')
+                log.write_bytes(old_log)
+                verification_path.write_bytes(b'changed verification')
+                with self.assertRaisesRegex(RuntimeError, 'frontend_binding_evidence_changed'):
+                    release.verify_release(work / 'release.json')
+                verification_path.write_bytes(release.json_bytes(verification))
+                self.assertEqual(release.verify_release(work / 'release.json'), rebound)
+                log.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    release.verify_release(work / 'release.json')
+                log.symlink_to(frontend_root / 'frontend-check.log')
+                with self.assertRaisesRegex(RuntimeError, 'unsafe_frontend_binding_evidence'):
+                    release.verify_release(work / 'release.json')
+                log.unlink(); log.write_bytes(old_log)
+                log.parent.chmod(0o777)
+                with self.assertRaisesRegex(RuntimeError, 'unsafe_frontend_binding_evidence'):
+                    release.verify_release(work / 'release.json')
+                log.parent.chmod(0o755)
+                with self.assertRaisesRegex(RuntimeError, 'unsafe_frontend_binding_evidence'):
+                    release.verified_document({'path': '/../../outside', 'sha256': 'a' * 64}, str(mirror))
+                with self.assertRaisesRegex(RuntimeError, 'unsafe_frontend_binding_evidence'):
+                    release.verified_document({'path': str(frontend_path), 'sha256': release.digest(frontend_path)}, str(mirror / '..'))
+                self.assertEqual(release.verify_release(work / 'release.json'), rebound)
+                # Even correctly rehashed documents cannot omit or fail required validation stages.
+                bad_stage = copy.deepcopy(verification)
+                bad_stage['stages'][0]['exit_code'] = 1
+                for invalid_proof in (dict(verification, required_stages=[]), bad_stage):
+                    verification_path.write_bytes(release.json_bytes(invalid_proof))
+                    frontend_path.write_bytes(release.json_bytes(dict(frontend_receipt, verification_sha256=release.digest(verification_path))))
+                    altered_binding = dict(binding, frontend_release={'path': str(frontend_path), 'sha256': release.digest(frontend_path)})
+                    binding_path.write_bytes(release.json_bytes(altered_binding))
+                    altered = dict(rebound, frontend_binding={'path': str(binding_path), 'sha256': release.digest(binding_path)})
+                    (work / 'release.json').write_bytes(release.json_bytes(altered))
+                    changed_gates = dict(gates, evidence=gates['evidence'] + [binding['original_receipt'], binding['original_gates'], altered['frontend_binding']])
+                    (work / 'gates.json').write_bytes(release.json_bytes(changed_gates))
+                    with self.assertRaisesRegex(RuntimeError, 'frontend_binding_validation_failed'):
+                        release.verify_release(work / 'release.json')
+                verification_path.write_bytes(release.json_bytes(verification))
+                frontend_path.write_bytes(release.json_bytes(frontend_receipt))
+                binding_path.write_bytes(release.json_bytes(binding))
+                (work / 'release.json').write_bytes(release.json_bytes(rebound))
+                (work / 'gates.json').write_bytes(release.json_bytes(bound_gates))
+                self.assertEqual(release.verify_release(work / 'release.json'), rebound)
+                # Independent attachment binding never rewrites the historical runtime receipts or gates.
+                self.assertEqual(json.loads(original.read_bytes()), receipt)
+                self.assertEqual(json.loads(original_gates.read_bytes()), gates)
+                (work / 'release.json').write_bytes(release.json_bytes(receipt))
+                (work / 'gates.json').write_bytes(release.json_bytes(gates))
                 reused.write_bytes(b'changed')
                 with self.assertRaisesRegex(RuntimeError, 'gate_evidence_changed'):
                     release.verify_release(work / 'release.json')
@@ -1544,6 +1800,38 @@ class SatelliteReleaseTests(unittest.TestCase):
             self.assertTrue(flow.terminate(target))
             self.assertFalse(any('stop' in call.args or '--signal=KILL' in call.args for call in command.call_args_list))
 
+    def test_satellite_stop_rejects_financial_failures_even_after_clean_exit(self):
+        flow = object.__new__(satellite.SatelliteRollout)
+        flow.state = {'phase': 'drain', 'started_at': 1}
+        item = self.runtime()
+        item['State']['Running'] = False
+        flow.item = lambda _: item
+        target = {'id': 'old-id', 'name': 'old'}
+        for failure in DRAIN_FAILURE_LOGS:
+            with self.subTest(failure=failure), \
+                    patch.object(satellite, 'command', return_value=f'[SYS] {failure}\nbatch update finished\nserver exited') as command, \
+                    patch.object(flow, 'save') as save:
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, 'application_writes_not_drained'):
+                        flow.terminate(target)
+                self.assertEqual(command.call_args_list, [unittest.mock.call(
+                    'docker', 'logs', '--since', '1', 'old', stderr=True)] * 2)
+                save.assert_not_called()
+                self.assertEqual(flow.state['phase'], 'drain')
+
+    def test_satellite_stop_accepts_committed_finances_with_projection_warnings(self):
+        flow = object.__new__(satellite.SatelliteRollout)
+        flow.state = {'started_at': 1}
+        item = self.runtime()
+        item['State']['Running'] = False
+        flow.item = lambda _: item
+        with patch.object(satellite, 'command', return_value=DURABLE_PROJECTION_LOGS) as command:
+            self.assertTrue(flow.terminate({'id': 'old-id', 'name': 'old'}))
+        self.assertEqual(command.call_args_list, [
+            unittest.mock.call('docker', 'logs', '--since', '1', 'old', stderr=True),
+            unittest.mock.call('docker', 'update', '--restart=no', 'old'),
+        ])
+
     def test_satellite_legacy_bootstrap_does_not_touch_busy_ingress(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1584,6 +1872,257 @@ class SatelliteReleaseTests(unittest.TestCase):
                 flow.rollback()
             self.assertEqual(len(command.call_args_list), 1)
             load.assert_not_called()
+
+
+class HomeFrontendOperationsTests(unittest.TestCase):
+    def test_ready_preserves_exact_existing_mount_and_rejects_drift(self):
+        mount = {'Type': 'bind', 'Source': str(frontend.SOCKET_DIR),
+                 'Destination': frontend.CONTAINER_SOCKET_DIR, 'Mode': 'ro',
+                 'RW': False, 'Propagation': 'rprivate'}
+        for existed in (False, True):
+            for name in (release.APP, release.BRIDGE):
+                for drift in ('none', 'bound-new', 'duplicate', 'writable'):
+                    with self.subTest(existed=existed, name=name, drift=drift), tempfile.TemporaryDirectory() as directory:
+                        root = Path(directory)
+                        dist = root / 'candidate/web/dist'
+                        dist.mkdir(parents=True)
+                        index = b'<html>same frontend</html>'
+                        (dist / 'index.html').write_bytes(index)
+                        old = app('old', 'old-id')
+                        old['Config']['Env'] = ['NODE_NAME=fixture']
+                        if existed:
+                            old['Config']['Env'] += [key + '=' + value for key, value in frontend.ENVIRONMENT.items()]
+                            old['HostConfig']['Binds'].append(frontend.BIND)
+                            old['Mounts'].append(copy.deepcopy(mount))
+                        current = copy.deepcopy(old)
+                        current.update(Image='new', Id='new-id')
+                        values = release.environment(current['Config']['Env'])
+                        values.update(frontend.ENVIRONMENT, AUTH_CACHE_LEGACY_FENCE_KEYS='true')
+                        if not existed:
+                            current['HostConfig']['Binds'].append(frontend.BIND)
+                            current['Mounts'].append(copy.deepcopy(mount))
+                        if name == release.BRIDGE:
+                            values.update(NODE_TYPE='slave', NODE_NAME='fixture-bridge',
+                                          DASHBOARD_CONFIG_READ_ONLY='true', DASHBOARD_OBSERVATIONS_ENABLED='false')
+                            current['HostConfig']['PortBindings'] = {}
+                        current['Config']['Env'] = values
+                        current['State']['Health'] = {'Status': 'healthy'}
+                        current['NetworkSettings']['Networks'][release.NETWORK]['IPAddress'] = '127.0.0.1'
+                        if drift == 'duplicate':
+                            current['Mounts'].append(copy.deepcopy(mount))
+                        if drift == 'writable':
+                            current['Mounts'][-1]['RW'] = True
+                        flow = release.Rollout.__new__(release.Rollout)
+                        flow.old = old
+                        flow.args = argparse.Namespace(release=root / 'release/release.json')
+                        flow.state = {'old_version': 'old'}
+                        flow.release = {'image_id': 'new', 'version': 'new', 'entry_assets': {},
+                                        'index_sha256': hashlib.sha256(index).hexdigest(),
+                                        'frontend_operations': {'verified': True}}
+                        served = flow.release
+                        if drift == 'bound-new':
+                            new_dist = root / 'verified-static'
+                            new_dist.mkdir()
+                            index = b'<html>independently released frontend</html>'
+                            (new_dist / 'index.html').write_bytes(index)
+                            (root / 'source-manifest.json').write_text('{}')
+                            flow.release['frontend_binding'] = {'verified': True}
+                            served = dict(flow.release, dist=str(new_dist), index_sha256=hashlib.sha256(index).hexdigest())
+                        response = unittest.mock.MagicMock()
+                        response.__enter__.return_value = response
+                        response.status = 200
+                        response.headers = {'X-Accel-Redirect': '/__component_web/usage-logs'}
+                        response.read.return_value = b''
+                        opener = unittest.mock.Mock()
+                        opener.open.return_value = response
+                        with patch.object(frontend, 'validate', return_value=mount), \
+                             patch.object(release, 'verify_frontend_binding', return_value=served), \
+                             patch.object(release, 'inspect', return_value=current), \
+                             patch.object(release, 'fetch', side_effect=lambda _item, path:
+                                          b'{"success":true,"data":{"version":"new"}}' if path == '/api/status' else index), \
+                             patch.object(release.urllib.request, 'build_opener', return_value=opener):
+                            if drift in ('none', 'bound-new'):
+                                flow.ready(name)
+                            else:
+                                with self.assertRaisesRegex(RuntimeError, 'application_configuration_changed'):
+                                    flow.ready(name)
+
+    def test_prepare_preserves_or_rejects_existing_attachment(self):
+        cases = ('absent', 'exact', 'wrong_socket', 'wrong_accel', 'missing_env',
+                 'missing_mount', 'writable_mount', 'duplicate_mount', 'foreign_mount')
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                values = {'NODE_NAME': 'fixture'}
+                mounts = ['/data/fixture:/data']
+                if case != 'absent':
+                    values.update(frontend.ENVIRONMENT)
+                    mounts.append(frontend.BIND)
+                if case == 'wrong_socket':
+                    values['OPERATIONS_SOCKET'] = '/run/other/socket'
+                if case == 'wrong_accel':
+                    values['WEB_ACCEL_REDIRECT'] = 'false'
+                if case == 'missing_env':
+                    del values['OPERATIONS_SOCKET']
+                if case == 'missing_mount':
+                    mounts.remove(frontend.BIND)
+                if case == 'writable_mount':
+                    mounts[-1] = frontend.BIND.removesuffix(':ro') + ':rw'
+                if case == 'duplicate_mount':
+                    mounts.append(frontend.BIND)
+                if case == 'foreign_mount':
+                    mounts[-1] = '/another:' + frontend.CONTAINER_SOCKET_DIR + ':ro'
+                original = {'services': {'new-api': {'image': 'old', 'environment': values,
+                                                    'volumes': mounts}}}
+                old = {'Config': {'Env': [key + '=' + value for key, value in values.items()]}}
+                receipt = {'image': 'new', 'frontend_operations': {'verified': True}}
+                compose, env, template = (root / name for name in ('compose', 'env', 'template'))
+                compose.write_bytes(release.json_bytes(original))
+                env.write_bytes(b'UNCHANGED=fixture\n')
+                template.write_bytes(b'unchanged edge')
+                args = argparse.Namespace(state=root / 'state.json', release=root / 'release.json',
+                                          backup=root / 'backup.json', trusted_https_proxy=None,
+                                          allow_http_sub2api_management=False)
+                with patch.object(release, 'preflight', return_value=(receipt, compose.read_bytes(), old, {})), \
+                     patch.object(release, 'COMPOSE', compose), patch.object(release, 'ENV', env), \
+                     patch.object(release, 'EDGE_TEMPLATE', template), patch.object(release, 'command', return_value=''):
+                    if case not in ('absent', 'exact'):
+                        with self.assertRaisesRegex(RuntimeError, 'frontend_operations_existing_configuration_mismatch'):
+                            release.initialize(args)
+                        self.assertFalse(args.state.exists())
+                    else:
+                        release.initialize(args)
+                        for filename, service in (('compose.final', 'new-api'), ('compose.bridge', 'new-api-bridge')):
+                            saved = release.read_json(args.state.with_suffix('.private') / filename)['services'][service]
+                            self.assertEqual(saved['volumes'], ['/data/fixture:/data', frontend.BIND])
+                            for key, value in frontend.ENVIRONMENT.items():
+                                self.assertEqual(saved['environment'][key], value)
+                self.assertEqual(release.read_json(compose), original)
+                self.assertEqual(env.read_bytes(), b'UNCHANGED=fixture\n')
+                self.assertEqual(template.read_bytes(), b'unchanged edge')
+
+    def test_frontend_handoff_preserves_canary_and_stages_rebound_receipt(self):
+        import canary_switch
+        base = b'http { upstream gateway { server new-api-ran-app:3000 resolve; }\nserver { listen 8079; location / { proxy_pass http://gateway; } }\nserver { listen 18079 ssl; location / { proxy_pass http://gateway; } }\n# newapi-canary bypass begin\nserver { location / { return 404; } }\n# newapi-canary bypass end\n}\n'
+        zero = base.replace(b'http {', b'http {\n# newapi-canary globals begin\nmap x y { default home; }\n# newapi-canary globals end\n')
+        one = zero.replace(b'default home;', b'default sampled;')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receipt = root / 'old'
+            receipt.mkdir()
+            config = root / 'active.conf'
+            config.write_bytes(zero)
+            metadata = config.stat()
+            prepared = {'schema': 1, 'origin': canary_switch.ORIGIN, 'config': str(config), 'edge_id': 'edge',
+                        'config_identity': {'device': metadata.st_dev, 'inode': metadata.st_ino},
+                        'zero_sha256': hashlib.sha256(zero).hexdigest(), 'one_sha256': hashlib.sha256(one).hexdigest()}
+            (receipt / 'prepared.json').write_text(json.dumps(prepared))
+            (receipt / 'state.json').write_text(json.dumps({'phase': 'active', 'percent': 0}))
+            (receipt / 'zero.conf').write_bytes(zero)
+            (receipt / 'one.conf').write_bytes(one)
+            destination = root / 'next'
+            frontend.prepare_canary(receipt, destination)
+            self.assertEqual(config.read_bytes(), zero)
+            self.assertEqual((receipt / 'one.conf').read_bytes(), one)
+            loaded = canary_switch.load_prepared(argparse.Namespace(receipt=destination,
+                         prepared_sha256=release.digest(destination / 'prepared.json')))
+            self.assertEqual(loaded['previous_receipt'], str(receipt))
+            rendered = (destination / 'zero.conf').read_bytes()
+            self.assertEqual(rendered.count(b'internal;'), 2)
+            self.assertEqual(rendered.replace(frontend.UPSTREAM.encode(), b'').replace(frontend.LOCATION.encode(), b''), zero)
+            config.write_bytes(rendered)
+            (destination / 'state.json').write_text(json.dumps({'phase': 'active', 'percent': 0}))
+            binding = frontend.canary_binding(destination, config, 'edge')
+            config.write_bytes(rendered.replace(b'new-api-ran-app:3000', b'new-api-ran-bridge:3000'))
+            self.assertEqual(frontend.canary_binding(destination, config, 'edge'), binding)
+            config.write_bytes(rendered + b'# external edit')
+            with self.assertRaisesRegex(RuntimeError, 'canary_zero_policy_changed'):
+                frontend.canary_binding(destination, config, 'edge')
+            config.write_bytes(rendered)
+            (destination / 'state.json').write_text(json.dumps({'phase': 'active', 'percent': 1}))
+            with self.assertRaisesRegex(RuntimeError, 'canary_must_be_paused'):
+                frontend.canary_binding(destination, config, 'edge')
+            active = (destination / 'one.conf').read_bytes()
+            config.write_bytes(active)
+            active_state = {'phase': 'active', 'percent': 1, 'watcher': {'pid': 123},
+                            'config_sha256': hashlib.sha256(active).hexdigest()}
+            (destination / 'state.json').write_text(json.dumps(active_state))
+            self.assertEqual(frontend.canary_binding(destination, config, 'edge', allow_active=True), binding)
+            with self.assertRaisesRegex(RuntimeError, 'canary_must_be_paused'):
+                frontend.canary_binding(destination, config, 'edge')
+            active_state['config_sha256'] = 'changed'
+            (destination / 'state.json').write_text(json.dumps(active_state))
+            with self.assertRaisesRegex(RuntimeError, 'canary_state_changed'):
+                frontend.canary_binding(destination, config, 'edge', allow_active=True)
+            with self.assertRaisesRegex(RuntimeError, 'home_frontend_already_configured'):
+                frontend.render_edge(rendered)
+
+    def test_active_canary_preview_cannot_apply_or_resume_an_existing_journal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            journal = root / 'state.json'
+            argv = ['--release', str(root / 'release.json'), '--backup', str(root / 'backup.json'),
+                    '--state', str(journal), '--canary-receipt', str(root / 'canary'), '--active-canary-preflight']
+            with patch.object(release, 'preflight') as preflight, patch('builtins.print') as output:
+                self.assertEqual(release.main([*argv, '--apply']), 1)
+                self.assertEqual(json.loads(output.call_args.args[0])['error_code'],
+                                 'active_canary_preflight_requires_new_readonly_operation')
+                journal.write_text('{}')
+                self.assertEqual(release.main(argv), 1)
+                preflight.assert_not_called()
+
+    def test_home_frontend_version_is_bound_to_immutable_web_tree(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            work = root / 'release'
+            work.mkdir()
+            receipt = {'commit': 'a' * 40, 'frontend_operations': {'web_version': 'ran-web-bbbbbbbbb'}}
+            (work / 'release.json').write_text(json.dumps(receipt))
+            manifests = [{'web_tree': tree} for tree in (None, 'not-a-tree', 'c' * 40)]
+            manifests += [{'web_tree': 'b' * 40, 'frontend_tree': tree}
+                          for tree in (None, 'not-a-tree', 'b' * 40, 'c' * 64)]
+            for manifest in manifests:
+                (root / 'source-manifest.json').write_text(json.dumps(manifest))
+                with self.subTest(manifest=manifest), self.assertRaisesRegex(RuntimeError, 'frontend_web_tree_mismatch'):
+                    release.verify_release(work / 'release.json')
+
+    def test_frontend_attachment_checks_actual_isolation_registered_version_and_fixed_paths(self):
+        import stat
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / 'web.conf'
+            config.write_bytes(b'tested web config')
+            attachment = {'container_name': frontend.CONTAINER, 'image_id': 'sha256:' + 'a' * 64,
+                          'web_version': 'ran-web-ccccccccc',
+                          'web_root': '/var/lib/new-api-ran-web', 'socket_dir': '/var/lib/new-api-ran-operations/run',
+                          'web_config_sha256': release.digest(config), 'artifact_digest': 'b' * 64}
+            receipt = {'version': 'next', 'frontend_operations': attachment}
+            web = {'Image': attachment['image_id'], 'State': {'Running': True},
+                   'HostConfig': {'PortBindings': {}, 'ReadonlyRootfs': True, 'CapDrop': ['ALL'],
+                                  'SecurityOpt': ['no-new-privileges:true']},
+                   'NetworkSettings': {'Networks': {'new-api-ran': {}}},
+                   'Mounts': [{'Type': 'bind', 'Source': str(frontend.WEB_ROOT), 'Destination': '/srv', 'RW': False},
+                              {'Type': 'bind', 'Source': str(config), 'Destination': '/etc/nginx/nginx.conf', 'RW': False}]}
+            target = {'target_id': 'home-web', 'node_name': 'ran-110', 'component': 'web',
+                      'current_version': 'ran-web-ccccccccc', 'active_instance': 'ran-web-ccccccccc:' + 'b' * 64,
+                      'capabilities': ['publish', 'rollback']}
+            def metadata(path):
+                return argparse.Namespace(st_uid=0, st_mode=(stat.S_IFREG | 0o644) if path == config else (stat.S_IFDIR | 0o755))
+            with patch.object(Path, 'lstat', metadata), patch.object(frontend, 'targets', return_value=[target]):
+                mount = frontend.validate(receipt, lambda _: web)
+                self.assertFalse(mount['RW'])
+                self.assertEqual(mount['Destination'], '/run/new-api-operations')
+                for field, value in [('web_root', '/arbitrary'), ('socket_dir', '/var/run'), ('container_name', 'another'),
+                                     ('web_root', '/data/new-api-ran-web'), ('socket_dir', '/data/new-api-ran-operations/run')]:
+                    with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, 'invalid_frontend_operations_receipt'):
+                        frontend.validate({'version': 'next', 'frontend_operations': attachment | {field: value}}, lambda _: web)
+                web['Mounts'].append({'Type': 'bind', 'Source': '/var/run/docker.sock', 'Destination': '/docker.sock', 'RW': False})
+                with self.assertRaisesRegex(RuntimeError, 'frontend_operations_mounts_changed'):
+                    frontend.validate(receipt, lambda _: web)
+                web['Mounts'].pop()
+                target['current_version'] = 'previous'
+                with self.assertRaisesRegex(RuntimeError, 'frontend_operations_release_unavailable'):
+                    frontend.validate(receipt, lambda _: web)
+            self.assertIsNone(frontend.validate({}, lambda _: web))
 
 
 if __name__ == '__main__':

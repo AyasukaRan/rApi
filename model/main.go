@@ -101,9 +101,10 @@ func CheckSetup() {
 				Version:       common.Version,
 				InitializedAt: time.Now().Unix(),
 			}
-			err := DB.Create(&newSetup).Error
-			if err != nil {
-				common.SysLog(common.LogText("failed to create setup record: %s", err.Error()))
+			if common.ComponentEnabled(common.ComponentMigrate) {
+				if err := DB.Create(&newSetup).Error; err != nil {
+					common.SysLog(common.LogText("failed to create setup record: %s", err.Error()))
+				}
 			}
 			constant.Setup = true
 		} else {
@@ -139,6 +140,12 @@ func normalizeClickHouseDSN(dsn string) string {
 
 func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error) {
 	dsn := os.Getenv(envName)
+	if !isLog && !common.ComponentEnabled(common.ComponentMigrate) && (dsn == "" || strings.HasPrefix(dsn, "local")) {
+		return nil, "", fmt.Errorf("APP_COMPONENT=%s requires PostgreSQL or MySQL for cross-process coordination; SQLite remains supported by all and migrate", common.AppComponent)
+	}
+	if isLog && common.AppComponent == common.ComponentJobs && isClickHouseDSN(dsn) {
+		return nil, "", fmt.Errorf("APP_COMPONENT=jobs requires a transactional SQLite, MySQL or PostgreSQL log database; split ClickHouse jobs are unsupported")
+	}
 	if dsn != "" {
 		if isClickHouseDSN(dsn) {
 			if !isLog {
@@ -212,11 +219,15 @@ func InitDB() (err error) {
 		sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))
 		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
 
-		if !common.IsMasterNode && !common.IsSatellite() {
+		if !common.ComponentEnabled(common.ComponentMigrate) {
+			detectSub2APIStorage(DB)
+			return EnsureLegacyAccessTokenRetireAt(common.GetTimestamp())
+		}
+		if !common.IsMasterNode && !common.IsSatellite() && common.AppComponent != common.ComponentMigrate {
 			// A warming bridge can serve the native dashboard before the new master
 			// starts. Prepare only its independent tables; business/log migrations
 			// remain owned by the master to avoid touching live request data.
-			if err := DB.AutoMigrate(&Dashboard{}, &DashboardObservation{}, &DashboardObservationCheckpoint{}); err != nil {
+			if err := DB.AutoMigrate(&Dashboard{}, &DashboardObservation{}, &DashboardObservationCheckpoint{}, &QuotaBatch{}); err != nil {
 				return err
 			}
 			if err := MigrateKeyUsageArchive(DB); err != nil {
@@ -247,7 +258,7 @@ func InitLogDB() (err error) {
 		LOG_DB = DB
 		common.SetLogDatabaseType(common.MainDatabaseType())
 		initCol()
-		if common.IsMasterNode || common.IsSatellite() {
+		if common.ComponentEnabled(common.ComponentMigrate) && (common.IsMasterNode || common.IsSatellite() || common.AppComponent == common.ComponentMigrate) {
 			return migrateLogSideTables()
 		}
 		detectDashboardFinanceRollup()
@@ -275,7 +286,7 @@ func InitLogDB() (err error) {
 		sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))
 		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
 
-		if !common.IsMasterNode && !common.IsSatellite() {
+		if !common.ComponentEnabled(common.ComponentMigrate) || (!common.IsMasterNode && !common.IsSatellite() && common.AppComponent != common.ComponentMigrate) {
 			detectDashboardFinanceRollup()
 			return nil
 		}
@@ -357,6 +368,7 @@ func migrateDB() error {
 		&SatelliteReplicaState{},
 		&SatelliteSyncNonce{},
 		&SatelliteLogReceipt{},
+		&QuotaBatch{},
 		&Channel{},
 		&Token{},
 		&User{},

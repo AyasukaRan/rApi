@@ -22,6 +22,7 @@ import { useModelAccessScope } from '@/hooks/use-model-access-scope'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import {
+  type GatewayCalendarPeriod,
   getPerfMetrics,
   getPerfMetricsSummary,
   getDashboardPerfMetricsSummary,
@@ -36,20 +37,22 @@ export function usePerfMetricsSummary(options?: {
   poll?: boolean
   diagnostics?: boolean
   hours?: 24 | 168
+  period?: GatewayCalendarPeriod
 }) {
   const scope = useModelAccessScope()
   const hours = options?.hours ?? windowHours
+  const period = options?.diagnostics && options.period ? options.period : hours
   return useQuery({
     queryKey: [
       ...perfMetricsQueryKeys.summaries,
-      hours,
+      period,
       ...scope,
       ...(options?.diagnostics ? ['diagnostics'] : []),
     ],
     queryFn: async ({ signal }) =>
       requireServerSuccess(
         options?.diagnostics
-          ? await getDashboardPerfMetricsSummary(hours, signal)
+          ? await getDashboardPerfMetricsSummary(period, signal)
           : await getPerfMetricsSummary(hours, undefined, signal)
       ),
     staleTime: refreshInterval,

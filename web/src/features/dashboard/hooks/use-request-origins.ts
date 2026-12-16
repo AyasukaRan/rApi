@@ -45,6 +45,7 @@ export interface RequestOriginPulse extends RequestOriginPoint {
   expires_at: number
   lane: number
   destination?: RequestOriginDestination
+  node_id?: string
 }
 
 export interface RequestOriginSyncPulse {
@@ -573,7 +574,12 @@ export function useRequestOrigins(options: {
               if (!source || !destination) continue
               routedSources.add(source.location_id)
               if (route.last_seen < freshAfter) continue
-              const key = `${batch.cursor}:${route.source_location_id}:${route.destination_id}`
+              const key = JSON.stringify([
+                batch.cursor,
+                route.source_location_id,
+                route.destination_id,
+                route.node_id ?? '',
+              ])
               appendRequestPulses({
                 ...source,
                 count: route.count,
@@ -582,6 +588,7 @@ export function useRequestOrigins(options: {
                 started_at: receivedAt,
                 expires_at: receivedAt + 3000,
                 destination,
+                node_id: route.node_id,
               })
             }
             for (const point of batch.points) {
@@ -637,6 +644,7 @@ export function useRequestOrigins(options: {
                 const path = JSON.stringify([
                   pulse.location_id,
                   pulse.destination?.host.trim().toLowerCase() ?? null,
+                  pulse.node_id ?? null,
                 ])
                 const lanes = occupied.get(path) ?? new Set<number>()
                 lanes.add(pulse.lane)
@@ -646,6 +654,7 @@ export function useRequestOrigins(options: {
                 const path = JSON.stringify([
                   pulse.location_id,
                   pulse.destination?.host.trim().toLowerCase() ?? null,
+                  pulse.node_id ?? null,
                 ])
                 const lanes = occupied.get(path) ?? new Set<number>()
                 let lane = 0

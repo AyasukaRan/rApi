@@ -1,0 +1,46 @@
+# Per-process SATELLITE_SYNC_URL selects the matching private receiver on a replica.
+services:
+  sync:
+    profiles: !override [combined-sync]
+  sync-config:
+    image: ${LAB_SYNC_CONFIG_IMAGE:-${LAB_SYNC_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}}
+    extends: {file: compose.yaml, service: sync}
+    profiles: [split]
+    environment: {SYNC_LANE: config}
+    volumes: ["${LAB_ROOT}/data/sync-config:/data"]
+  sync-logs:
+    image: ${LAB_SYNC_LOGS_IMAGE:-${LAB_SYNC_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}}
+    extends: {file: compose.yaml, service: sync}
+    profiles: [split]
+    environment: {SYNC_LANE: logs}
+    volumes: ["${LAB_ROOT}/data/sync-logs:/data"]
+  sync-heartbeat:
+    image: ${LAB_SYNC_HEARTBEAT_IMAGE:-${LAB_SYNC_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}}
+    extends: {file: compose.yaml, service: sync}
+    profiles: [split]
+    environment: {SYNC_LANE: heartbeat}
+    volumes: ["${LAB_ROOT}/data/sync-heartbeat:/data"]
+  sync-key-usage:
+    image: ${LAB_SYNC_KEY_USAGE_IMAGE:-${LAB_SYNC_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}}
+    extends: {file: compose.yaml, service: sync}
+    profiles: [split]
+    environment: {SYNC_LANE: key_usage}
+    volumes: ["${LAB_ROOT}/data/sync-key-usage:/data"]
+  sync-daily-quota:
+    image: ${LAB_SYNC_DAILY_QUOTA_IMAGE:-${LAB_SYNC_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}}
+    extends: {file: compose.yaml, service: sync}
+    profiles: [split]
+    environment: {SYNC_LANE: daily_quota}
+    volumes: ["${LAB_ROOT}/data/sync-daily-quota:/data"]
+  sync-archive:
+    image: ${LAB_SYNC_ARCHIVE_IMAGE:-${LAB_SYNC_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}}
+    extends: {file: compose.yaml, service: sync}
+    profiles: [split]
+    environment: {SYNC_LANE: archive}
+    volumes: ["${LAB_ROOT}/data/sync-archive:/data"]
+  sync-observations:
+    image: ${LAB_SYNC_OBSERVATIONS_IMAGE:-${LAB_SYNC_IMAGE:-${LAB_APP_IMAGE:-new-api:component-split-unbuilt}}}
+    extends: {file: compose.yaml, service: sync}
+    profiles: [split]
+    environment: {SYNC_LANE: observations}
+    volumes: ["${LAB_ROOT}/data/sync-observations:/data"]

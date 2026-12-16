@@ -163,6 +163,9 @@ func RefreshPluginCredential(ctx context.Context, channelID, keyIndex int, line 
 
 // Refresh is RefreshPluginCredential on this refresher's single-flight group.
 func (r *PluginCredentialRefresher) Refresh(ctx context.Context, channelID, keyIndex int, line string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	sum := sha256.Sum256([]byte(line))
 	flight := r.group.DoChan(strconv.Itoa(channelID)+":"+hex.EncodeToString(sum[:]), func() (any, error) {
 		// The call is shared, so no single caller's cancellation ends it.
@@ -175,6 +178,8 @@ func (r *PluginCredentialRefresher) Refresh(ctx context.Context, channelID, keyI
 		}
 		return result.Val.(string), nil
 	case <-ctx.Done():
+		// The shared rotation continues; shutdown must join its durable save.
+		startComponentWorker(func() { <-flight })
 		return "", ctx.Err()
 	}
 }
@@ -467,15 +472,31 @@ var (
 // minute, the plugin credentials that expire within max(10 minutes, three
 // channel cache sync intervals), so every node's cache holds a fresh one.
 func StartPluginCredentialRefreshTask() {
+	StartPluginCredentialRefreshTaskContext(context.Background())
+}
+
+func StartPluginCredentialRefreshTaskContext(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	pluginCredentialScanOnce.Do(func() {
-		if !common.IsMasterNode {
+		if !common.IsMasterNode || !common.ComponentEnabled(common.ComponentJobs) {
 			return
 		}
+		scheduledPlugins.setContext(ctx)
+		componentWorkers.Add(1)
 		gopool.Go(func() {
+			defer componentWorkers.Done()
+			defer scheduledPlugins.stopAndWait()
 			ticker := time.NewTicker(pluginCredentialScanInterval)
 			defer ticker.Stop()
-			for range ticker.C {
-				RefreshExpiringPluginCredentials(time.Now())
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					RefreshExpiringPluginCredentialsContext(ctx, time.Now())
+				}
 			}
 		})
 	})
@@ -483,13 +504,20 @@ func StartPluginCredentialRefreshTask() {
 
 // RefreshExpiringPluginCredentials runs one background refresh scan.
 func RefreshExpiringPluginCredentials(now time.Time) {
+	RefreshExpiringPluginCredentialsContext(context.Background(), now)
+}
+
+func RefreshExpiringPluginCredentialsContext(ctx context.Context, now time.Time) {
+	if ctx.Err() != nil {
+		return
+	}
 	if !pluginCredentialScanRunning.CompareAndSwap(false, true) {
 		return
 	}
 	defer pluginCredentialScanRunning.Store(false)
 	window := max(pluginCredentialScanWindow, 3*time.Duration(common.SyncFrequency)*time.Second)
 	var channels []*model.Channel
-	if err := model.DB.Where("type = ?", constant.ChannelTypeTaskPlugin).Order("id").Find(&channels).Error; err != nil {
+	if err := model.DB.WithContext(ctx).Where("type = ?", constant.ChannelTypeTaskPlugin).Order("id").Find(&channels).Error; err != nil {
 		common.SysError(common.LogText("plugin credential refresh: query channels failed: %v", err))
 		return
 	}
@@ -497,18 +525,23 @@ func RefreshExpiringPluginCredentials(now time.Time) {
 		scheduledPlugins.scan(channels, now)
 	}
 	for _, channel := range channels {
+		if ctx.Err() != nil {
+			return
+		}
 		plugin, ok := PluginOfChannel(channel)
 		if !ok || !plugin.HasProviderHook("refresh") {
 			continue
 		}
 		for index, line := range pluginCredentialKeyLines(channel) {
+			if ctx.Err() != nil {
+				return
+			}
 			credential, ok := jsplugin.ParseCredential(line)
 			if !ok || credential.Plugin != plugin.Meta.Key || credential.NeedsLogin || !credential.ExpiresWithin(now, window) {
 				continue
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), pluginCredentialHookTimeout+5*time.Second)
-			_, err := RefreshPluginCredential(ctx, channel.Id, index, line)
-			cancel()
+			// An admitted rotation finishes and persists before the scan exits.
+			_, err := RefreshPluginCredential(context.WithoutCancel(ctx), channel.Id, index, line)
 			if err != nil {
 				common.SysLog(common.LogText("plugin credential refresh failed: plugin=%s channel_id=%d key_index=%d category=%s", plugin.Meta.Key, channel.Id, index, pluginErrorCategory(err)))
 			}

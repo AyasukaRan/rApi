@@ -111,7 +111,7 @@ func LiveLogChanges(cursor string, ownUserID int) (refs []LiveLogRef, next strin
 // Every instance consumes the shared journal once per tick, independently of
 // the number of open dashboards. The local journal remains usable if Redis
 // goes offline; the recovery marker covers writes on unreachable peers.
-func StartLiveLogFeed(ctx context.Context) {
+func StartLiveLogFeed(ctx context.Context) <-chan struct{} {
 	shared := redisLogFeed{client: common.RDB, key: fmt.Sprintf("usage_log_events:%x", sha256.Sum256([]byte(common.SessionSecret)))}
 	if !common.RedisEnabled {
 		shared.client = nil
@@ -123,40 +123,66 @@ func StartLiveLogFeed(ctx context.Context) {
 			shared.offline = true
 		}
 	}
+	flush := func(flushCtx context.Context) error {
+		activeUsageLogs.refreshProgress(time.Now())
+		activeUsageLogs.sync(flushCtx, shared.client, shared.key+":active")
+		f.mu.Lock()
+		batch := liveLogBatch{Cursor: rand.Text(), Refs: f.pending, Reset: f.overflow}
+		f.pending = nil
+		f.overflow = false
+		f.mu.Unlock()
+		if batch.Reset {
+			batch.Refs = nil
+		}
+		if shared.client != nil {
+			if err := shared.sync(flushCtx, f, batch); err == nil {
+				shared.offline = false
+				return nil
+			} else {
+				if !shared.offline {
+					f.publish(liveLogBatch{Cursor: rand.Text(), Reset: true})
+				}
+				shared.offline = true
+				if len(batch.Refs) > 0 || batch.Reset {
+					f.publish(batch)
+				}
+				return err
+			}
+		}
+		if len(batch.Refs) > 0 || batch.Reset {
+			f.publish(batch)
+		}
+		return nil
+	}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
+				// Main stops this feed after request, task and trace writers join.
+				// Flush their last references and remove only this process's lease.
+				finalCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				if err := flush(finalCtx); err != nil {
+					common.SysError("live log shutdown synchronization failed")
+				}
 				return
 			case <-ticker.C:
-			}
-			activeUsageLogs.refreshProgress(time.Now())
-			activeUsageLogs.sync(ctx, shared.client, shared.key+":active")
-			f.mu.Lock()
-			batch := liveLogBatch{Cursor: rand.Text(), Refs: f.pending, Reset: f.overflow}
-			f.pending = nil
-			f.overflow = false
-			f.mu.Unlock()
-			if batch.Reset {
-				batch.Refs = nil
-			}
-			if shared.client != nil {
-				if err := shared.sync(ctx, f, batch); err == nil {
-					shared.offline = false
+				if ctx.Err() != nil {
 					continue
 				}
-				if !shared.offline {
-					f.publish(liveLogBatch{Cursor: rand.Text(), Reset: true})
-				}
-				shared.offline = true
-			}
-			if len(batch.Refs) > 0 || batch.Reset {
-				f.publish(batch)
+				// Once references are taken from pending, a stop signal must not
+				// cancel their Redis write before the final flush can observe them.
+				tickCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = flush(tickCtx)
+				cancel()
 			}
 		}
 	}()
+	return done
 }
 
 type redisLogFeed struct {

@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -22,6 +23,7 @@ const (
 	VerificationMethodOAuth               = "oauth"
 	VerificationMethodSession             = "session"
 	VerificationScopeChannelKeyRead       = "channel.key.read"
+	VerificationScopeOperationsRelease    = "operations.release"
 	VerificationScopeSub2APIManage        = "channel.sub2api.manage"
 	VerificationScopeSub2APIAccountManage = "sub2api.account.manage"
 	VerificationScopePasskeyRegister      = "passkey.register"
@@ -68,6 +70,17 @@ var (
 type VerificationOperation struct {
 	Scope   string          `json:"scope"`
 	Context json.RawMessage `json:"context,omitempty"`
+}
+
+var operationsIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$`)
+
+func ValidOperationsID(id string) bool { return operationsIDPattern.MatchString(id) }
+
+type OperationsReleaseContext struct {
+	RunID            string `json:"run_id"`
+	Action           string `json:"action"`
+	ExpectedRevision int64  `json:"expected_revision"`
+	RequestID        string `json:"request_id"`
 }
 
 type ChannelKeyReadContext struct {
@@ -180,6 +193,12 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 	}
 	var normalized any
 	switch operation.Scope {
+	case VerificationScopeOperationsRelease:
+		var context OperationsReleaseContext
+		if len(fields) != 4 || common.Unmarshal(operation.Context, &context) != nil || !ValidOperationsID(context.RunID) || !ValidOperationsID(context.RequestID) || context.ExpectedRevision < 1 || !slices.Contains([]string{"apply", "pause", "resume", "rollback"}, context.Action) {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
 	case VerificationScopeSub2APIManage:
 		var context Sub2APIManageContext
 		if len(fields) != 4 || common.Unmarshal(operation.Context, &context) != nil || context.ChannelID <= 0 || context.AccountID < 0 || !slices.Contains([]string{"login", "import", "refresh", "disconnect", "sync", "keys", "attach", "detach"}, context.Action) {
@@ -367,7 +386,7 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		methods = append(methods, VerificationMethodPasskey)
 	}
 	switch scope {
-	case VerificationScopeChannelKeyRead, VerificationScopeSub2APIManage, VerificationScopeSub2APIAccountManage:
+	case VerificationScopeChannelKeyRead, VerificationScopeSub2APIManage, VerificationScopeSub2APIAccountManage, VerificationScopeOperationsRelease:
 		// Only accounts without an enrolled factor may use their password.
 		if len(methods) == 0 && state.HasPassword {
 			methods = []string{VerificationMethodPassword}
@@ -428,7 +447,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 	if state.Status != common.UserStatusEnabled || state.AuthVersion != identity.UserAuthVersion {
 		return nil, ErrAuthTokenInvalid
 	}
-	if scope == VerificationScopeChannelKeyRead && state.Role != common.RoleRootUser {
+	if (scope == VerificationScopeChannelKeyRead || scope == VerificationScopeOperationsRelease) && state.Role != common.RoleRootUser {
 		return nil, ErrVerificationForbidden
 	}
 	if (scope == VerificationScopeSub2APIManage || scope == VerificationScopeSub2APIAccountManage) && state.Role < common.RoleAdminUser {
@@ -448,7 +467,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 	for i := range methods {
 		if methods[i].Method == VerificationMethodPassword && !common.PasswordLoginEnabled {
 			switch scope {
-			case VerificationScopeChannelKeyRead, VerificationScopeSub2APIManage, VerificationScopeSub2APIAccountManage,
+			case VerificationScopeChannelKeyRead, VerificationScopeSub2APIManage, VerificationScopeSub2APIAccountManage, VerificationScopeOperationsRelease,
 				VerificationScopeAccountBind, VerificationScopeAccountUnbind, VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 				VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 				VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,

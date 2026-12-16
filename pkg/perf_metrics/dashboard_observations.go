@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"math"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -60,9 +61,17 @@ func NewDashboardObserver(node string) *DashboardObserver {
 func StartDashboardObservations(parent context.Context) func() {
 	ctx, cancel := context.WithCancel(parent)
 	var workers sync.WaitGroup
-	startDashboardBusinessIndex(ctx, &workers)
+	if common.ComponentEnabled(common.ComponentJobs) {
+		startDashboardBusinessIndex(ctx, &workers)
+	}
 	stop := sync.OnceFunc(func() { cancel(); workers.Wait() })
 	if !common.GetEnvOrDefaultBool("DASHBOARD_OBSERVATIONS_ENABLED", false) || common.NodeName == "" || len(common.NodeName) > 128 {
+		return stop
+	}
+	if common.ComponentEnabled(common.ComponentSync) && (os.Getenv("SYNC_LANE") == "" || os.Getenv("SYNC_LANE") == "observations") {
+		startDashboardObservationPeers(ctx, &workers)
+	}
+	if !common.ComponentEnabled(common.ComponentGateway) {
 		return stop
 	}
 	observer := NewDashboardObserver(common.NodeName)
@@ -78,8 +87,27 @@ func StartDashboardObservations(parent context.Context) func() {
 			}
 		}()
 		observer.Run(ctx)
+		// The HTTP server has already drained; persist the last two unsealed seconds.
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer flushCancel()
+		sealedAt := time.Now().Add(2 * time.Second)
+		for {
+			if err := observer.Collect(flushCtx, sealedAt); err != nil {
+				common.SysError("dashboard observation shutdown flush failed")
+				return
+			}
+			pending := false
+			for key := range observer.buckets {
+				if key.ts < sealedAt.Unix()-1 {
+					pending = true
+					break
+				}
+			}
+			if !pending {
+				return
+			}
+		}
 	})
-	startDashboardObservationPeers(ctx, &workers)
 	return stop
 }
 

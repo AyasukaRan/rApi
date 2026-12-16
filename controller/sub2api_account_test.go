@@ -277,6 +277,9 @@ func TestSub2APIAccountDatabaseMatrix(t *testing.T) {
 
 			var refreshes, completions, redirectHits, identityStatus, identityRequests atomic.Int32
 			var redirectMode, incompleteRate, ledgerFailure, refreshFailure, blockKeys, blockRefresh atomic.Bool
+			var cancelIdentity, cancelRefresh atomic.Bool
+			var rotationCancel atomic.Value
+			rotationCancel.Store(context.CancelFunc(func() {}))
 			var poolMode, poolReads, rateReads, poolAccountID atomic.Int64
 			keysEntered, keysRelease := make(chan struct{}, 1), make(chan struct{})
 			refreshEntered, refreshRelease := make(chan struct{}, 1), make(chan struct{})
@@ -311,6 +314,9 @@ func TestSub2APIAccountDatabaseMatrix(t *testing.T) {
 					respond(service.Sub2APICredential{AccessToken: "fixture-access", RefreshToken: "fixture-refresh", ExpiresIn: 3600})
 				case "/api/v1/auth/me":
 					identityRequests.Add(1)
+					if cancelIdentity.CompareAndSwap(true, false) {
+						rotationCancel.Load().(context.CancelFunc)()
+					}
 					if status := identityStatus.Load(); status != 0 {
 						w.WriteHeader(int(status))
 						_, _ = w.Write([]byte(`{"error":"fixture-private-upstream-body"}`))
@@ -434,6 +440,9 @@ func TestSub2APIAccountDatabaseMatrix(t *testing.T) {
 					var input map[string]string
 					assert.NoError(t, common.DecodeJson(r.Body, &input))
 					assert.Equal(t, "fixture-refresh", input["refresh_token"])
+					if cancelRefresh.CompareAndSwap(true, false) {
+						rotationCancel.Load().(context.CancelFunc)()
+					}
 					respond(service.Sub2APICredential{AccessToken: "rotated-access", RefreshToken: "rotated-refresh", ExpiresIn: 3600})
 				case "/api/v1/auth/logout":
 					respond(map[string]any{})
@@ -590,6 +599,37 @@ func TestSub2APIAccountDatabaseMatrix(t *testing.T) {
 				require.NoError(t, refreshErr)
 			}
 			assert.EqualValues(t, 1, refreshes.Load())
+			for _, stage := range []string{"refresh", "identity"} {
+				t.Run("shutdown during "+stage+" preserves the new credential", func(t *testing.T) {
+					_, err := service.ImportSub2API(ctx, channel.Id, service.Sub2APICredential{AccessToken: "fixture-access", RefreshToken: "fixture-refresh", ExpiresIn: 3600}, authorize("import", 0, ""))
+					require.NoError(t, err)
+					before, err := model.GetSub2APIAccount(account.ID)
+					require.NoError(t, err)
+					cancelled, cancel := context.WithCancel(ctx)
+					cancel()
+					require.ErrorIs(t, service.RefreshSub2APIAccount(cancelled, account.ID, before.Revision), context.Canceled)
+					afterCancellation, err := model.GetSub2APIAccount(account.ID)
+					require.NoError(t, err)
+					assert.Equal(t, before.Revision, afterCancellation.Revision)
+					assert.False(t, afterCancellation.NeedsLogin)
+					rotating, stop := context.WithCancel(ctx)
+					defer stop()
+					rotationCancel.Store(stop)
+					if stage == "identity" {
+						cancelIdentity.Store(true)
+					} else {
+						cancelRefresh.Store(true)
+					}
+					require.NoError(t, service.RefreshSub2APIAccount(rotating, account.ID, before.Revision))
+					require.ErrorIs(t, rotating.Err(), context.Canceled)
+					saved, err := model.GetSub2APIAccount(account.ID)
+					require.NoError(t, err)
+					assert.False(t, saved.NeedsLogin)
+					assert.True(t, saved.HasRefreshToken)
+					assert.NotEqual(t, before.Credential, saved.Credential)
+					assert.Greater(t, saved.Revision, before.Revision)
+				})
+			}
 			refreshed, err := model.GetSub2APIAccount(account.ID)
 			require.NoError(t, err)
 			assert.Greater(t, refreshed.Revision, account.Revision)

@@ -611,7 +611,8 @@ function OriginMapCanvas(props: {
                 point,
                 destination,
                 props.topology,
-                bendOffset
+                bendOffset,
+                point.node_id
               )
             : null
           if (props.reducedMotion && !flight) return null

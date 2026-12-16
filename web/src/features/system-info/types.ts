@@ -56,8 +56,32 @@ export type SatelliteSyncProgress = {
 
 export type SystemInstanceStatus = 'online' | 'stale'
 
+export type SystemComponent = {
+  name: string
+  lane?: string
+  instance?: string
+  state?: 'starting' | 'ready' | 'draining' | 'stopped'
+  state_changed_at?: number
+  active_requests?: number
+}
+
+export type SatelliteComponentReport = {
+  component: SystemComponent
+  runtime: NonNullable<SystemInstanceInfo['runtime']>
+  host?: NonNullable<SystemInstanceInfo['host']>
+  last_seen_at: number
+}
+
+export type WebRelease = {
+  version: string
+  published_at?: number
+  previous_version?: string
+}
+
 export type SystemInstanceInfo = {
   schema_version?: number
+  component?: SystemComponent
+  components?: SatelliteComponentReport[]
   node?: {
     name?: string
     source?: string

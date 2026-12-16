@@ -20,7 +20,7 @@ import (
 
 // Monitoring reuses the existing private collector's history. Fixed expressions
 // are independent of accounting, and clients cannot supply PromQL or endpoints.
-func QueryDashboardCompleteData(ctx context.Context, query model.DashboardQuery) (*model.DashboardQueryResult, error) {
+func QueryDashboardCompleteData(ctx context.Context, query model.DashboardQuery, progress ...func(*model.DashboardQueryResult)) (*model.DashboardQueryResult, error) {
 	if err := model.ValidateDashboardQuery(&query); err != nil {
 		return nil, err
 	}
@@ -43,12 +43,17 @@ func QueryDashboardCompleteData(ctx context.Context, query model.DashboardQuery)
 	var observed *model.DashboardQueryResult
 	var workers sync.WaitGroup
 	if len(monitoring.Queries) > 0 {
-		workers.Go(func() { observed = queryDashboardMonitoring(ctx, monitoring) })
+		workers.Go(func() { observed = queryDashboardMonitoring(ctx, monitoring, progress...) })
 	}
 	var err error
 	if len(ordinary.Queries) > 0 {
 		if err = ctx.Err(); err == nil {
 			result, err = QueryDashboardFederatedData(ctx, ordinary)
+			if err == nil && len(progress) > 0 {
+				part := *result
+				part.Series, part.Coverage = slices.Clone(result.Series), slices.Clone(result.Coverage)
+				progress[0](&part)
+			}
 		}
 	}
 	workers.Wait()
@@ -233,7 +238,8 @@ func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWin
 		return rate("new_api_requests_total", ""), "count:req/s"
 	case "success_rate":
 		success, total := increase("new_api_requests_total", `,outcome="success"`), increase("new_api_requests_total", `,outcome=~"success|failure"`)
-		return "100*(" + success + " or (" + total + ")*0)/(" + total + " > 0)", "percent"
+		// Divide first so identical numerator and denominator yield exactly 100%.
+		return "100*((" + success + " or (" + total + ")*0)/(" + total + " > 0))", "percent"
 	case "latency_mean_ms", "ttft_mean_ms", "latency_p95_ms", "ttft_p95_ms":
 		name := "new_api_request_duration_seconds"
 		if strings.HasPrefix(metric, "ttft_") {
@@ -248,8 +254,17 @@ func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWin
 	case "input_tokens", "output_tokens":
 		direction := strings.TrimSuffix(metric, "_tokens")
 		return increase("new_api_tokens_total", ",direction="+strconv.Quote(direction)), "short"
-	case "input_tps", "output_tps":
-		direction := strings.TrimSuffix(metric, "_tps")
+	case "net_input_tps":
+		// RecordCacheUsage already folds separately reported Anthropic cache
+		// tokens into input. Subtract each read and disjoint write TTL once.
+		// Clamp before grouping so an overlapping prefix on one model/instance
+		// cannot offset another's input. Missing cache series leave input intact.
+		input := `sum without(direction)(rate(new_api_tokens_total{` + selector + `,direction="input"}[` + duration + `]))`
+		cache := `sum without(kind,ttl)(rate(new_api_cache_tokens_total{` + selector + `,kind=~"read|write"}[` + duration + `]))`
+		return sum + "(clamp_min((" + input + " - " + cache + ") or " + input + ", 0))", "count:tok/s"
+	case "input_tps", "output_tps", "net_output_tps":
+		// Completion counters only contain generated tokens, never prompt cache.
+		direction := strings.TrimSuffix(strings.TrimPrefix(metric, "net_"), "_tps")
 		return rate("new_api_tokens_total", ",direction="+strconv.Quote(direction)), "count:tok/s"
 	case "upstream_attempts_rate":
 		return rate("new_api_upstream_attempts_total", ""), "count:req/s"
@@ -265,6 +280,14 @@ func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWin
 		return rate("new_api_cache_tokens_total", ",kind="+strconv.Quote(kind)), "count:tok/s"
 	case "cache_hit_percent":
 		return "100*(" + rate("new_api_cache_tokens_total", `,kind="read"`) + ")/(" + rate("new_api_tokens_total", `,direction="input"`) + " > 0)", "percent"
+	case "cache_hit_p95_percent", "cache_hit_p99_percent":
+		quantile := "0.95"
+		if metric == "cache_hit_p99_percent" {
+			quantile = "0.99"
+		}
+		histogramGroup := strings.Trim(group+",le", ",")
+		count := increase("new_api_request_cache_hit_ratio_count", "")
+		return "100*histogram_quantile(" + quantile + ",sum by (" + histogramGroup + ")(increase(new_api_request_cache_hit_ratio_bucket{" + selector + "}[" + duration + "]))) and (" + count + " > 0)", "percent"
 	case "network_receive_bytes_per_second", "network_transmit_bytes_per_second", "network_receive_bytes", "network_transmit_bytes":
 		direction := "receive"
 		if strings.Contains(metric, "transmit") {
@@ -303,7 +326,50 @@ func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWin
 	return "", ""
 }
 
-func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *model.DashboardQueryResult {
+func isRequestCacheHitMetric(metric string) bool {
+	return metric == "monitor_cache_hit_p95_percent" || metric == "monitor_cache_hit_p99_percent"
+}
+
+// Histograms cannot recover request ratios from older marginal token counters.
+// Keep observed values, but disclose every participating legacy/restarted
+// instance or dropped-sample window instead of calling that a complete total.
+func dashboardCacheHitCoverageExpression(target model.DashboardTarget, window int64) string {
+	duration := strconv.FormatInt(max(int64(1), window), 10) + "s"
+	selector := dashboardMonitoringSelector(target.Filters, false)
+	collectorSelector := dashboardMonitoringSelector(model.DashboardFilters{Nodes: target.Filters.Nodes}, false)
+	tokens := "new_api_request_tokens_count{" + selector + `,kind="input"}`
+	// A new label may first be scraped with count=1 and then stay quiet. Its
+	// increase is zero; without an earlier baseline the first request is unknown.
+	baselineMissing := "((last_over_time(" + tokens + "[" + duration + "]) > 0) unless last_over_time(" + tokens + "[20s] offset " + duration + "))"
+	participants := "((increase(" + tokens + "[" + duration + "]) > 0) or " + baselineMissing + ")"
+	cutoff := "(time()-" + strconv.FormatInt(max(int64(1), window), 10) + ")"
+	started := "max_over_time(new_api_request_cache_hit_collector_started_seconds{" + collectorSelector + "}[" + duration + "])"
+	ready := "((" + started + " > 0) <= " + cutoff + ")"
+	missing := "((" + participants + " unless on(job,instance,node,slot) " + ready + ") or " + baselineMissing + ")"
+	dropped := "(" + participants + " and on(job,instance,node,slot) (max_over_time(new_api_request_cache_hit_last_drop_seconds{" + collectorSelector + "}[" + duration + "]) >= " + cutoff + "))"
+	aggregate := "count"
+	if target.GroupBy != "" {
+		aggregate += " by (" + target.GroupBy + ")"
+	}
+	return aggregate + "(" + missing + " or " + dropped + ") > 0"
+}
+
+type dashboardMonitoringTarget struct {
+	target   model.DashboardTarget
+	coverage model.DashboardCoverage
+	batch    int
+}
+type dashboardMonitoringRead struct {
+	instant     bool
+	fine        bool
+	history     bool
+	snapshot    [3]int64
+	expressions []string
+	series      []prometheusQuerySeries
+	err         error
+}
+
+func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, progress ...func(*model.DashboardQueryResult)) *model.DashboardQueryResult {
 	result := &model.DashboardQueryResult{From: query.From, To: query.To, Series: []model.DashboardSeries{}, Coverage: []model.DashboardCoverage{}}
 	base, configured := dashboardMonitoringSource()
 	// Bound range batches so one costly expression cannot discard every chart.
@@ -311,22 +377,8 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *
 	seconds := (query.To - query.From + 999) / 1000
 	pointsPerSeries := max(int64(60), int64(12000/max(1, len(query.Queries))))
 	step := max(int64(5), (query.IntervalMS+999)/1000, (seconds+pointsPerSeries-1)/pointsPerSeries)
-	type pendingTarget struct {
-		target   model.DashboardTarget
-		coverage model.DashboardCoverage
-		batch    int
-	}
-	type readResult struct {
-		instant     bool
-		fine        bool
-		history     bool
-		snapshot    [3]int64
-		expressions []string
-		series      []prometheusQuerySeries
-		err         error
-	}
-	pending := map[string]pendingTarget{}
-	reads := []readResult{{instant: true}}
+	pending := map[string]dashboardMonitoringTarget{}
+	reads := []dashboardMonitoringRead{{instant: true}}
 	rangeBatch := 0
 	fineBatches := 0
 	historical := seconds > 24*3600 && query.CalendarDayTimezone == ""
@@ -340,6 +392,9 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *
 		}
 		expression, unit := dashboardMonitoringExpression(target, window, max(int64(20), step))
 		coverage := model.DashboardCoverage{RefID: target.RefID, Metric: target.Metric, Source: "prometheus", Status: "ok", Reason: "prometheus_sampled", EffectiveIntervalMS: step * 1000, Unit: unit}
+		if isRequestCacheHitMetric(target.Metric) {
+			coverage.Reason = "monitoring_cache_hit_distribution"
+		}
 		fine := !target.Instant && target.Metric == "monitor_active_requests"
 		currentValue := target.Metric == "monitor_active_requests" || target.Metric == "monitor_requests_rate" || target.Metric == "monitor_upstream_attempts_rate" || target.Metric == "monitor_tasks_rate" || target.Metric == "monitor_collector_up" || strings.HasPrefix(target.Metric, "monitor_process_") || strings.HasPrefix(target.Metric, "monitor_container_") || strings.HasSuffix(target.Metric, "_per_second")
 		history := historical && !fine && (!target.Instant || !currentValue)
@@ -362,14 +417,14 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *
 		batch := 0
 		if fine {
 			batch = len(reads)
-			reads = append(reads, readResult{fine: true})
+			reads = append(reads, dashboardMonitoringRead{fine: true})
 			fineBatches++
 		} else if history && target.Instant {
 			batch = len(reads)
-			reads = append(reads, readResult{instant: true, history: true})
+			reads = append(reads, dashboardMonitoringRead{instant: true, history: true})
 		} else if history && strings.Contains(expression, "histogram_quantile(") {
 			batch = len(reads)
-			reads = append(reads, readResult{history: true})
+			reads = append(reads, dashboardMonitoringRead{history: true})
 		} else if !target.Instant {
 			batchSize := 8
 			if history {
@@ -377,12 +432,16 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *
 			}
 			if rangeBatch == 0 || len(reads[rangeBatch].expressions) >= batchSize {
 				rangeBatch = len(reads)
-				reads = append(reads, readResult{history: history})
+				reads = append(reads, dashboardMonitoringRead{history: history})
 			}
 			batch = rangeBatch
 		}
-		pending[key] = pendingTarget{target, coverage, batch}
+		pending[key] = dashboardMonitoringTarget{target, coverage, batch}
 		expression = fmt.Sprintf(`label_replace((%s),"dashboard_ref","%s","__name__",".*")`, expression, key)
+		if isRequestCacheHitMetric(target.Metric) {
+			incomplete := dashboardCacheHitCoverageExpression(target, window)
+			expression += fmt.Sprintf(` or label_replace(label_replace((%s),"cache_hit_coverage","partial","__name__",".*"),"dashboard_ref","%s","__name__",".*")`, incomplete, key)
+		}
 		if fine {
 			// An instant subquery retains the simultaneous sum at each sampled
 			// timestamp without query_range's 11,000 evaluation-point limit.
@@ -397,12 +456,15 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *
 		}
 	}
 	close(jobs)
+	jobCount := len(jobs)
+	completed := make(chan int, jobCount)
 	var workers sync.WaitGroup
 	for range min(2, len(jobs)) {
 		workers.Go(func() {
 			for batch := range jobs {
 				if err := ctx.Err(); err != nil {
 					reads[batch].err = err
+					completed <- batch
 					continue
 				}
 				start, interval := (query.From/(step*1000))*step, step
@@ -420,6 +482,7 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *
 					reads[batch].series, reads[batch].err = queryPrometheus(ctx, base, expression, start, (query.To-1)/1000, interval, pointLimit)
 				}
 				if !reads[batch].fine || reads[batch].err != nil {
+					completed <- batch
 					continue
 				}
 				rows := reads[batch].series
@@ -430,6 +493,7 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *
 				}
 				if gridCount*int64(len(rows)) > int64(pointLimit) {
 					reads[batch].series, reads[batch].err = nil, model.ErrDashboardQueryLimit
+					completed <- batch
 					continue
 				}
 				budget := 8000 / max(1, fineBatches*len(rows))
@@ -466,10 +530,37 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *
 					}
 					rows[i].Metric, rows[i].Values = labels, nil
 				}
+				completed <- batch
 			}
 		})
 	}
+	for range jobCount {
+		batch := <-completed
+		if len(progress) == 0 || ctx.Err() != nil {
+			continue
+		}
+		finished := make([]dashboardMonitoringRead, len(reads))
+		finished[batch] = reads[batch]
+		targets := map[string]dashboardMonitoringTarget{}
+		for key, item := range pending {
+			if item.batch == batch {
+				targets[key] = item
+			}
+		}
+		progress[0](renderDashboardMonitoring(ctx, query, step, targets, finished))
+	}
 	workers.Wait()
+	complete := renderDashboardMonitoring(ctx, query, step, pending, reads)
+	result.Series = append(result.Series, complete.Series...)
+	result.Coverage = append(result.Coverage, complete.Coverage...)
+	return result
+}
+
+// Every partial publication and the final snapshot share the same conversion.
+// The original complete query fixes sampling windows before any work is started.
+func renderDashboardMonitoring(ctx context.Context, query model.DashboardQuery, step int64, pending map[string]dashboardMonitoringTarget, reads []dashboardMonitoringRead) *model.DashboardQueryResult {
+	result := &model.DashboardQueryResult{From: query.From, To: query.To, Series: []model.DashboardSeries{}, Coverage: []model.DashboardCoverage{}}
+	seconds := (query.To - query.From + 999) / 1000
 	// Dense selections retain each display bucket's extrema and missing-data
 	// breaks. This does not change any rate, mean, or percentile calculation.
 	rangeSeries := 0
@@ -479,6 +570,9 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *
 			continue
 		}
 		for _, row := range read.series {
+			if row.Metric["cache_hit_coverage"] != "" {
+				continue
+			}
 			if item, ok := pending[row.Metric["dashboard_ref"]]; ok && item.batch == batch {
 				if read.fine {
 					fineSeries++
@@ -503,6 +597,7 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *
 	displayStep := step * max(int64(1), (maxSamples+int64(seriesBudget)-1)/int64(seriesBudget))
 	found := map[string]bool{}
 	limited := map[string]bool{}
+	incompleteCacheHit := map[string]bool{}
 	observed := map[string][2]int64{}
 	for batch, read := range reads {
 		if read.err != nil {
@@ -512,6 +607,20 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *
 			key := row.Metric["dashboard_ref"]
 			item, ok := pending[key]
 			if !ok || item.batch != batch {
+				continue
+			}
+			if isRequestCacheHitMetric(item.target.Metric) && row.Metric["cache_hit_coverage"] == "partial" {
+				values := row.Values
+				if read.instant {
+					values = [][]common.RawMessage{row.Value}
+				}
+				for _, pair := range values {
+					ts, value, valid := prometheusSample(pair, false)
+					if valid && value > 0 && ts*1000 >= query.From && ts*1000 < query.To {
+						incompleteCacheHit[key] = true
+						break
+					}
+				}
 				continue
 			}
 			series := model.DashboardSeries{RefID: item.target.RefID, Metric: item.target.Metric, Labels: map[string]string{}, Points: []model.DashboardPoint{}}
@@ -589,7 +698,11 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *
 			if len(series.Points) > 0 && found[key] {
 				if !read.instant && len(series.Points) > seriesBudget {
 					var err error
-					series.Points, err = dashboardMonitoringShape(ctx, series.Points, seriesBudget)
+					if item.target.Metric == "monitor_success_rate" {
+						series.Points, err = dashboardSuccessRateShape(ctx, series.Points, seriesBudget)
+					} else {
+						series.Points, err = dashboardMonitoringShape(ctx, series.Points, seriesBudget)
+					}
 					if err != nil {
 						limited[key] = true
 						continue
@@ -643,9 +756,39 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery) *
 		} else if !item.target.Instant && (bounds[0] > query.From+coverage.EffectiveIntervalMS*2 || bounds[1] < query.To-coverage.EffectiveIntervalMS*2) {
 			coverage.Status, coverage.Reason = "partial", "monitoring_partial_range"
 		}
+		if found[key] && !limited[key] && incompleteCacheHit[key] {
+			coverage.Status, coverage.Reason = "partial", "monitoring_cache_hit_partial"
+		}
 		result.Coverage = append(result.Coverage, coverage)
 	}
 	return result
+}
+
+// Keep hover targets on long, flat success-rate lines. The input is the
+// regular Prometheus grid including nulls. Reserve turns and gaps first,
+// then spend the remaining budget on measured points at a fixed cadence.
+func dashboardSuccessRateShape(ctx context.Context, points []model.DashboardPoint, budget int) ([]model.DashboardPoint, error) {
+	turns, err := dashboardMonitoringShape(ctx, points, budget)
+	if err != nil || len(turns) >= budget || len(points) <= budget {
+		return turns, err
+	}
+	spare := budget - len(turns)
+	stride := (len(points) - 1 + spare) / (spare + 1)
+	interval := (points[1].Ts - points[0].Ts) * int64(stride)
+	if interval <= 0 {
+		return turns, nil
+	}
+	result := make([]model.DashboardPoint, 0, budget)
+	for _, point := range points {
+		if len(turns) != 0 && turns[0].Ts == point.Ts {
+			result = append(result, point)
+			turns = turns[1:]
+		} else if spare > 0 && point.Value != nil && point.Ts%interval == 0 {
+			result = append(result, point)
+			spare--
+		}
+	}
+	return result, ctx.Err()
 }
 
 // Simplify only when necessary: retain turns and gap boundaries first, then

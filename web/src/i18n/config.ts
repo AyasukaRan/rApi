@@ -16,34 +16,58 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import i18n from 'i18next'
+import i18n, { type BackendModule } from 'i18next'
 import LanguageDetector from 'i18next-browser-languagedetector'
 import { initReactI18next } from 'react-i18next'
 
 import { convertDetectedLanguage } from './languages'
 import en from './locales/en.json'
-import fr from './locales/fr.json'
-import ja from './locales/ja.json'
-import ru from './locales/ru.json'
-import vi from './locales/vi.json'
-import zhTW from './locales/zh-TW.json'
-import zhCN from './locales/zh.json'
 
-export const resources = {
-  en,
-  zhCN,
-  fr,
-  ru,
-  ja,
-  vi,
-  zhTW,
-} as const
+const localeLoaders = {
+  en: () => Promise.resolve({ default: en }),
+  zhCN: () => import('./locales/zh.json'),
+  fr: () => import('./locales/fr.json'),
+  ru: () => import('./locales/ru.json'),
+  ja: () => import('./locales/ja.json'),
+  vi: () => import('./locales/vi.json'),
+  zhTW: () => import('./locales/zh-TW.json'),
+}
 
-i18n
+const localeBackend: BackendModule = {
+  type: 'backend',
+  init() {
+    // The bundled language files need no backend configuration.
+  },
+  async read(language, namespace, callback) {
+    if (
+      namespace !== 'translation' ||
+      !Object.hasOwn(localeLoaders, language)
+    ) {
+      callback(new Error('Unsupported interface language'), false)
+      return
+    }
+    const load = localeLoaders[language as keyof typeof localeLoaders]
+    let bundle: Awaited<ReturnType<typeof load>>
+    try {
+      bundle = await load()
+    } catch (error) {
+      // Keep a failed chunk retryable on the next language selection. The
+      // bundled English fallback lets this attempt finish without a retry wait.
+      callback(error instanceof Error ? error : new Error(String(error)), true)
+      return
+    }
+    callback(null, bundle.default.translation)
+  },
+}
+
+export const i18nReady = i18n
+  .use(localeBackend)
   .use(LanguageDetector)
   .use(initReactI18next)
   .init({
-    resources,
+    resources: { en },
+    partialBundledLanguages: true,
+    maxRetries: 0,
     fallbackLng: 'en',
     supportedLngs: ['en', 'zhCN', 'fr', 'ru', 'ja', 'vi', 'zhTW'],
     load: 'currentOnly',

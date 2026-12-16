@@ -357,6 +357,14 @@ func ApplySatelliteConfig(ctx context.Context, snapshot *SatelliteConfigSnapshot
 		if err := ReconcileSatelliteAccountingAnchors(tx, snapshot.Accounting); err != nil {
 			return err
 		}
+		if changed && common.AppComponent != common.ComponentAll {
+			// Every component must observe the same committed configuration revision.
+			for _, topic := range []string{SyncTopicOptions, SyncTopicChannels, SyncTopicAuthz, SyncTopicPlugins, SyncTopicOAuthProviders, SyncTopicModels, SyncTopicSubscriptionPlans} {
+				if err := bumpSyncTopic(tx, topic); err != nil {
+					return err
+				}
+			}
+		}
 		state = SatelliteReplicaState{ID: "primary", ConfigDigest: snapshot.Digest, LastSyncAt: common.GetTimestamp()}
 		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, DoUpdates: clause.AssignmentColumns([]string{"config_digest", "last_sync_at"})}).Create(&state).Error
 	})

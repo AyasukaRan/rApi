@@ -102,6 +102,12 @@ func SatelliteSync(c *gin.Context) {
 		c.Status(http.StatusBadRequest)
 		return
 	}
+	if common.AppComponent == common.ComponentTrace && request.Mode != "traces" ||
+		common.AppComponent == common.ComponentSync && (request.Mode == "traces" || request.Mode == "" ||
+			(os.Getenv("SYNC_LANE") != "" && os.Getenv("SYNC_LANE") != request.Mode)) {
+		c.Status(http.StatusBadRequest)
+		return
+	}
 	if request.Mode != "daily_quota" && (len(request.DailyQuota) > 0 || request.DailyQuotaReadyDay != 0 || request.DailyQuotaVersion != 0 || request.DailyQuotaLocalAdmission || request.DailyQuotaSnapshotRequested) {
 		c.Status(http.StatusBadRequest)
 		return
@@ -120,7 +126,7 @@ func SatelliteSync(c *gin.Context) {
 			return
 		}
 	case service.SatelliteSyncModeHeartbeat:
-		if request.Instance == nil || len(body) > 20<<10 || len(request.Events) != 0 || len(request.Accounting) != 0 || request.ConfigDigest != "" {
+		if request.Instance == nil || len(body) > 80<<10 || len(request.Events) != 0 || len(request.Accounting) != 0 || request.ConfigDigest != "" {
 			c.Status(http.StatusBadRequest)
 			return
 		}

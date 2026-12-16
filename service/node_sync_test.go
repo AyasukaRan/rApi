@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-redis/redis/v8"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -38,6 +39,234 @@ func useNodeSync(t *testing.T) *gorm.DB {
 	nodeSync = newNodeSyncRegistry()
 	t.Cleanup(func() { nodeSync, common.NodeName = previousRegistry, previousNodeName })
 	return database
+}
+
+func TestComponentAccountingAndWorkerShutdown(t *testing.T) {
+	previousComponent, previousAccounting := common.AppComponent, dailyQuotaAccounting.Load()
+	t.Cleanup(func() {
+		common.AppComponent = previousComponent
+		dailyQuotaAccounting.Store(previousAccounting)
+	})
+	t.Setenv("SYNC_LANE", "")
+	common.AppComponent = common.ComponentGateway
+	dailyQuotaAccounting.Store(false)
+	// Enabling request accounting must not depend on the independent worker.
+	StartDailyQuotaAccounting(context.Background())
+	assert.True(t, dailyQuotaAccounting.Load())
+	require.NoError(t, WaitComponentWorkers(context.Background()))
+
+	started, release := make(chan struct{}), make(chan struct{})
+	startComponentWorker(func() { close(started); <-release })
+	<-started
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, WaitComponentWorkers(ctx), context.Canceled)
+	close(release)
+	require.NoError(t, WaitComponentWorkers(context.Background()))
+
+	for _, tc := range []struct {
+		component, lane string
+		valid           bool
+	}{
+		{common.ComponentAll, "", true},
+		{common.ComponentSync, "config", true},
+		{common.ComponentSync, "daily_quota", true},
+		{common.ComponentSync, "archive", true},
+		{common.ComponentSync, "observations", true},
+		{common.ComponentSync, "traces", false},
+		{common.ComponentGateway, "config", false},
+		{common.ComponentAll, "logs", false},
+	} {
+		t.Run(tc.component+"/"+tc.lane, func(t *testing.T) {
+			common.AppComponent = tc.component
+			t.Setenv("SYNC_LANE", tc.lane)
+			if tc.valid {
+				require.NoError(t, ValidateComponentWorkers())
+			} else {
+				require.Error(t, ValidateComponentWorkers())
+			}
+		})
+	}
+}
+
+func TestComponentHeartbeatUsesGatewayAndIndependentLaneReports(t *testing.T) {
+	db := useNodeSync(t)
+	previousComponent := common.AppComponent
+	common.AppComponent = common.ComponentSync
+	t.Cleanup(func() { common.AppComponent = previousComponent })
+	t.Setenv("SATELLITE_NODE_ID", "split-us")
+	now := common.GetTimestamp()
+	for _, tc := range []struct {
+		key, node, component, lane string
+		started, seen              int64
+		progress                   SatelliteSyncProgress
+	}{
+		{"gateway-new", "split-us", common.ComponentGateway, "", now - 10, now, SatelliteSyncProgress{}},
+		{"gateway-old", "split-us", common.ComponentGateway, "", now - 100, now, SatelliteSyncProgress{}},
+		{"config", "split-us", common.ComponentSync, "config", now - 20, now, SatelliteSyncProgress{Config: SatelliteSyncLaneProgress{Digest: strings.Repeat("a", 64)}}},
+		{"logs-new", "split-us", common.ComponentSync, "logs", now - 10, now, SatelliteSyncProgress{Logs: SatelliteSyncLaneProgress{AcknowledgedCount: 42}}},
+		{"logs-old", "split-us", common.ComponentSync, "logs", now - 100, now, SatelliteSyncProgress{Logs: SatelliteSyncLaneProgress{AcknowledgedCount: 999}}},
+		{"trace", "split-us", common.ComponentTrace, "", now - 20, now, SatelliteSyncProgress{Traces: SatelliteSyncLaneProgress{LastAckCount: 7}}},
+		{"foreign", "other-node", common.ComponentSync, "logs", now - 1, now, SatelliteSyncProgress{Logs: SatelliteSyncLaneProgress{AcknowledgedCount: 888}}},
+		{"stale", "split-us", common.ComponentSync, "daily_quota", now - 200, now - 100, SatelliteSyncProgress{DailyQuota: &model.DailyQuotaInitializationProgress{TotalCount: 100}}},
+		{"jobs-stopped", "split-us", common.ComponentJobs, "", now - 50, now - 10, SatelliteSyncProgress{}},
+		{"jobs-retired", "split-us", common.ComponentJobs, "", now - 200, now - 20, SatelliteSyncProgress{}},
+	} {
+		info := SystemInstanceInfo{
+			SchemaVersion: 1,
+			Node:          common.NodeIdentity{Name: tc.node},
+			Component:     &SystemComponentIdentity{Name: tc.component, Lane: tc.lane, Instance: tc.key},
+			Runtime:       SystemInstanceRuntimeInfo{StartedAt: tc.started, Version: tc.key},
+			SatelliteSync: &tc.progress,
+		}
+		if strings.HasPrefix(tc.key, "jobs-") {
+			info.Component.State, info.Component.StateChangedAt = SystemComponentStopped, tc.seen
+			info.Component.ActiveRequests = common.GetPointer(int64(0))
+		}
+		if tc.key == "gateway-old" {
+			info.Component.State, info.Component.StateChangedAt = SystemComponentDraining, now-1
+			info.Component.ActiveRequests = common.GetPointer(int64(3))
+		}
+		require.NoError(t, model.UpsertSystemInstance(tc.key, info, tc.started, tc.seen))
+	}
+	info, err := currentSatelliteNodeInfo(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "gateway-new", info.Runtime.Version)
+	assert.Equal(t, "split-us", info.Node.Name)
+	assert.Nil(t, info.Component, "the peer receives the stable logical node identity")
+	assert.Equal(t, strings.Repeat("a", 64), info.SatelliteSync.Config.Digest)
+	assert.EqualValues(t, 42, info.SatelliteSync.Logs.AcknowledgedCount)
+	assert.Equal(t, 7, info.SatelliteSync.Traces.LastAckCount)
+	assert.Nil(t, info.SatelliteSync.DailyQuota)
+	components := map[string]SystemComponentSnapshot{}
+	for _, snapshot := range info.Components {
+		components[snapshot.Component.Instance] = snapshot
+	}
+	assert.Len(t, components, 8)
+	assert.Equal(t, SystemComponentDraining, components["gateway-old"].Component.State)
+	assert.EqualValues(t, 3, *components["gateway-old"].Component.ActiveRequests)
+	assert.Equal(t, now-100, components["stale"].LastSeenAt, "a fresh node report does not refresh a stale component")
+	assert.Equal(t, SystemComponentStopped, components["jobs-stopped"].Component.State)
+	assert.NotContains(t, components, "jobs-retired")
+	assert.NotContains(t, components, "foreign")
+	require.NoError(t, db.Where("node_name IN ?", []string{"gateway-new", "gateway-old"}).Delete(&model.SystemInstance{}).Error)
+	_, err = currentSatelliteNodeInfo(context.Background())
+	require.Error(t, err, "a healthy background worker cannot keep a missing gateway online")
+}
+
+func TestSystemComponentLifecycleTracksHTTPAndWebSocket(t *testing.T) {
+	database := useNodeSync(t)
+	previousComponent := common.AppComponent
+	systemComponentLifecycle.Lock()
+	previousState, previousChanged := systemComponentLifecycle.state, systemComponentLifecycle.changedAt
+	systemComponentLifecycle.state, systemComponentLifecycle.changedAt = SystemComponentStarting, common.GetTimestamp()
+	systemComponentLifecycle.Unlock()
+	common.AppComponent, common.NodeName = common.ComponentGateway, "component-lifecycle"
+	t.Setenv("SATELLITE_ROLE", "")
+	t.Setenv("SYNC_LANE", "")
+	t.Cleanup(func() {
+		common.AppComponent = previousComponent
+		systemComponentLifecycle.Lock()
+		systemComponentLifecycle.state, systemComponentLifecycle.changedAt = previousState, previousChanged
+		systemComponentLifecycle.Unlock()
+	})
+	readReport := func() SystemInstanceInfo {
+		t.Helper()
+		var rows []model.SystemInstance
+		require.NoError(t, database.Find(&rows).Error)
+		require.Len(t, rows, 1)
+		var info SystemInstanceInfo
+		require.NoError(t, common.UnmarshalJsonStr(rows[0].Info, &info))
+		require.NotNil(t, info.Component)
+		return info
+	}
+	require.NoError(t, ReportCurrentSystemInstance())
+	initial := readReport()
+	assert.Equal(t, SystemComponentStarting, initial.Component.State)
+	assert.EqualValues(t, 0, *initial.Component.ActiveRequests)
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce atomic.Bool
+	releaseHTTP := func() {
+		if releaseOnce.CompareAndSwap(false, true) {
+			close(release)
+		}
+	}
+	defer releaseHTTP()
+	server := httptest.NewServer(TrackSystemComponentRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/held":
+			close(entered)
+			<-release
+			_, _ = io.WriteString(w, "complete")
+		case "/ws":
+			conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer conn.Close()
+			_, _, _ = conn.ReadMessage()
+		default:
+			_, _ = fmt.Fprint(w, systemComponentRequests.Load())
+		}
+	})))
+	defer func() { releaseHTTP(); server.Close() }()
+	SetSystemComponentState(SystemComponentReady)
+	require.NoError(t, ReportCurrentSystemInstance())
+	ready := readReport()
+	assert.Equal(t, SystemComponentReady, ready.Component.State)
+	assert.Equal(t, initial.Component.Instance, ready.Component.Instance)
+	assert.Equal(t, common.Version, ready.Runtime.Version)
+	SetSystemComponentState(SystemComponentReady)
+	require.NoError(t, ReportCurrentSystemInstance())
+	assert.Equal(t, ready.Component.StateChangedAt, readReport().Component.StateChangedAt)
+
+	httpDone := make(chan error, 1)
+	go func() {
+		response, err := server.Client().Get(server.URL + "/held")
+		if err == nil {
+			_, err = io.Copy(io.Discard, response.Body)
+			_ = response.Body.Close()
+		}
+		httpDone <- err
+	}()
+	<-entered
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/ws", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	for _, path := range []string{"/internal/health", "/internal/metrics"} {
+		response, err := server.Client().Get(server.URL + path)
+		require.NoError(t, err)
+		body, err := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		require.NoError(t, err)
+		assert.Equal(t, "2", string(body), "health/metrics are excluded from active requests")
+	}
+	SetSystemComponentState(SystemComponentDraining)
+	require.NoError(t, ReportCurrentSystemInstance())
+	draining := readReport()
+	assert.Equal(t, SystemComponentDraining, draining.Component.State)
+	assert.EqualValues(t, 2, *draining.Component.ActiveRequests)
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, WaitSystemComponentRequests(canceled), context.Canceled)
+	releaseHTTP()
+	require.NoError(t, <-httpDone)
+	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	require.NoError(t, server.Config.Shutdown(ctx))
+	assert.EqualValues(t, 1, systemComponentRequests.Load(), "HTTP shutdown does not join a held WebSocket handler")
+	require.ErrorIs(t, WaitSystemComponentRequests(canceled), context.Canceled)
+	require.NoError(t, conn.Close())
+	require.NoError(t, WaitSystemComponentRequests(ctx))
+	SetSystemComponentState(SystemComponentStopped)
+	require.NoError(t, ReportCurrentSystemInstance())
+	stopped := readReport()
+	assert.Equal(t, SystemComponentStopped, stopped.Component.State)
+	assert.EqualValues(t, 0, *stopped.Component.ActiveRequests)
+	assert.Equal(t, initial.Component.Instance, stopped.Component.Instance)
+	require.ErrorIs(t, ReportCurrentSystemInstanceContext(canceled), context.Canceled)
+	assert.Equal(t, SystemComponentStopped, readReport().Component.State, "a failed heartbeat is not a new persisted status")
 }
 
 // storedSyncTopics is the id of the newest sync task of each topic.
@@ -452,6 +681,11 @@ func TestSatelliteInstanceHeartbeatPreservesIdentityAndNewestProcess(t *testing.
 	newer := *info
 	newer.Runtime.StartedAt, newer.Runtime.Version = now-50, "new"
 	newer.Resources.CPU.UsagePercent = 3
+	newer.Components = []SystemComponentSnapshot{
+		{Component: SystemComponentIdentity{Name: common.ComponentGateway, Instance: "gateway-new", State: SystemComponentReady, StateChangedAt: now - 50, ActiveRequests: common.GetPointer(int64(0))}, Runtime: newer.Runtime, Host: info.Host, LastSeenAt: now},
+		{Component: SystemComponentIdentity{Name: common.ComponentGateway, Instance: "gateway-old", State: SystemComponentDraining, StateChangedAt: now - 1, ActiveRequests: common.GetPointer(int64(3))}, Runtime: info.Runtime, Host: info.Host, LastSeenAt: now},
+		{Component: SystemComponentIdentity{Name: common.ComponentTrace, Instance: "trace-stale"}, Runtime: SystemInstanceRuntimeInfo{Version: "trace-old", StartedAt: now - 300}, Host: info.Host, LastSeenAt: now - 100},
+	}
 	require.NoError(t, RecordSatelliteSystemInstance(ctx, "test-us2", &newer, now+10))
 	require.NoError(t, RecordSatelliteSystemInstance(ctx, "test-us2", info, now+20))
 	stale := newer
@@ -464,6 +698,8 @@ func TestSatelliteInstanceHeartbeatPreservesIdentityAndNewestProcess(t *testing.
 	require.NoError(t, common.UnmarshalJsonStr(stored.Info, &received))
 	assert.Equal(t, "new", received.Runtime.Version)
 	assert.Equal(t, 3.0, received.Resources.CPU.UsagePercent)
+	assert.Equal(t, newer.Components, received.Components)
+	assert.Equal(t, now-100, received.Components[2].LastSeenAt, "receipt time never refreshes an individual component")
 	newer.SatelliteSync = &SatelliteSyncProgress{
 		UpdatedAt:  now,
 		Logs:       SatelliteSyncLaneProgress{AcknowledgedCount: 120, RatePerSecond: 2, BytesPerSecond: 4096, RateWindowSeconds: 60},
@@ -476,6 +712,38 @@ func TestSatelliteInstanceHeartbeatPreservesIdentityAndNewestProcess(t *testing.
 	require.NoError(t, common.UnmarshalJsonStr(stored.Info, &received))
 	assert.Equal(t, newer.SatelliteSync, received.SatelliteSync, "independent transfer and local-initialization progress survive heartbeat storage")
 	assert.Equal(t, newer.ConsumeLogging, received.ConsumeLogging, "local continuous collection evidence survives heartbeat storage and process restarts")
+
+	for _, tc := range []struct {
+		name   string
+		change func(*SystemComponentSnapshot)
+	}{
+		{"unknown component", func(s *SystemComponentSnapshot) { s.Component.Name = "unknown" }},
+		{"invalid lane", func(s *SystemComponentSnapshot) { s.Component.Lane = "logs" }},
+		{"unknown state", func(s *SystemComponentSnapshot) { s.Component.State = "updated" }},
+		{"invalid instance", func(s *SystemComponentSnapshot) { s.Component.Instance = "../credential" }},
+		{"negative active", func(s *SystemComponentSnapshot) { s.Component.ActiveRequests = common.GetPointer(int64(-1)) }},
+		{"stopped active", func(s *SystemComponentSnapshot) {
+			s.Component.State = SystemComponentStopped
+			s.Component.ActiveRequests = common.GetPointer(int64(1))
+		}},
+		{"future heartbeat", func(s *SystemComponentSnapshot) { s.LastSeenAt = now + 91 }},
+		{"invalid change time", func(s *SystemComponentSnapshot) { s.Component.StateChangedAt = s.Runtime.StartedAt - 1 }},
+		{"oversized version", func(s *SystemComponentSnapshot) { s.Runtime.Version = strings.Repeat("x", 257) }},
+		{"invalid host", func(s *SystemComponentSnapshot) { s.Host.Hostname = "host\nprivate" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invalid := newer
+			invalid.Components = []SystemComponentSnapshot{newer.Components[0]}
+			tc.change(&invalid.Components[0])
+			require.ErrorIs(t, RecordSatelliteSystemInstance(ctx, "test-us2", &invalid, now), ErrInvalidSatelliteInstance)
+		})
+	}
+	duplicate := newer
+	duplicate.Components = []SystemComponentSnapshot{newer.Components[0], newer.Components[0]}
+	require.ErrorIs(t, RecordSatelliteSystemInstance(ctx, "test-us2", &duplicate, now), ErrInvalidSatelliteInstance)
+	oversized := newer
+	oversized.Components = make([]SystemComponentSnapshot, 65)
+	require.ErrorIs(t, RecordSatelliteSystemInstance(ctx, "test-us2", &oversized, now), ErrInvalidSatelliteInstance)
 
 	for _, invalid := range []SystemInstanceInfo{
 		{SchemaVersion: 1, Node: common.NodeIdentity{Name: "home"}, Role: info.Role, Runtime: info.Runtime},
@@ -1101,4 +1369,191 @@ func TestSatelliteTraceDeliveryAdvancesLargeNormalEvents(t *testing.T) {
 			assert.Equal(t, []int64{event.ID}, <-captured)
 		}
 	}
+}
+
+func TestSatelliteTraceInboxRequiresDurableReceipt(t *testing.T) {
+	database := useNodeSync(t)
+	require.NoError(t, model.MigrateSatelliteLogSync())
+	require.NoError(t, database.AutoMigrate(&model.RequestTrace{}))
+	satelliteProgressMu.Lock()
+	previousProgress := satelliteProgress
+	satelliteProgress = SatelliteSyncProgress{}
+	satelliteProgressMu.Unlock()
+	t.Cleanup(func() {
+		model.SetSatelliteTraceWireCapability("")
+		satelliteProgressMu.Lock()
+		satelliteProgress = previousProgress
+		satelliteProgressMu.Unlock()
+		require.NoError(t, database.Migrator().DropTable(&model.SatelliteLogOutbox{}, &model.SatelliteLogReceipt{}, &model.RequestTrace{}))
+	})
+
+	secret := strings.Repeat("s", 32)
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	t.Setenv("SATELLITE_NODE_ID", "test-us2")
+	t.Setenv("SATELLITE_SYNC_SECRET", secret)
+	t.Setenv("SATELLITE_TRACE_INBOX_ENABLED", "true")
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("trace inbox requests must never use the primary transport")
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	t.Cleanup(primary.Close)
+	t.Setenv("SATELLITE_SYNC_URL", primary.URL)
+	body := strings.Repeat("text", 300<<10)
+	events := []model.SatelliteLogOutbox{
+		{Kind: "log", SourceID: "1", Payload: `{"id":1}`},
+		{Kind: "trace", SourceID: "2", Priority: -1, Payload: `{"body":"` + body + `"}`},
+		{Kind: "trace", SourceID: "3", Priority: 1, Payload: `{"body":"` + body + `"}`},
+	}
+	require.NoError(t, database.Create(&events).Error)
+	for _, endpoint := range []string{"", primary.URL + "/"} {
+		t.Setenv("SATELLITE_TRACE_SYNC_URL", endpoint)
+		_, err := syncSatelliteMode(t.Context(), SatelliteSyncModeTraces, true, nil)
+		require.ErrorContains(t, err, "dedicated trace endpoint")
+	}
+
+	model.SetSatelliteTraceWireCapability(model.SatelliteTraceWireEncoding)
+	for _, test := range []struct {
+		name   string
+		accept bool
+	}{
+		{"wrong digest", false},
+		{"wrong purpose", false},
+		{"replayed nonce", false},
+		{"unsupported version", false},
+		{"inbox full", false},
+		{"stored", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			inbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				wire, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				stamp, nonce := r.Header.Get("X-Satellite-Time"), r.Header.Get("X-Satellite-Nonce")
+				assert.Equal(t, SatelliteSyncPath, r.URL.Path)
+				assert.Equal(t, "1", r.Header.Get("X-Satellite-Inbox"))
+				assert.Equal(t, "gzip", r.Header.Get("Content-Encoding"))
+				assert.Equal(t, SatelliteSyncSignature(secret, "trace-admission", "test-us2", stamp, nonce, nil), r.Header.Get("X-Satellite-Authorization"))
+				assert.Equal(t, SatelliteSyncSignature(secret, "trace-gzip", "test-us2", stamp, nonce, wire), r.Header.Get("X-Satellite-Signature"))
+				decoded, err := DecodeSatelliteSyncBody(wire, "gzip")
+				assert.NoError(t, err)
+				var request SatelliteSyncRequest
+				assert.NoError(t, common.Unmarshal(decoded, &request))
+				assert.Equal(t, SatelliteSyncModeTraces, request.Mode)
+				if assert.Len(t, request.Events, 2) {
+					assert.Equal(t, events[2].ID, request.Events[0].ID)
+					assert.Equal(t, events[1].ID, request.Events[1].ID)
+					for _, event := range request.Events {
+						var trace struct {
+							Body string `json:"body"`
+						}
+						assert.NoError(t, common.Unmarshal(event.Payload, &trace))
+						assert.True(t, trace.Body == body, "receipt must cover complete inline bodies")
+					}
+				}
+				version, purpose := 1, "trace-receipt"
+				digest := fmt.Sprintf("%x", common.Sha256Raw(wire))
+				switch test.name {
+				case "wrong digest":
+					digest = fmt.Sprintf("%x", common.Sha256Raw(decoded))
+				case "wrong purpose":
+					purpose = "response"
+				case "replayed nonce":
+					nonce = strings.Repeat("1", 48)
+				case "unsupported version":
+					version = 2
+				case "inbox full":
+					w.WriteHeader(http.StatusInsufficientStorage)
+					return
+				}
+				receipt, err := common.Marshal(map[string]any{"version": version, "stored_sha256": digest})
+				assert.NoError(t, err)
+				w.Header().Set("X-Satellite-Signature", SatelliteSyncSignature(secret, purpose, "test-us2", stamp, nonce, receipt))
+				_, _ = w.Write(receipt)
+			}))
+			t.Cleanup(inbox.Close)
+			t.Setenv("SATELLITE_TRACE_SYNC_URL", inbox.URL)
+			count, err := syncSatelliteMode(t.Context(), SatelliteSyncModeTraces, true, nil)
+			expected := []int64{events[0].ID}
+			if test.accept {
+				require.NoError(t, err)
+				assert.Equal(t, 2, count)
+			} else {
+				require.Error(t, err)
+				assert.Zero(t, count)
+				expected = append(expected, events[1].ID, events[2].ID)
+			}
+			var remaining []int64
+			require.NoError(t, database.Model(&model.SatelliteLogOutbox{}).Order("id").Pluck("id", &remaining).Error)
+			assert.Equal(t, expected, remaining)
+		})
+	}
+}
+
+// A late WAN receipt must neither hold up the next request nor acknowledge it.
+// Cancel with one outstanding batch, as happens on a drained node replacement.
+func TestSatelliteTraceUploadsContinueWhileAwaitingReceipt(t *testing.T) {
+	database := useNodeSync(t)
+	require.NoError(t, model.MigrateSatelliteLogSync())
+	require.NoError(t, database.AutoMigrate(&model.RequestTrace{}))
+	satelliteProgressMu.Lock()
+	previous := satelliteProgress
+	satelliteProgress = SatelliteSyncProgress{}
+	satelliteProgressMu.Unlock()
+	t.Cleanup(func() {
+		satelliteProgressMu.Lock()
+		satelliteProgress = previous
+		satelliteProgressMu.Unlock()
+		require.NoError(t, database.Migrator().DropTable(&model.SatelliteLogOutbox{}, &model.SatelliteLogReceipt{}, &model.RequestTrace{}))
+	})
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	t.Setenv("SATELLITE_NODE_ID", "test-us2")
+	t.Setenv("SATELLITE_SYNC_SECRET", strings.Repeat("s", 32))
+	t.Setenv("SATELLITE_TRACE_INBOX_ENABLED", "true")
+	t.Setenv("SATELLITE_SYNC_URL", "https://primary.invalid")
+	payload := `{"body":"` + strings.Repeat("a", 5<<20) + `"}`
+	events := []model.SatelliteLogOutbox{
+		{Kind: "trace", SourceID: "1", Priority: -1, Payload: payload},
+		{Kind: "trace", SourceID: "2", Priority: -1, Payload: payload},
+	}
+	for i := range 65 {
+		events = append(events, model.SatelliteLogOutbox{Kind: "log", SourceID: fmt.Sprint(i + 1), Payload: `{}`})
+	}
+	require.NoError(t, database.Create(&events).Error)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	observed := make(chan int64, 6)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+		body, err := DecodeSatelliteSyncBody(raw, "gzip")
+		if !assert.NoError(t, err) {
+			return
+		}
+		var batch SatelliteSyncRequest
+		if !assert.NoError(t, common.Unmarshal(body, &batch)) || !assert.Len(t, batch.Events, 1) {
+			return
+		}
+		observed <- batch.Events[0].ID
+		<-ctx.Done()
+	}))
+	defer receiver.Close()
+	t.Setenv("SATELLITE_TRACE_SYNC_URL", receiver.URL)
+	done := make(chan struct{})
+	go func() { defer close(done); runSatelliteSyncWorker(ctx, SatelliteSyncModeTraces) }()
+	defer func() { cancel(); <-done }()
+	var ids []int64
+	for range 2 {
+		select {
+		case id := <-observed:
+			ids = append(ids, id)
+		case <-ctx.Done():
+			t.Fatal("sender stalled behind unconfirmed transfer or log backlog")
+		}
+	}
+	cancel()
+	<-done
+	assert.ElementsMatch(t, []int64{events[0].ID, events[1].ID}, ids)
+	var remaining int64
+	require.NoError(t, database.Model(&model.SatelliteLogOutbox{}).Count(&remaining).Error)
+	assert.EqualValues(t, len(events), remaining)
 }

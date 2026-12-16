@@ -371,6 +371,7 @@ type RelayInfo struct {
 	PerformanceOutputTokens      int64
 	PerformanceBusinessRejection bool
 	PerformanceTokenUsage        PerformanceTokenUsage
+	PerformanceCacheHitValid     bool // Original input/cache fields were valid before monitoring normalization.
 
 	// convOptions caches the converter settings snapshot (see ConvOptions).
 	convOptions *convmeta.Options

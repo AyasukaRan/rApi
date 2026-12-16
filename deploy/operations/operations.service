@@ -1,0 +1,29 @@
+[Unit]
+Description=new-api independent release operations
+After=local-fs.target docker.service
+ConditionPathExists=/var/lib/new-api-independent-operations/manifest.json
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /var/lib/new-api-independent-operations/code/deploy/operations/server.py --manifest /var/lib/new-api-independent-operations/manifest.json --state-dir /var/lib/new-api-independent-operations/state --socket /var/lib/new-api-independent-operations/run/operations.sock --allow-uid 0
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+# The fixed Home adapter uses Docker's local socket and private readiness HTTP.
+# The service itself still listens only on its owner-only Unix socket.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CPUQuota=50%
+Nice=10
+IOSchedulingClass=idle
+IOWeight=10
+MemoryMax=256M
+TasksMax=64
+# A service update must wait for the current fixed operator, never terminate a
+# deployment midway through switching/draining.
+KillMode=process
+TimeoutStopSec=infinity
+
+[Install]
+WantedBy=multi-user.target

@@ -40,12 +40,20 @@ func queueAcknowledgedSatelliteLogCleanup(tx *gorm.DB, rows []SatelliteLogOutbox
 	return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&receipts).Error
 }
 
-// CleanupAcknowledgedSatelliteLogs removes local copies only after their ACK.
+// CleanupAcknowledgedSatelliteLogs removes local copies only after their ACK
+// and the node's configured consume-log retention period.
 // The caller keeps the cursor so protected recovery/failure rows cannot starve
 // later successes. Each call examines at most 128 receipts; empty cursor wraps.
 func CleanupAcknowledgedSatelliteLogs(ctx context.Context, afterSourceID string) (nextSourceID string, deleted int, err error) {
 	if !common.IsSatellite() {
 		return "", 0, nil
+	}
+	retentionHours := 0
+	if common.GetEnvOrDefaultString("SATELLITE_CONSUME_LOG_RETENTION_HOURS", "") != "" {
+		retentionHours = common.GetEnvOrDefault("SATELLITE_CONSUME_LOG_RETENTION_HOURS", -1)
+	}
+	if retentionHours < 0 || retentionHours > 365*24 {
+		return afterSourceID, 0, errors.New("invalid satellite consume log retention hours")
 	}
 	node := common.SatelliteNodeID()
 	if LOG_DB == nil || !validSatelliteNodeID(node) || common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
@@ -84,6 +92,7 @@ func CleanupAcknowledgedSatelliteLogs(ctx context.Context, afterSourceID string)
 	}
 	now := time.Now().Unix()
 	day := DailyQuotaDay(now)
+	consumeCutoff := now - int64(retentionHours)*3600
 	protected := make(map[int]bool, len(rows))
 	oldNonSuccessIDs := make([]int, 0, len(rows))
 	for _, row := range rows {
@@ -94,7 +103,8 @@ func CleanupAcknowledgedSatelliteLogs(ctx context.Context, afterSourceID string)
 		// Failed HTTP 200 streams also feed trace priority classification. Keep
 		// all non-success records for a day so delayed trace writers can use them.
 		nonSuccess := row.Type != LogTypeConsume || row.Result != "success"
-		protected[row.Id] = recovery || nonSuccess && row.CreatedAt > now-86400
+		retainedConsume := retentionHours > 0 && row.Type == LogTypeConsume && row.CreatedAt > consumeCutoff
+		protected[row.Id] = recovery || retainedConsume || nonSuccess && row.CreatedAt > now-86400
 		if nonSuccess && row.CreatedAt <= now-86400 {
 			oldNonSuccessIDs = append(oldNonSuccessIDs, row.Id)
 		}
@@ -131,6 +141,10 @@ func CleanupAcknowledgedSatelliteLogs(ctx context.Context, afterSourceID string)
 		pending := tx.Model(&SatelliteLogOutbox{}).Select("1").Where("kind = ? AND source_id IN (?)", "log", sources)
 		deletion := tx.Where("id IN ?", eligibleIDs).Where("EXISTS (?)", sources).Where("NOT EXISTS (?)", pending).
 			Where("NOT (user_id > 0 AND type IN ? AND COALESCE(daily_quota_recorded, ?) = ? AND (COALESCE(daily_quota_started_at, 0) > 0 OR (created_at >= ? AND quota <> 0)))", []int{LogTypeConsume, LogTypeRefund}, false, false, day)
+		if retentionHours > 0 {
+			// The row may have changed since selection; ACK alone cannot bypass retention.
+			deletion = deletion.Where("(type <> ? OR created_at <= ?)", LogTypeConsume, consumeCutoff)
+		}
 		if len(oldNonSuccessIDs) > 0 {
 			pendingTraces := tx.Model(&SatelliteLogOutbox{}).Select("1").Where("kind IN ?", []string{"trace", "trace_chunk"})
 			deletion = deletion.Where("(id NOT IN ? OR NOT EXISTS (?))", oldNonSuccessIDs, pendingTraces)

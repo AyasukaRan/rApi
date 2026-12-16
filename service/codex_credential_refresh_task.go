@@ -32,41 +32,58 @@ func shouldAutoRefreshCodexChannelStatus(status int) bool {
 }
 
 func StartCodexCredentialAutoRefreshTask() {
+	StartCodexCredentialAutoRefreshTaskContext(context.Background())
+}
+
+func StartCodexCredentialAutoRefreshTaskContext(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	codexCredentialRefreshOnce.Do(func() {
-		if !common.IsMasterNode {
+		if !common.IsMasterNode || !common.ComponentEnabled(common.ComponentJobs) {
 			return
 		}
 
+		componentWorkers.Add(1)
 		gopool.Go(func() {
+			defer componentWorkers.Done()
 			logger.LogInfo(context.Background(), common.LogText("codex credential auto-refresh task started: tick=%s threshold=%s", codexCredentialRefreshTickInterval, codexCredentialRefreshThreshold))
 
 			ticker := time.NewTicker(codexCredentialRefreshTickInterval)
 			defer ticker.Stop()
 
-			runCodexCredentialAutoRefreshOnce()
-			for range ticker.C {
-				runCodexCredentialAutoRefreshOnce()
+			runCodexCredentialAutoRefreshOnceContext(ctx)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					runCodexCredentialAutoRefreshOnceContext(ctx)
+				}
 			}
 		})
 	})
 }
 
 func runCodexCredentialAutoRefreshOnce() {
+	runCodexCredentialAutoRefreshOnceContext(context.Background())
+}
+
+func runCodexCredentialAutoRefreshOnceContext(ctx context.Context) {
 	if !codexCredentialRefreshRunning.CompareAndSwap(false, true) {
 		return
 	}
 	defer codexCredentialRefreshRunning.Store(false)
 
-	ctx := context.Background()
 	now := time.Now()
 
 	var refreshed int
 	var scanned int
 
 	offset := 0
-	for {
+	for ctx.Err() == nil {
 		var channels []*model.Channel
-		err := model.DB.
+		err := model.DB.WithContext(ctx).
 			Select("id", "name", "key", "status", "channel_info").
 			Where("type = ? AND (status = ? OR status = ?)",
 				constant.ChannelTypeCodex,
@@ -87,6 +104,9 @@ func runCodexCredentialAutoRefreshOnce() {
 		offset += codexCredentialRefreshBatchSize
 
 		for _, ch := range channels {
+			if ctx.Err() != nil {
+				break
+			}
 			if ch == nil {
 				continue
 			}
@@ -116,7 +136,7 @@ func runCodexCredentialAutoRefreshOnce() {
 				continue
 			}
 
-			refreshCtx, cancel := context.WithTimeout(ctx, codexCredentialRefreshTimeout)
+			refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), codexCredentialRefreshTimeout)
 			newKey, _, err := RefreshCodexChannelCredential(refreshCtx, ch.Id, CodexCredentialRefreshOptions{ResetCaches: false})
 			cancel()
 			if err != nil {

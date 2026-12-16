@@ -1,0 +1,56 @@
+services:
+  web:
+    image: ${LAB_WEB_IMAGE:-${LAB_NGINX_IMAGE:?prepare lab.env}}
+    user: "101:101"
+    profiles: [split]
+    restart: "no"
+    networks: [lab]
+    cpus: 0.25
+    mem_limit: 128m
+    memswap_limit: 128m
+    pids_limit: 64
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    labels: {io.new-api.experiment: component-split-120}
+    tmpfs: ["/tmp:size=16m,mode=1777", "/var/cache/nginx:size=16m,uid=101,gid=101,mode=0700"]
+    entrypoint: [nginx, -g, "daemon off;"]
+    volumes:
+      - ./web.conf:/etc/nginx/nginx.conf:ro
+      - ${LAB_ROOT:?prepare lab.env}/artifacts/web:/srv:ro
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:3000/__web/version.json]
+      interval: 5s
+      timeout: 2s
+      retries: 12
+    logging:
+      driver: json-file
+      options: {max-size: 5m, max-file: "2"}
+
+  edge:
+    image: ${LAB_EDGE_IMAGE:-${LAB_NGINX_IMAGE:?prepare lab.env}}
+    user: "101:101"
+    profiles: [split]
+    restart: "no"
+    networks: [lab]
+    cpus: 0.5
+    mem_limit: 128m
+    memswap_limit: 128m
+    pids_limit: 64
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    labels: {io.new-api.experiment: component-split-120}
+    tmpfs: ["/tmp:size=16m,mode=1777", "/var/cache/nginx:size=16m,uid=101,gid=101,mode=0700"]
+    entrypoint: [nginx, -g, "daemon off;"]
+    stop_signal: SIGQUIT
+    stop_grace_period: 10m
+    volumes:
+      - ${LAB_ROOT:?prepare lab.env}/edge/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      gateway: {condition: service_healthy}
+      management: {condition: service_healthy}
+      web: {condition: service_healthy}
+    logging:
+      driver: json-file
+      options: {max-size: 5m, max-file: "2"}

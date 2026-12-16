@@ -1,0 +1,23 @@
+[Unit]
+Description=new-api isolated release operations
+After=local-fs.target
+ConditionPathExists=/data/new-api-component-split/operations/manifest.json
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /data/new-api-component-split/operations/code/deploy/operations/server.py --manifest /data/new-api-component-split/operations/manifest.json --state-dir /data/new-api-component-split/operations/state --socket /run/new-api-component-split-operations/control.sock --allow-uid 0
+Restart=on-failure
+RestartSec=5s
+RuntimeDirectory=new-api-component-split-operations
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX
+CPUQuota=50%
+MemoryMax=256M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

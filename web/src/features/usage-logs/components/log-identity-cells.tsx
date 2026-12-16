@@ -91,7 +91,7 @@ export function LogNodeBadge(props: {
         <StatusBadge
           type='text'
           icon={Server}
-          variant={node === 'ran-us2' ? 'blue' : 'neutral'}
+          variant='neutral'
           label={label}
           copyable={false}
           title={undefined}

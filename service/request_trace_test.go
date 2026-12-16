@@ -3,11 +3,13 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +28,262 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestTraceHandoffDurableReplay(t *testing.T) {
+	_, logDB := taskSettlementDatabase(t)
+	require.NoError(t, model.MigrateRequestTraces())
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	require.NoError(t, model.MigrateSatelliteLogSync())
+	t.Cleanup(func() {
+		require.NoError(t, logDB.Migrator().DropTable(&model.RequestTrace{}, &model.RequestTracePayloadChunk{}, &model.SatelliteLogOutbox{}))
+	})
+	previousComponent, previousNode := common.AppComponent, common.NodeName
+	previousUpload := putTraceHandoffObject
+	common.AppComponent, common.NodeName = common.ComponentGateway, "trace-test"
+	t.Cleanup(func() {
+		common.AppComponent, common.NodeName, putTraceHandoffObject = previousComponent, previousNode, previousUpload
+	})
+	for _, role := range []string{"primary", "satellite"} {
+		t.Run(role, func(t *testing.T) {
+			t.Setenv("SATELLITE_ROLE", role)
+			directory := t.TempDir()
+			t.Setenv("TRACE_HANDOFF_DIR", directory)
+			require.NoError(t, InitTraceHandoff())
+			secret := "sk-handoff-private-value"
+			body := `{"model":"model-a","messages":[{"role":"user","content":"` + strings.Repeat("history ", 6000) + secret + `"}],"note":"\u0073k-handoff-private-value"}`
+			source := &observedTraceReader{ReadCloser: io.NopCloser(strings.NewReader(body))}
+			media := []byte{'P', 'N', 'G', 0, 1, 2, 3}
+			object := newTraceObjectBuffer(1024)
+			object.Write(media)
+			client := "fixture-client"
+			traceID := "handoff-" + role
+			userID := 41
+			if role == "satellite" {
+				userID = 42
+			}
+			job := traceWriteJob{userID: userID, secrets: []string{secret}, legs: []*traceLeg{
+				{record: &model.RequestTrace{TraceId: traceID, Seq: 0, CreatedAt: time.Now().Unix(), Direction: model.TraceDirectionClientRequest, Format: "openai", Method: http.MethodPost, Url: "/v1/chat/completions?key=" + secret, Headers: `{"Authorization":["[REDACTED]"],"X-Note":["` + secret + `"]}`, ConversationClient: &client, ConversationModel: "original-model"}},
+				{object: object, objectContentType: "image/png", record: &model.RequestTrace{TraceId: traceID, Seq: 1, CreatedAt: time.Now().Unix(), Direction: model.TraceDirectionClientResponse, Status: 200}},
+			}}
+			job.legs[0].retainBody("application/json", int64(len(body)), func() (io.ReadCloser, error) { return source, nil })
+			assert.Zero(t, source.reads, "source remains deferred before the writer runs")
+			uploads := 0
+			failUpload := true
+			putTraceHandoffObject = func(ctx context.Context, key, contentType string, size int64, reader io.Reader) error {
+				assert.NoError(t, ctx.Err())
+				assert.Equal(t, "traces/"+traceID+"/1-client_response", key)
+				assert.Equal(t, "image/png", contentType)
+				assert.EqualValues(t, len(media), size)
+				data, err := io.ReadAll(reader)
+				require.NoError(t, err)
+				assert.Equal(t, media, data, "binary payload must keep its exact format")
+				if failUpload {
+					return errors.New("synthetic object outage")
+				}
+				uploads++
+				return nil
+			}
+			q := traceWriteQueue{jobs: make(chan traceWriteJob, traceSmallJobs+traceLargeJobs), persist: (*traceWriteJob).persist}
+			require.True(t, q.submit(job))
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, q.drain(ctx), "gateway drain must wait until the handoff is durable")
+			assert.Positive(t, source.reads, "gateway handoff must materialize its deferred source")
+			assert.Equal(t, 1, source.closes, "handoff must close its retained reader exactly once")
+			files, err := filepath.Glob(filepath.Join(directory, "*.ready"))
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			data, err := os.ReadFile(filepath.Join(files[0], "manifest.json"))
+			require.NoError(t, err)
+			var envelope model.TraceHandoff
+			require.NoError(t, common.Unmarshal(data, &envelope))
+			require.Len(t, envelope.Parts, 2)
+			legs := make([]model.TraceHandoffLeg, len(envelope.Parts))
+			for i, part := range envelope.Parts {
+				data, err := os.ReadFile(filepath.Join(files[0], part.Name))
+				require.NoError(t, err)
+				assert.NotContains(t, string(data), secret)
+				assert.NotContains(t, string(data), `\u0073k-handoff-private-value`)
+				assert.NotContains(t, string(data), `"secrets"`)
+				require.NoError(t, common.Unmarshal(data, &legs[i]))
+			}
+			assert.Equal(t, &client, legs[0].Trace().ConversationClient)
+			assert.Equal(t, "original-model", legs[0].Trace().ConversationModel)
+			var count int64
+			require.NoError(t, logDB.Model(&model.RequestTrace{}).Where("trace_id = ?", traceID).Count(&count).Error)
+			assert.Zero(t, count, "stopped trace worker must leave gateway capture queued without SQL writes")
+			assert.Zero(t, uploads)
+
+			// A producer crash after the complete manifest but before rename is recoverable.
+			temporary := strings.TrimSuffix(files[0], ".ready") + "-recovery.tmp"
+			require.NoError(t, os.Rename(files[0], temporary))
+			require.NoError(t, model.ProcessTraceHandoffs(t.Context(), func(context.Context, model.TraceHandoff, string, string, func(int) (model.TraceHandoffLeg, error)) error {
+				t.Error("recovery must verify and publish before persistence")
+				return errors.New("unexpected early persistence")
+			}))
+			_, err = os.Stat(files[0])
+			require.NoError(t, err)
+
+			var chunksBefore, outboxInitial int64
+			require.NoError(t, logDB.Model(&model.RequestTracePayloadChunk{}).Count(&chunksBefore).Error)
+			require.NoError(t, logDB.Model(&model.SatelliteLogOutbox{}).Count(&outboxInitial).Error)
+			require.Error(t, model.ProcessTraceHandoffs(t.Context(), persistTraceHandoff))
+			require.NoError(t, logDB.Model(&model.RequestTrace{}).Where("trace_id = ?", traceID).Count(&count).Error)
+			assert.Zero(t, count, "failure on the second leg must roll back the first leg")
+			require.NoError(t, logDB.Model(&model.SatelliteLogReceipt{}).Where("kind = ? AND source_id = ?", "trace_handoff", strings.TrimSuffix(filepath.Base(files[0]), ".ready")).Count(&count).Error)
+			assert.Zero(t, count, "failed persistence must not leave an acknowledgement")
+			require.NoError(t, logDB.Model(&model.RequestTracePayloadChunk{}).Count(&count).Error)
+			assert.Equal(t, chunksBefore, count)
+			require.NoError(t, logDB.Model(&model.SatelliteLogOutbox{}).Count(&count).Error)
+			assert.Equal(t, outboxInitial, count)
+			failUpload = false
+			ackLost := errors.New("synthetic acknowledgement loss")
+			err = model.ProcessTraceHandoffs(t.Context(), func(ctx context.Context, h model.TraceHandoff, id, digest string, load func(int) (model.TraceHandoffLeg, error)) error {
+				if err := persistTraceHandoff(ctx, h, id, digest, load); err != nil {
+					return err
+				}
+				return ackLost
+			})
+			require.ErrorIs(t, err, ackLost)
+			_, err = os.Stat(files[0])
+			require.NoError(t, err, "SQL committed but lost ACK must retain the bundle")
+			var outboxBefore int64
+			require.NoError(t, logDB.Model(&model.SatelliteLogOutbox{}).Count(&outboxBefore).Error)
+			if role == "satellite" {
+				assert.Greater(t, outboxBefore, outboxInitial+2, "chunks and trace rows require durable satellite delivery")
+				var events []model.SatelliteLogOutbox
+				require.NoError(t, logDB.Where("kind = ?", "trace").Find(&events).Error)
+				require.Len(t, events, 2)
+				for _, event := range events {
+					var metadata struct {
+						PayloadUserID int `json:"payload_user_id"`
+					}
+					require.NoError(t, common.UnmarshalJsonStr(event.Payload, &metadata))
+					assert.Equal(t, userID, metadata.PayloadUserID)
+				}
+			}
+			require.NoError(t, model.ProcessTraceHandoffs(t.Context(), persistTraceHandoff), "a restarted worker must replay safely")
+			_, err = os.Stat(files[0])
+			assert.ErrorIs(t, err, os.ErrNotExist)
+			rows, err := model.GetRequestTraces(traceID)
+			require.NoError(t, err)
+			require.Len(t, rows, 2)
+			assert.Equal(t, legs[0].Record.Body, rows[0].Body)
+			assert.False(t, rows[0].Truncated)
+			assert.EqualValues(t, len(body), rows[0].BodySize)
+			assert.Equal(t, &client, rows[0].ConversationClient)
+			assert.Equal(t, "model-a", rows[0].ConversationModel)
+			assert.NotEmpty(t, rows[0].ConversationKey)
+			assert.NotContains(t, rows[0].ConversationTitle, secret)
+			assert.Equal(t, "traces/"+traceID+"/1-client_response", rows[1].ObjectKey)
+			assert.Equal(t, 1, uploads, "committed receipt must prevent repeated object upload")
+			var outboxAfter int64
+			require.NoError(t, logDB.Model(&model.SatelliteLogOutbox{}).Count(&outboxAfter).Error)
+			assert.Equal(t, outboxBefore, outboxAfter, "replay must not duplicate satellite events")
+			legs[0].Record.Body += " conflicting content"
+			require.NoError(t, model.PublishTraceHandoff(t.Context(), envelope, len(legs), func(index int) (model.TraceHandoffLeg, error) { return legs[index], nil }))
+			require.Error(t, model.ProcessTraceHandoffs(t.Context(), persistTraceHandoff), "same trace identity with different payload must not be acknowledged")
+			_, err = os.Stat(files[0])
+			require.NoError(t, err)
+			require.NoError(t, logDB.Model(&model.RequestTrace{}).Where("trace_id = ?", traceID).Count(&count).Error)
+			assert.EqualValues(t, 2, count)
+		})
+	}
+}
+
+func TestTraceHandoffRejectsUnsafeFilesAndKeepsFailures(t *testing.T) {
+	previousComponent, previousNode := common.AppComponent, common.NodeName
+	common.AppComponent, common.NodeName = common.ComponentGateway, "trace-test"
+	t.Cleanup(func() { common.AppComponent, common.NodeName = previousComponent, previousNode })
+	t.Setenv("TRACE_HANDOFF_DIR", "")
+	require.Error(t, InitTraceHandoff())
+	directory := t.TempDir()
+	t.Setenv("TRACE_HANDOFF_DIR", directory)
+	require.NoError(t, InitTraceHandoff())
+	buffer := newTraceCaptureBuffer(1024)
+	buffer.Write([]byte("safe text"))
+	object := newTraceObjectBuffer(1024)
+	object.Write([]byte("binary-credential-secret"))
+	job := traceWriteJob{secrets: []string{"credential-secret"}, legs: []*traceLeg{
+		{buffer: buffer, record: &model.RequestTrace{TraceId: "handoff-safe", Seq: 0, CreatedAt: time.Now().Unix(), Direction: model.TraceDirectionClientRequest}},
+		{object: object, objectContentType: "audio/mpeg", record: &model.RequestTrace{TraceId: "handoff-safe", Seq: 1, CreatedAt: time.Now().Unix(), Direction: model.TraceDirectionClientResponse}},
+	}}
+	defer job.close()
+	load := func(index int) (model.TraceHandoffLeg, error) { return prepareTraceHandoffLeg(&job, index) }
+	leg, err := load(1)
+	require.NoError(t, err)
+	assert.Empty(t, leg.Object, "known credentials must not reach the persistent media file")
+	assert.True(t, leg.Record.Truncated)
+	envelope := model.TraceHandoff{Version: 1, Node: common.NodeName, TraceID: "handoff-safe"}
+	t.Setenv("TRACE_HANDOFF_MAX_BYTES", "1")
+	require.ErrorContains(t, model.PublishTraceHandoff(t.Context(), envelope, len(job.legs), load), "capacity")
+	t.Setenv("TRACE_HANDOFF_MAX_BYTES", "1048576")
+	require.NoError(t, model.PublishTraceHandoff(t.Context(), envelope, len(job.legs), load))
+	files, err := filepath.Glob(filepath.Join(directory, "*.ready"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, model.ProcessTraceHandoffs(canceled, persistTraceHandoff), context.Canceled)
+	previousLogDB := model.LOG_DB
+	model.LOG_DB = nil
+	err = model.ProcessTraceHandoffs(t.Context(), persistTraceHandoff)
+	model.LOG_DB = previousLogDB
+	require.Error(t, err)
+	_, err = os.Stat(files[0])
+	require.NoError(t, err, "database failure must retain the queued bundle")
+	bad := filepath.Join(directory, strings.Repeat("a", 64)+".ready")
+	require.NoError(t, os.Mkdir(bad, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(bad, "manifest.json"), []byte("invalid JSON"), 0600))
+	outside := filepath.Join(t.TempDir(), "untouched")
+	require.NoError(t, os.WriteFile(outside, []byte("outside-secret"), 0600))
+	link := filepath.Join(directory, strings.Repeat("b", 64)+".ready")
+	require.NoError(t, os.Symlink(filepath.Dir(outside), link))
+	processed := 0
+	err = model.ProcessTraceHandoffs(t.Context(), func(_ context.Context, h model.TraceHandoff, _, _ string, read func(int) (model.TraceHandoffLeg, error)) error {
+		assert.Equal(t, "handoff-safe", h.TraceID)
+		for i := range h.Parts {
+			_, err := read(i)
+			require.NoError(t, err)
+		}
+		processed++
+		return nil
+	})
+	require.Error(t, err, "malformed files are reported, never silently removed")
+	assert.Equal(t, 1, processed, "invalid files must not block a valid queued capture")
+	_, err = os.Stat(bad)
+	require.NoError(t, err)
+	_, err = os.Lstat(link)
+	require.NoError(t, err)
+	data, err := os.ReadFile(outside)
+	require.NoError(t, err)
+	assert.Equal(t, "outside-secret", string(data))
+}
+
+func TestTraceHandoffDrainCanWaitAfterDeadline(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	q := traceWriteQueue{jobs: make(chan traceWriteJob, traceSmallJobs+traceLargeJobs), persist: func(*traceWriteJob) {
+		close(started)
+		<-release
+	}}
+	job := traceWriteJob{legs: []*traceLeg{{record: &model.RequestTrace{TraceId: "drain-pending"}}}}
+	require.True(t, q.submit(job))
+	<-started
+	expired, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, q.drain(expired), context.Canceled)
+	select {
+	case <-q.drained:
+		t.Fatal("a deadline must not mark an accepted pending trace as persisted")
+	default:
+	}
+	assert.False(t, q.submit(job), "retiring gateway must not admit new trace jobs")
+	releaseOnce.Do(func() { close(release) })
+	require.NoError(t, q.drain(t.Context()), "split shutdown can wait again without discarding pending work")
+	require.NoError(t, q.drain(t.Context()), "completed drain remains idempotent")
+}
 
 type observedTraceReader struct {
 	io.ReadCloser

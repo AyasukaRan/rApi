@@ -37,6 +37,7 @@ export interface MetricCoverage {
 }
 
 export const metricCoverageLabels: Record<string, string> = {
+  dashboard_source_preparing: "Loading...",
   ledger_snapshot:
     "Billing totals use synchronized ledger records; recent unsynced requests are not included.",
   ledger_scope_unavailable:
@@ -61,6 +62,10 @@ export const metricCoverageLabels: Record<string, string> = {
   monitoring_dimensions_unavailable: "Monitoring does not support the selected filters.",
   monitoring_no_samples: "No monitoring samples are available.",
   monitoring_partial_range: "Monitoring covers only part of the selected time range.",
+  monitoring_cache_hit_distribution:
+    "Cache hit percentiles are estimated from merged per-request histograms; missing, invalid and estimated usage is excluded.",
+  monitoring_cache_hit_partial:
+    "Cache hit percentiles cover only observed requests; some nodes, time periods or queued samples are missing.",
   monitoring_peak_envelope:
     "Concurrency trends retain prominent sampled peaks and valleys; peaks between samples cannot be reconstructed.",
   prometheus_sampled: "Metrics are sampled from the monitored nodes.",
@@ -107,6 +112,7 @@ export const metricCoverageLabels: Record<string, string> = {
   no_records: "No data available",
 };
 export interface MetricBatch {
+  complete?: boolean;
   from: number;
   to: number;
   series: MetricSeries[];
@@ -188,7 +194,8 @@ export function parseMetricBatch(value: unknown): MetricBatch {
     Number(value.from) >= Number(value.to) ||
     !Array.isArray(value.series) ||
     value.series.length > 10000 ||
-    !Array.isArray(value.coverage)
+    !Array.isArray(value.coverage) ||
+    (value.complete !== undefined && typeof value.complete !== "boolean")
   )
     throw new Error("Invalid metric response");
   const coverage: MetricCoverage[] = value.coverage.map((entry) => {
@@ -296,6 +303,7 @@ export function parseMetricBatch(value: unknown): MetricBatch {
   return {
     from: Number(value.from),
     to: Number(value.to),
+    ...(value.complete === undefined ? {} : { complete: value.complete as boolean }),
     coverage,
     series: value.series.map((item) => parseSeries(item)),
     removed_series: (value.removed_series as unknown[] | undefined)?.map((item) =>
@@ -342,6 +350,7 @@ export function mergeMetricBatch(
   return {
     from: incoming.from,
     to: incoming.to,
+    ...(incoming.complete === undefined ? {} : { complete: incoming.complete }),
     coverage: incoming.coverage,
     series: [...series.values()].map((entry) => ({
       ...entry,
