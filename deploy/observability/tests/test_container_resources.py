@@ -51,6 +51,14 @@ class ContainerResourceTests(unittest.TestCase):
         for item in inventory:
             if item['Name'].removeprefix('/') in retired:
                 item['State']['Running'] = False
+        primary = next(i for i in inventory if i['Name'] == '/new-api-ran-app')
+        labels = primary['Config']['Labels']
+        self.assertEqual(labels['com.docker.compose.project'], 'new-api-ran')
+        self.assertEqual(labels['com.docker.compose.service'], 'new-api')
+        labels.update({'org.opencontainers.image.source': 'https://github.com/AyasukaRan/rApi',
+                       'io.new-api.dashboard-stream-drain': 'sigusr2-v1',
+                       'io.new-api.satellite-sync-lock': 'postgres-v1',
+                       'io.new-api.rollout': '/data/new-api-ran-backups/rapi-v1.0.16.json'})
         edge = next(i for i in inventory if i['Name'] == '/new-api-ran-edge110')
         guard = container('a', 'new-api-metrics-receiver-guard')
         guard['Image'] = edge['Image']
@@ -63,7 +71,21 @@ class ContainerResourceTests(unittest.TestCase):
         inventory.extend([guard, archive, receive, importer])
         expected = {i['Name'][1:] for i in inventory if i['State']['Running']} - {'unrelated-web'}
         self.assertEqual({i['container'] for i in collector.select_containers(inventory, rules)}, expected)
+        bridge = container('e', 'new-api-ran-bridge')
+        bridge['Config']['Labels'] = {**labels, 'com.docker.compose.project': 'new-api-ran-bridge-aaa123456',
+                                      'com.docker.compose.service': 'new-api-bridge',
+                                      'io.new-api.rollout': '/data/new-api-ran-backups/rapi-v1.0.19.json'}
+        inventory.append(bridge)
+        self.assertEqual({i['container'] for i in collector.select_containers(inventory, rules)},
+                         expected | {'new-api-ran-bridge'})
+        primary['State']['Running'] = False
+        self.assertEqual({i['container'] for i in collector.select_containers(inventory, rules)},
+                         (expected - {'new-api-ran-app'}) | {'new-api-ran-bridge'})
         archive['State']['Running'] = False
+        with self.assertRaises(ValueError):
+            collector.select_containers(inventory, rules)
+        archive['State']['Running'] = True
+        bridge['Config']['Labels']['io.new-api.rollout'] = '/data/foreign/state.json'
         with self.assertRaises(ValueError):
             collector.select_containers(inventory, rules)
 

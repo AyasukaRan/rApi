@@ -5,10 +5,13 @@
       "service": "gateway",
       "name_pattern": "new-api-ran-(app|bridge)",
       "labels": {
-        "com.docker.compose.project": "new-api-ran",
-        "com.docker.compose.service": "new-api"
+        "org.opencontainers.image.source": "https://github.com/AyasukaRan/rApi",
+        "io.new-api.dashboard-stream-drain": "sigusr2-v1",
+        "io.new-api.satellite-sync-lock": "postgres-v1"
       },
-      "max_count": 4
+      "max_count": 2,
+      "rollout_label": "io.new-api.rollout",
+      "rollout_root": "/data/new-api-ran-backups"
     },
     {
       "service": "postgres",
