@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -20,30 +21,30 @@ import (
 	"gorm.io/gorm"
 )
 
-// This cache is a management projection. No relay hook, quota write, or new
-// database table is involved. Stable hours survive a moving dashboard window.
+// Management projections are populated off the relay and settlement paths.
+// Only compact hourly totals are persisted. Per-second edges remain in memory.
 type channelKeyDashboardKey struct {
 	main, logs *gorm.DB
 	channel    int
 	hour       int64
 }
 type channelKeyDashboardAmount struct {
-	tokens, cost               float64
-	unknownTokens, unknownCost int64
-	knownCost                  int64
+	Tokens, Cost               float64
+	UnknownTokens, UnknownCost int64
+	KnownCost                  int64
 }
 type channelKeyDashboardSecond struct {
 	at  int64
 	key string
 }
 type channelKeyFlowRoute struct {
-	userID                 int
-	username, node         string
-	tokenID                int
-	group, model, identity string
+	UserID                 int
+	Username, Node         string
+	TokenID                int
+	Group, Model, Identity string
 }
 type channelKeyFlowAmount struct {
-	count, tokens, quota int64
+	Count, Tokens, Quota int64
 }
 type channelKeyFlowSecond struct {
 	at    int64
@@ -63,6 +64,7 @@ type channelKeyDashboardHour struct {
 	flowInvalid bool
 	flowLimited bool
 	detailed    bool
+	persisted   bool
 	balances    []model.ChannelBalanceSample
 }
 type channelKeyDashboardEntry struct {
@@ -70,25 +72,58 @@ type channelKeyDashboardEntry struct {
 	queued, detailed          bool
 	failed                    string
 	published, working        *channelKeyDashboardHour
+	ready                     chan struct{}
 }
 
 var channelKeyDashboardCache = struct {
 	sync.Mutex
-	once    sync.Once
-	entries map[channelKeyDashboardKey]*channelKeyDashboardEntry
-	jobs    chan channelKeyDashboardKey
+	// Serializes writers, including an explicit refresh. Readers never take
+	// this lock, even while the projector is reading a large page.
+	projector sync.Mutex
+	once      sync.Once
+	entries   map[channelKeyDashboardKey]*channelKeyDashboardEntry
+	jobs      chan channelKeyDashboardKey
 }{entries: map[channelKeyDashboardKey]*channelKeyDashboardEntry{}, jobs: make(chan channelKeyDashboardKey, 1024)}
+
+// Subscribe to the first missing hour of an already authorized projection.
+// Checking and subscribing under the publication lock avoids lost wakeups.
+// The stream rechecks the remaining hours in memory before querying again.
+func PendingChannelKeyHour(result *model.DashboardQueryResult) <-chan struct{} {
+	from, to := (result.From+999)/1000, (result.To+999)/1000
+	channelKeyDashboardCache.Lock()
+	defer channelKeyDashboardCache.Unlock()
+	for _, coverage := range result.Coverage {
+		if coverage.Reason != "channel_key_aggregation_pending" {
+			continue
+		}
+		for hour := from - from%3600; hour < to; hour += 3600 {
+			key := channelKeyDashboardKey{model.DB, model.LOG_DB, coverage.ChannelID, hour}
+			entry := channelKeyDashboardCache.entries[key]
+			if entry == nil || !entry.queued || entry.failed != "" {
+				continue
+			}
+			if entry.published != nil && (entry.published.detailed || hour >= from && hour+3600 <= to) {
+				continue
+			}
+			if entry.ready == nil {
+				entry.ready = make(chan struct{})
+			}
+			return entry.ready
+		}
+	}
+	return nil
+}
 
 func IsChannelKeyDashboardMetric(metric string) bool {
 	return metric == "channel_key_tokens" || metric == "channel_key_official_cost" || metric == "channel_account_balance_decrease"
 }
 
 func (amount channelKeyDashboardAmount) add(other channelKeyDashboardAmount) channelKeyDashboardAmount {
-	amount.tokens += other.tokens
-	amount.cost += other.cost
-	amount.unknownTokens += other.unknownTokens
-	amount.unknownCost += other.unknownCost
-	amount.knownCost += other.knownCost
+	amount.Tokens += other.Tokens
+	amount.Cost += other.Cost
+	amount.UnknownTokens += other.UnknownTokens
+	amount.UnknownCost += other.UnknownCost
+	amount.KnownCost += other.KnownCost
 	return amount
 }
 
@@ -157,7 +192,7 @@ func channelKeyDashboardLog(log *model.Log, channelType int) (string, channelKey
 			} `json:"key_routing"`
 		} `json:"admin_info"`
 	}
-	amount := channelKeyDashboardAmount{unknownTokens: 1, unknownCost: 1}
+	amount := channelKeyDashboardAmount{UnknownTokens: 1, UnknownCost: 1}
 	if common.UnmarshalJsonStr(log.Other, &metadata) != nil {
 		return "unknown", amount, ""
 	}
@@ -182,11 +217,11 @@ func channelKeyDashboardLog(log *model.Log, channelType int) (string, channelKey
 		input += metadata.Cache + max(metadata.Write, metadata.Write5m+metadata.Write1h+metadata.Write12h)
 	}
 	if valid && input >= 0 && input <= common.MaxQuota && log.CompletionTokens >= 0 && log.CompletionTokens <= common.MaxQuota {
-		amount.tokens, amount.unknownTokens = float64(input)+float64(log.CompletionTokens), 0
+		amount.Tokens, amount.UnknownTokens = float64(input)+float64(log.CompletionTokens), 0
 	}
 	if channelType == constant.ChannelTypeDeepSeek {
 		if cost, _, err := DeepSeekOfficialLogCost(log, "CNY"); err == nil {
-			amount.cost, amount.unknownCost, amount.knownCost = cost.InexactFloat64(), 0, 1
+			amount.Cost, amount.UnknownCost, amount.KnownCost = cost.InexactFloat64(), 0, 1
 		}
 	}
 	return identity, amount, metadata.Root.Node
@@ -195,6 +230,8 @@ func channelKeyDashboardLog(log *model.Log, channelType int) (string, channelKey
 // RefreshChannelKeyDashboardHour performs one bounded background slice. False
 // means more pages remain, not an incomplete result that may be displayed as 0.
 func RefreshChannelKeyDashboardHour(ctx context.Context, channelID int, hour int64, detailed ...bool) (bool, error) {
+	channelKeyDashboardCache.projector.Lock()
+	defer channelKeyDashboardCache.projector.Unlock()
 	key := channelKeyDashboardKey{model.DB, model.LOG_DB, channelID, hour}
 	if len(detailed) > 0 && detailed[0] {
 		channelKeyDashboardCache.Lock()
@@ -218,6 +255,9 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 	}
 	work, previous, detailed := entry.working, entry.published, entry.detailed
 	channelKeyDashboardCache.Unlock()
+	// A resumed scan must revalidate its original watermark. A newly checked
+	// cache hit has not read any pages and can reuse that same check.
+	resuming := work != nil
 	if work == nil {
 		var channel model.Channel
 		if err := key.main.WithContext(ctx).First(&channel, key.channel).Error; err != nil {
@@ -229,6 +269,9 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 		}
 		if len(views) > 256 {
 			return false, errors.New("channel key dashboard capacity exceeded")
+		}
+		if previous == nil && !detailed {
+			previous = loadChannelKeyHour(ctx, key, channel.Type)
 		}
 		last := 0
 		if previous != nil {
@@ -246,15 +289,10 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 			work.seconds = map[channelKeyDashboardSecond]channelKeyDashboardAmount{}
 			work.flowSeconds = map[channelKeyFlowSecond]channelKeyFlowAmount{}
 		}
-		// Rebuild on correction, deletion, low-ID late commit or requested edge
-		// detail. Without finance invalidation, periodically re-read retained facts.
-		// shortcut: finance revisions also advance during normal projection.
-		// Concurrent append plus an in-place correction may remain stale until
-		// this builtAt-based 10-minute rebuild; checked never extends that bound.
-		if previous != nil && source.PrefixCount == previous.count && (source.Revision == previous.source.Revision || source.LastID > last) &&
-			previous.channelType == channel.Type && (!detailed || previous.detailed) && time.Since(previous.builtAt) < 10*time.Minute {
+		if previous.canExtend(source, channel.Type, detailed) {
 			work.builtAt = previous.builtAt
 			work.count, work.cursor.AfterID = previous.count, last
+			work.persisted = previous.persisted && previous.count == source.Count
 			work.flowInvalid = previous.flowInvalid
 			work.flowLimited = previous.flowLimited
 			for id, amount := range previous.amounts {
@@ -285,13 +323,42 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 	// high-QPS hours are never truncated at a fixed total number of requests.
 	exhausted := false
 	for range 16 {
+		if work.count == work.source.Count {
+			break
+		}
 		rows, err := model.ListChannelKeyDashboardPage(ctx, key.logs, key.channel, key.hour, work.cursor, work.source.LastID)
 		if err != nil {
 			return false, err
 		}
-		for i := range rows {
+		// Keep one DB reader. Split only the CPU-heavy reference calculation
+		// on large pages, then accumulate in log order
+		// so a different CPU count cannot change rounding or the watermark.
+		type projection struct {
+			key, node string
+			amount    channelKeyDashboardAmount
+		}
+		decoded := make([]projection, len(rows))
+		decode := func(start, end int) {
+			for i := start; i < end; i++ {
+				p := &decoded[i]
+				p.key, p.amount, p.node = channelKeyDashboardLog(&rows[i], work.channelType)
+			}
+		}
+		if lanes := min(3, runtime.GOMAXPROCS(0)/4, len(rows)/80); lanes > 1 && work.channelType == constant.ChannelTypeDeepSeek {
+			var workers sync.WaitGroup
+			for lane := 1; lane < lanes; lane++ {
+				workers.Go(func() {
+					decode(lane*len(rows)/lanes, (lane+1)*len(rows)/lanes)
+				})
+			}
+			decode(0, len(rows)/lanes)
+			workers.Wait()
+		} else {
+			decode(0, len(rows))
+		}
+		for i, item := range decoded {
 			row := &rows[i]
-			identity, amount, node := channelKeyDashboardLog(row, work.channelType)
+			identity, amount, node := item.key, item.amount, item.node
 			work.amounts[identity] = work.amounts[identity].add(amount)
 			if work.detailed {
 				second := channelKeyDashboardSecond{row.CreatedAt, identity}
@@ -348,15 +415,17 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 	if !exhausted && work.count < work.source.Count {
 		return false, nil
 	}
-	latest, err := model.ReadChannelKeyDashboardSource(ctx, key.logs, key.channel, key.hour, work.source.LastID)
-	if err != nil {
-		return false, err
-	}
-	if work.count != work.source.Count || latest.PrefixCount != work.count {
-		channelKeyDashboardCache.Lock()
-		entry.working = nil
-		channelKeyDashboardCache.Unlock()
-		return false, nil
+	if resuming || work.cursor.ID != 0 || exhausted {
+		latest, err := model.ReadChannelKeyDashboardSource(ctx, key.logs, key.channel, key.hour, work.source.LastID)
+		if err != nil {
+			return false, err
+		}
+		if work.count != work.source.Count || latest.PrefixCount != work.count || latest.PrefixVersion != work.source.RowVersion {
+			channelKeyDashboardCache.Lock()
+			entry.working = nil
+			channelKeyDashboardCache.Unlock()
+			return false, nil
+		}
 	}
 	// Never discard a completed fixed watermark solely because the shared
 	// finance projector advanced. Retaining the source revision makes the next
@@ -392,6 +461,9 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 		}
 		cursor = rows[len(rows)-1].ID
 	}
+	if !work.persisted {
+		work.persisted = storeChannelKeyHour(ctx, key, work)
+	}
 	channelKeyDashboardCache.Lock()
 	defer channelKeyDashboardCache.Unlock()
 	// Never publish a non-detailed hour to satisfy a concurrently requested edge.
@@ -403,13 +475,41 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 		entry.working = nil
 		return false, errors.New("channel key dashboard capacity exceeded")
 	}
+	if entry.ready != nil {
+		close(entry.ready)
+		entry.ready = nil
+	}
 	entry.published, entry.working, entry.checked, entry.failed = work, nil, time.Now(), ""
 	return true, nil
 }
 
-func channelKeyDashboardWorker() {
-	for key := range channelKeyDashboardCache.jobs {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+func channelKeyDashboardWorker(parent context.Context, warm bool) {
+	var ticks <-chan time.Time
+	var nextHistory time.Time
+	if warm {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		ticks = ticker.C
+		now := time.Now()
+		warmChannelKeyHours(parent, now, true)
+		nextHistory = now.Add(time.Minute)
+	}
+	for {
+		var key channelKeyDashboardKey
+		select {
+		case <-parent.Done():
+			return
+		case now := <-ticks:
+			history := !now.Before(nextHistory)
+			warmChannelKeyHours(parent, now, history)
+			if history {
+				nextHistory = now.Add(time.Minute)
+			}
+			continue
+		case key = <-channelKeyDashboardCache.jobs:
+		}
+		channelKeyDashboardCache.projector.Lock()
+		ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 		done, err := refreshChannelKeyDashboardHour(ctx, key)
 		cancel()
 		channelKeyDashboardCache.Lock()
@@ -438,14 +538,19 @@ func channelKeyDashboardWorker() {
 			default:
 			}
 		}
+		if !entry.queued && entry.ready != nil {
+			close(entry.ready)
+			entry.ready = nil
+		}
 		channelKeyDashboardCache.Unlock()
+		channelKeyDashboardCache.projector.Unlock()
 		// Yield between bounded slices; this worker must not monopolize database IO.
 		time.Sleep(10 * time.Millisecond)
 	}
 }
 
 func channelKeyDashboardHours(channelID int, from, to int64) (map[int64]*channelKeyDashboardHour, string) {
-	channelKeyDashboardCache.once.Do(func() { go channelKeyDashboardWorker() })
+	channelKeyDashboardCache.once.Do(func() { go channelKeyDashboardWorker(context.Background(), false) })
 	result := map[int64]*channelKeyDashboardHour{}
 	status := ""
 	channelKeyDashboardCache.Lock()
@@ -482,7 +587,11 @@ func channelKeyDashboardHours(channelID int, from, to int64) (map[int64]*channel
 		if detailed {
 			entry.detailUsed = now
 		}
-		if !entry.queued && (entry.checked.IsZero() || now.Sub(entry.checked) >= time.Minute || (detailed && entry.published != nil && !entry.published.detailed)) {
+		interval := time.Minute
+		if hour == now.Unix()/3600*3600 {
+			interval = 15 * time.Second
+		}
+		if !entry.queued && (entry.checked.IsZero() || now.Sub(entry.checked) >= interval || (detailed && entry.published != nil && !entry.published.detailed)) {
 			select {
 			case channelKeyDashboardCache.jobs <- key:
 				entry.queued = true
@@ -739,9 +848,9 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 		for bucket := from - from%step; bucket < to; bucket += step {
 			at := max(from, bucket)
 			amount := buckets[id][at]
-			value, unknown := amount.tokens, amount.unknownTokens
+			value, unknown := amount.Tokens, amount.UnknownTokens
 			if target.Metric == "channel_key_official_cost" {
-				value, unknown = amount.cost, amount.unknownCost
+				value, unknown = amount.Cost, amount.UnknownCost
 			}
 			if target.Metric == "channel_key_official_cost" && !officialSupported {
 				unknown = 1
@@ -754,8 +863,8 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 				point.Value = &value
 			} else if target.Metric == "channel_key_official_cost" {
 				coverage.Reason = "channel_key_official_price_unavailable"
-				point.UnconfirmedCount = amount.unknownCost
-				if amount.unknownCost > 0 && amount.knownCost > 0 {
+				point.UnconfirmedCount = amount.UnknownCost
+				if amount.UnknownCost > 0 && amount.KnownCost > 0 {
 					point.PartialValue = &value
 				}
 			}

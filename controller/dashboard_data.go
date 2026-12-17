@@ -311,17 +311,8 @@ func authorizedDashboardQuery(c *gin.Context, ctx context.Context, query model.D
 		}
 	}
 	result := &model.DashboardQueryResult{From: query.From, To: query.To, Series: []model.DashboardSeries{}, Coverage: []model.DashboardCoverage{}}
-	if len(ordinary.Queries) > 0 {
-		cached, err := cachedDashboardQuery(ctx, ordinary, progress...)
-		if err != nil {
-			return nil, err
-		}
-		result.Series = append(result.Series, cached.Series...)
-		result.Coverage = append(result.Coverage, cached.Coverage...)
-		if len(progress) > 0 {
-			progress[0](cached)
-		}
-	}
+	// Read the authorized Key projection before waiting for remote history.
+	// It can satisfy the panels immediately or start warming while history loads.
 	if len(keys.Queries) > 0 && !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelRead) {
 		for _, target := range keys.Queries {
 			if !target.Hide {
@@ -334,6 +325,17 @@ func authorizedDashboardQuery(c *gin.Context, ctx context.Context, query model.D
 		result.Coverage = append(result.Coverage, data.Coverage...)
 		if len(progress) > 0 {
 			progress[0](data)
+		}
+	}
+	if len(ordinary.Queries) > 0 {
+		cached, err := cachedDashboardQuery(ctx, ordinary, progress...)
+		if err != nil {
+			return nil, err
+		}
+		result.Series = append(result.Series, cached.Series...)
+		result.Coverage = append(result.Coverage, cached.Coverage...)
+		if len(progress) > 0 {
+			progress[0](cached)
 		}
 	}
 	if len(reports.Queries) > 0 {
@@ -432,9 +434,13 @@ type dashboardPointRemoval struct {
 // Fixed-range clients disconnect after the first complete event. A finished
 // query can still be waiting on the shared channel-key worker.
 func dashboardStreamComplete(queried, rolling bool, coverage []model.DashboardCoverage) bool {
-	return queried && (rolling || !slices.ContainsFunc(coverage, func(item model.DashboardCoverage) bool {
+	return queried && (rolling || !dashboardKeysPending(coverage))
+}
+
+func dashboardKeysPending(coverage []model.DashboardCoverage) bool {
+	return slices.ContainsFunc(coverage, func(item model.DashboardCoverage) bool {
 		return item.Reason == "channel_key_aggregation_pending"
-	}))
+	})
 }
 
 func dashboardSeriesKey(series model.DashboardSeries) string {
@@ -623,8 +629,13 @@ func StreamDashboard(c *gin.Context) {
 	stopShutdown := context.AfterFunc(generation, cancel)
 	defer stopShutdown()
 	initial := &model.DashboardQueryResult{From: query.From, To: query.To, Series: []model.DashboardSeries{}, Coverage: []model.DashboardCoverage{}}
+	keyQuery := query
+	keyQuery.Queries = nil
 	for _, target := range query.Queries {
 		if !target.Hide {
+			if service.IsChannelKeyDashboardMetric(target.Metric) {
+				keyQuery.Queries = append(keyQuery.Queries, target)
+			}
 			initial.Coverage = append(initial.Coverage, model.DashboardCoverage{RefID: target.RefID, Metric: target.Metric, Source: "unavailable", Status: "partial", Reason: "dashboard_source_preparing", Unit: "short", EffectiveIntervalMS: query.IntervalMS})
 		}
 	}
@@ -768,6 +779,32 @@ func StreamDashboard(c *gin.Context) {
 	defer updates.Stop()
 	defer heartbeat.Stop()
 	for {
+		var ready <-chan struct{}
+		if queryComplete && dashboardKeysPending(previous.Coverage) {
+			ready = service.PendingChannelKeyHour(previous)
+			if ready == nil {
+				// A fixed range waiting only for Key data need not repeat any
+				// Prometheus or report queries. Recheck access before this read.
+				if !middleware.RevalidateDashboardStream(c) {
+					return
+				}
+				keyQuery.From, keyQuery.To = previous.From, previous.To
+				keys, err := authorizedDashboardQuery(c, ctx, keyQuery)
+				if err != nil {
+					write("error", gin.H{"code": "dashboard_query_unavailable"})
+					return
+				}
+				next := mergeDashboardProgress(previous, keys)
+				if next == previous {
+					write("error", gin.H{"code": "dashboard_query_limit"})
+					return
+				}
+				if !write("update", dashboardDataDelta(previous, next, pointDeltas)) {
+					return
+				}
+				previous = next
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -801,8 +838,10 @@ func StreamDashboard(c *gin.Context) {
 			}
 			previous = result.data
 			updates.Reset(5 * time.Second)
+		case <-ready:
+			continue
 		case <-updates.C:
-			if !queryComplete {
+			if !queryComplete || !live && ready != nil {
 				continue
 			}
 			if !middleware.RevalidateDashboardStream(c) {

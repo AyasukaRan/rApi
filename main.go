@@ -204,6 +204,7 @@ func main() {
 	}
 
 	// 数据看板
+	service.StartChannelKeyDashboard(workerCtx)
 	// These deltas belong to the process producing requests or importing logs.
 	var quotaDataDone chan struct{}
 	if !common.SatelliteReceiverOnly && (common.ComponentEnabled(common.ComponentGateway) || common.AppComponent == common.ComponentManagement || common.AppComponent == common.ComponentJobs || common.AppComponent == common.ComponentSync) {
@@ -639,6 +640,13 @@ func InitResources() error {
 	err = model.InitLogDB()
 	if err != nil {
 		return err
+	}
+	if !common.IsSatellite() && (common.ComponentEnabled(common.ComponentManagement) || common.ComponentEnabled(common.ComponentJobs) || common.AppComponent == common.ComponentMigrate) {
+		migrate := common.ComponentEnabled(common.ComponentMigrate) && (common.IsMasterNode || common.AppComponent == common.ComponentMigrate)
+		if err := model.InitChannelKeyDashboardSnapshots(migrate); err != nil {
+			// A failed cache migration must not prevent normal request admission.
+			common.SysError(common.LogText("Channel Key snapshot storage unavailable, using in-memory statistics"))
+		}
 	}
 	if common.AppComponent == common.ComponentMigrate || (common.AppComponent == common.ComponentAll && (common.IsMasterNode || common.IsSatellite())) {
 		if err := model.InitTaskSettlementStore(); err != nil {

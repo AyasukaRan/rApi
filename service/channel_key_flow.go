@@ -17,9 +17,9 @@ type ChannelKeyFlowResult struct {
 }
 
 func (amount channelKeyFlowAmount) add(other channelKeyFlowAmount) channelKeyFlowAmount {
-	amount.count += other.count
-	amount.tokens += other.tokens
-	amount.quota += other.quota
+	amount.Count += other.Count
+	amount.Tokens += other.Tokens
+	amount.Quota += other.Quota
 	return amount
 }
 
@@ -122,14 +122,14 @@ func QueryChannelKeyFlow(ctx context.Context, query model.DashboardQuery, role i
 				}
 			}
 			for route, value := range source {
-				if (len(filters.Users) > 0 && !userIDs[route.userID] && !historicalUsers[route.username]) ||
-					(len(filters.Models) > 0 && !slices.Contains(filters.Models, route.model)) ||
-					(len(filters.Groups) > 0 && !slices.Contains(filters.Groups, route.group)) ||
-					(len(filters.Nodes) > 0 && !slices.Contains(filters.Nodes, route.node)) {
+				if (len(filters.Users) > 0 && !userIDs[route.UserID] && !historicalUsers[route.Username]) ||
+					(len(filters.Models) > 0 && !slices.Contains(filters.Models, route.Model)) ||
+					(len(filters.Groups) > 0 && !slices.Contains(filters.Groups, route.Group)) ||
+					(len(filters.Nodes) > 0 && !slices.Contains(filters.Nodes, route.Node)) {
 					continue
 				}
 				if role < common.RoleRootUser {
-					route.node, route.tokenID = "", 0
+					route.Node, route.TokenID = "", 0
 				}
 				amounts[route] = amounts[route].add(value)
 				if len(result.Data)+len(amounts) > 20000 {
@@ -149,14 +149,14 @@ func QueryChannelKeyFlow(ctx context.Context, query model.DashboardQuery, role i
 			part.Status, part.Reason = "partial", "channel_key_recorded_usage"
 			part.ObservedFrom, part.ObservedUntil = query.From, query.To
 			for route, amount := range amounts {
-				name := labels[route.identity]
+				name := labels[route.Identity]
 				if name == "" {
 					name = "Unknown key"
 				}
-				if route.identity == "unknown" {
+				if route.Identity == "unknown" {
 					part.Reason = "channel_key_identity_unknown"
 				}
-				result.Data = append(result.Data, &model.FlowQuotaData{UserID: route.userID, Username: route.username, NodeName: route.node, TokenID: route.tokenID, UseGroup: route.group, ModelName: route.model, ChannelID: id, ChannelName: part.Channel, ChannelKeyIdentity: route.identity, ChannelKeyName: name, Count: int(amount.count), TokenUsed: int(amount.tokens), Quota: int(amount.quota)})
+				result.Data = append(result.Data, &model.FlowQuotaData{UserID: route.UserID, Username: route.Username, NodeName: route.Node, TokenID: route.TokenID, UseGroup: route.Group, ModelName: route.Model, ChannelID: id, ChannelName: part.Channel, ChannelKeyIdentity: route.Identity, ChannelKeyName: name, Count: int(amount.Count), TokenUsed: int(amount.Tokens), Quota: int(amount.Quota)})
 			}
 		}
 		result.Coverage = append(result.Coverage, part)

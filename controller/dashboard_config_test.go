@@ -415,6 +415,46 @@ func TestDashboardStreamProgressiveSnapshot(t *testing.T) {
 		assert.Equal(t, 110.0, values["channel_key_tokens"])
 		assert.Positive(t, values["channel_key_official_cost"])
 		assert.Equal(t, 8.0, values["channel_account_balance_decrease"])
+
+		// A warm Key projection should reach the client even when Prometheus
+		// has not returned a single sample for the other panels yet.
+		started, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		history := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			once.Do(func() { close(started) })
+			select {
+			case <-release:
+				_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"matrix","result":[]}}`)
+			case <-r.Context().Done():
+			}
+		}))
+		defer history.Close()
+		defer close(release)
+		t.Setenv("PROMETHEUS_QUERY_URL", history.URL)
+		q.Queries = append(q.Queries, model.DashboardTarget{RefID: "slow_history", Metric: "monitor_requests_rate", GroupBy: "node"})
+		body, err = common.Marshal(q)
+		require.NoError(t, err)
+		mixed, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/api/dashboard/stream", bytes.NewReader(body))
+		require.NoError(t, err)
+		mixed.Header = req.Header.Clone()
+		response, err := server.Client().Do(mixed)
+		require.NoError(t, err)
+		defer response.Body.Close()
+		event, snapshot := readDashboardStreamTestEvent(t, bufio.NewReader(response.Body))
+		require.Equal(t, "snapshot", event)
+		require.NotNil(t, snapshot.Complete)
+		assert.False(t, *snapshot.Complete)
+		require.Len(t, snapshot.Series, len(values))
+		for _, series := range snapshot.Series {
+			require.Len(t, series.Points, 1)
+			require.NotNil(t, series.Points[0].Value)
+			assert.Equal(t, values[series.Metric], *series.Points[0].Value)
+		}
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("expected the remote history query to start")
+		}
 	})
 	for _, test := range []struct {
 		name, fast string

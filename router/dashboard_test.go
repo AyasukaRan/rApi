@@ -865,6 +865,132 @@ func TestDashboardQueryDatabaseMatrix(t *testing.T) {
 					assert.InDelta(t, 80*factor, *result.Series[1].Points[0].Value, 1e-10)
 				})
 			})
+			t.Run("channel key snapshot recovery", func(t *testing.T) {
+				oldMaster, oldComponent := common.IsMasterNode, common.AppComponent
+				common.IsMasterNode, common.AppComponent = true, common.ComponentAll
+				t.Cleanup(func() {
+					common.IsMasterNode, common.AppComponent = oldMaster, oldComponent
+					assert.NoError(t, db.Migrator().DropTable(&model.Channel{}, &model.ChannelBalanceSample{}))
+				})
+				require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.ChannelBalanceSample{}))
+				channel := model.Channel{Id: 7008, Type: constant.ChannelTypeDeepSeek, Name: "DeepSeek", Status: common.ChannelStatusEnabled, Key: "sk-do-not-store-dashboard-secret"}
+				require.NoError(t, db.Create(&channel).Error)
+				for _, separate := range []bool{false, true} {
+					t.Run(map[bool]string{true: "separate log database", false: "shared database"}[separate], func(t *testing.T) {
+						logs := db
+						if separate {
+							var driver gorm.Dialector
+							switch dialect {
+							case "sqlite":
+								driver = sqlite.Open(filepath.Join(t.TempDir(), "separate.db"))
+							case "mysql":
+								if os.Getenv("TEST_MYSQL_LOG_DSN") == "" {
+									t.Skip("TEST_MYSQL_LOG_DSN is not configured")
+								}
+								driver = mysql.Open(os.Getenv("TEST_MYSQL_LOG_DSN"))
+							case "postgres":
+								if os.Getenv("TEST_POSTGRES_LOG_DSN") == "" {
+									t.Skip("TEST_POSTGRES_LOG_DSN is not configured")
+								}
+								driver = postgres.Open(os.Getenv("TEST_POSTGRES_LOG_DSN"))
+							}
+							var openErr error
+							logs, openErr = gorm.Open(driver, &gorm.Config{})
+							require.NoError(t, openErr)
+							require.False(t, logs.Migrator().HasTable(&model.Log{}), "use an isolated empty log database")
+							t.Cleanup(func() {
+								assert.NoError(t, logs.Migrator().DropTable(&model.Log{}, &model.DashboardFinanceHour{}, &model.DashboardFinanceEntry{}))
+								c, err := logs.DB()
+								require.NoError(t, err)
+								assert.NoError(t, c.Close())
+							})
+							require.NoError(t, logs.AutoMigrate(&model.Log{}))
+						}
+						model.LOG_DB = logs
+						t.Cleanup(func() {
+							assert.NoError(t, logs.Where("channel_id = ?", channel.Id).Delete(&model.Log{}).Error)
+							assert.NoError(t, logs.Migrator().DropTable(&model.ChannelKeyDashboardSnapshot{}))
+							model.DB, model.LOG_DB = db, db
+							assert.NoError(t, model.InitChannelKeyDashboardSnapshots(false))
+						})
+						ctx := t.Context()
+						hour := time.Now().Truncate(time.Hour).Add(-3 * time.Hour).Unix()
+						identity := channel.KeyIdentity(channel.Key)
+						metadata := fmt.Sprintf(`{"root_info":{"node_name":"fixture"},"input_tokens_total":100,"cache_tokens":20,"admin_info":{"official_usage_key_identity":%q,"usage_billing_path":"upstream","upstream_usage_verified":true,"request_body":"private sample body"}}`, identity)
+						log := model.Log{Id: 800021, CreatedAt: hour + 70, Type: model.LogTypeConsume, ChannelId: channel.Id, UserId: 81, Username: "test-member", ModelName: "deepseek-flash", Group: "default", PromptTokens: 100, CompletionTokens: 10, Quota: 14, Other: metadata}
+						require.NoError(t, model.MigrateDashboardFinance())
+						require.False(t, logs.Migrator().HasTable(&model.ChannelKeyDashboardSnapshot{}))
+						if separate {
+							require.NoError(t, model.InitChannelKeyDashboardSnapshots(true))
+						}
+						require.NoError(t, logs.Create(&log).Error)
+						// Upgrade a populated log DB and a clean DB, then run the same
+						// migration again with an existing checkpoint.
+						require.NoError(t, model.InitChannelKeyDashboardSnapshots(true))
+						if separate {
+							assert.False(t, db.Migrator().HasTable(&model.ChannelKeyDashboardSnapshot{}))
+						}
+						query := model.DashboardQuery{From: hour * 1000, To: (hour + 3600) * 1000, IntervalMS: 60000,
+							Queries: []model.DashboardTarget{{Metric: "channel_key_tokens", RefID: "tokens", Instant: true, Filters: model.DashboardFilters{Channels: []int{channel.Id}}}, {Metric: "channel_key_official_cost", RefID: "cost", Instant: true, Filters: model.DashboardFilters{Channels: []int{channel.Id}}}}}
+						// A new main handle means an empty process cache, with the same
+						// physical channels and the same durable log store.
+						refresh := func(want float64) *model.DashboardQueryResult {
+							t.Helper()
+							model.DB = db.Session(&gorm.Session{NewDB: true})
+							done, err := service.RefreshChannelKeyDashboardHour(ctx, channel.Id, hour)
+							require.NoError(t, err)
+							require.True(t, done)
+							got := service.QueryChannelKeyDashboard(ctx, query)
+							require.Len(t, got.Series, 2)
+							require.Len(t, got.Series[0].Points, 1)
+							require.NotNil(t, got.Series[0].Points[0].Value)
+							assert.Equal(t, want, *got.Series[0].Points[0].Value)
+							return got
+						}
+						original := refresh(110)
+						payload := model.LoadChannelKeySnapshot(ctx, logs, channel.Id, hour)
+						require.NotEmpty(t, payload)
+						assert.NotContains(t, string(payload), "private sample body")
+						assert.NotContains(t, string(payload), channel.Key)
+						assert.NotContains(t, string(payload), "request_body")
+						require.NoError(t, model.InitChannelKeyDashboardSnapshots(true))
+						assert.Equal(t, payload, model.LoadChannelKeySnapshot(ctx, logs, channel.Id, hour))
+						var fetched []int
+						const track = "test:count_cold_log_reads"
+						require.NoError(t, logs.Callback().Query().After("gorm:query").Register(track, func(tx *gorm.DB) {
+							if rows, ok := tx.Statement.Dest.(*[]model.Log); ok {
+								for _, v := range *rows {
+									fetched = append(fetched, v.Id)
+								}
+							}
+						}))
+						t.Cleanup(func() { assert.NoError(t, logs.Callback().Query().Remove(track)) })
+						assert.Equal(t, original, refresh(110))
+						assert.Empty(t, fetched, "restoring a closed hour must not fetch log bodies")
+						late := log
+						late.Id, late.CreatedAt = 800022, hour+5
+						require.NoError(t, logs.Create(&late).Error)
+						refresh(220)
+						assert.Equal(t, []int{late.Id}, fetched, "high-ID late arrival must not replay the prefix")
+						require.NoError(t, logs.Model(&model.Log{}).Where("id = ?", log.Id).Update("other", strings.Replace(metadata, `"input_tokens_total":100`, `"input_tokens_total":50`, 1)).Error)
+						refresh(170)
+						require.NoError(t, logs.Delete(&late).Error)
+						refresh(60)
+						require.NoError(t, logs.Model(&model.ChannelKeyDashboardSnapshot{}).Where("hour = ?", hour).Update("payload", []byte("broken")).Error)
+						assert.Empty(t, model.LoadChannelKeySnapshot(ctx, logs, channel.Id, hour))
+						refresh(60)
+						require.NotEmpty(t, model.LoadChannelKeySnapshot(ctx, logs, channel.Id, hour))
+						var hours int64
+						require.NoError(t, logs.Model(&model.ChannelKeyDashboardSnapshot{}).Where("channel_id = ? AND hour = ?", channel.Id, hour).Count(&hours).Error)
+						assert.Equal(t, int64(1), hours)
+						require.NoError(t, model.PruneChannelKeySnapshots(ctx, logs, hour+3600))
+						assert.Empty(t, model.LoadChannelKeySnapshot(ctx, logs, channel.Id, hour))
+						var kept model.Log
+						require.NoError(t, logs.First(&kept, "id = ?", log.Id).Error)
+						assert.Equal(t, log.Quota, kept.Quota)
+					})
+				}
+			})
 			t.Run("channel key management projection", func(t *testing.T) {
 				require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.ChannelBalanceSample{}))
 				require.NoError(t, model.MigrateDashboardFinance())
@@ -1321,7 +1447,9 @@ func TestDashboardQueryDatabaseMatrix(t *testing.T) {
 						require.NoError(t, db.Create(&next).Error)
 					}
 				}))
-				done, err = service.RefreshChannelKeyDashboardHour(ctx, 7001, hour)
+				// Request edge detail to force a real page read even when the
+				// previously published full-hour totals already match.
+				done, err = service.RefreshChannelKeyDashboardHour(ctx, 7001, hour, true)
 				require.NoError(t, err)
 				require.True(t, done)
 				require.NoError(t, db.Callback().Query().Remove(hook))

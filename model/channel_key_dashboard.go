@@ -2,19 +2,99 @@ package model
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"sync/atomic"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
+// ChannelKeyDashboardSnapshot is disposable, one row per channel and hour
+// in the log DB. Only the background projector writes it. There is no trigger
+// or dependency on this table in the relay, log import or settlement paths.
+type ChannelKeyDashboardSnapshot struct {
+	ChannelID int    `gorm:"primaryKey;autoIncrement:false"`
+	Hour      int64  `gorm:"primaryKey;autoIncrement:false"`
+	Checksum  string `gorm:"size:64"`
+	Payload   []byte
+}
+
+var channelKeySnapshotDB atomic.Pointer[gorm.DB]
+
+func InitChannelKeyDashboardSnapshots(migrate bool) error {
+	channelKeySnapshotDB.Store(nil)
+	if LOG_DB == nil || common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return nil
+	}
+	if migrate {
+		if err := LOG_DB.AutoMigrate(&ChannelKeyDashboardSnapshot{}); err != nil {
+			return err
+		}
+	} else if !LOG_DB.Migrator().HasTable(&ChannelKeyDashboardSnapshot{}) {
+		return nil
+	}
+	channelKeySnapshotDB.Store(LOG_DB)
+	return nil
+}
+
+func ChannelKeySnapshotsEnabled(db *gorm.DB) bool {
+	return db != nil && channelKeySnapshotDB.Load() == db
+}
+
+func LoadChannelKeySnapshot(ctx context.Context, db *gorm.DB, channelID int, hour int64) []byte {
+	if !ChannelKeySnapshotsEnabled(db) {
+		return nil
+	}
+	var row ChannelKeyDashboardSnapshot
+	if err := db.WithContext(ctx).Where("channel_id = ? AND hour = ?", channelID, hour).Limit(1).Find(&row).Error; err != nil || len(row.Payload) == 0 || len(row.Payload) > 1<<20 {
+		return nil
+	}
+	sum := sha256.Sum256(row.Payload)
+	if hex.EncodeToString(sum[:]) != row.Checksum {
+		return nil
+	}
+	return row.Payload
+}
+
+func StoreChannelKeySnapshot(ctx context.Context, db *gorm.DB, channelID int, hour int64, payload []byte) error {
+	if !ChannelKeySnapshotsEnabled(db) || len(payload) == 0 || len(payload) > 1<<20 {
+		return nil
+	}
+	sum := sha256.Sum256(payload)
+	row := ChannelKeyDashboardSnapshot{ChannelID: channelID, Hour: hour, Checksum: hex.EncodeToString(sum[:]), Payload: payload}
+	return db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "channel_id"}, {Name: "hour"}},
+		DoUpdates: clause.AssignmentColumns([]string{"checksum", "payload"}),
+	}).Create(&row).Error
+}
+
+func PruneChannelKeySnapshots(ctx context.Context, db *gorm.DB, before int64) error {
+	if !ChannelKeySnapshotsEnabled(db) {
+		return nil
+	}
+	return db.WithContext(ctx).Where("hour < ?", before).Delete(&ChannelKeyDashboardSnapshot{}).Error
+}
+
+func ListDeepSeekDashboardChannels(ctx context.Context) ([]int, error) {
+	var ids []int
+	err := DB.WithContext(ctx).Model(&Channel{}).Where("type = ? AND status = ?", constant.ChannelTypeDeepSeek, common.ChannelStatusEnabled).
+		Order("id").Limit(8).Pluck("id", &ids).Error
+	return ids, err
+}
+
 // ChannelKeyDashboardSource is a read-only signature of one channel/hour. The
 // count also detects a lower log ID committed after a higher ID was observed.
 type ChannelKeyDashboardSource struct {
-	Count       int64
-	FirstID     int
-	LastID      int
-	PrefixCount int64
-	Revision    int64
+	Count         int64
+	FirstID       int
+	LastID        int
+	PrefixCount   int64
+	Revision      int64
+	RowVersion    int64
+	PrefixVersion int64
 }
 
 type ChannelKeyDashboardChannel struct {
@@ -41,8 +121,17 @@ func channelKeyDashboardLogs(db *gorm.DB, channelID int, hour int64) *gorm.DB {
 
 func ReadChannelKeyDashboardSource(ctx context.Context, db *gorm.DB, channelID int, hour int64, after int) (ChannelKeyDashboardSource, error) {
 	var result ChannelKeyDashboardSource
-	err := channelKeyDashboardLogs(db.WithContext(ctx), channelID, hour).
-		Select("COUNT(*) AS count, COALESCE(MIN(id), 0) AS first_id, COALESCE(MAX(id), 0) AS last_id, COALESCE(SUM(CASE WHEN id <= ? THEN 1 ELSE 0 END), 0) AS prefix_count", after).Scan(&result).Error
+	fields := "COUNT(*) AS count, COALESCE(MIN(id), 0) AS first_id, COALESCE(MAX(id), 0) AS last_id, COALESCE(SUM(CASE WHEN id <= ? THEN 1 ELSE 0 END), 0) AS prefix_count"
+	args := []any{after}
+	// On PostgreSQL xmin catches changes to errors and token fields outside
+	// the finance triggers without fetching the (often toasted) JSON. Check
+	// the old prefix separately so a simultaneous append cannot mask an edit.
+	if common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+		const version = "CAST(CAST(logs.xmin AS TEXT) AS BIGINT)"
+		fields += ", COALESCE(SUM(" + version + "),0) AS row_version, COALESCE(SUM(CASE WHEN id <= ? THEN " + version + " ELSE 0 END),0) AS prefix_version"
+		args = append(args, after)
+	}
+	err := channelKeyDashboardLogs(db.WithContext(ctx), channelID, hour).Select(fields, args...).Scan(&result).Error
 	if err != nil {
 		return result, err
 	}
