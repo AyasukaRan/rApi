@@ -9,6 +9,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +67,7 @@ type channelKeyDashboardHour struct {
 	detailed    bool
 	persisted   bool
 	balances    []model.ChannelBalanceSample
+	balanceIDs  map[string]string
 }
 type channelKeyDashboardEntry struct {
 	used, checked, detailUsed time.Time
@@ -460,6 +462,15 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 			break
 		}
 		cursor = rows[len(rows)-1].ID
+	}
+	if len(work.balances) > 0 {
+		// Resolve the observed balance history against the same channel used
+		// above. Key positions and masked previews can change between hours.
+		history, err := balanceChannel.BalanceHistoryIdentityByKey()
+		if err != nil {
+			return false, err
+		}
+		work.balanceIDs = history
 	}
 	if !work.persisted {
 		work.persisted = storeChannelKeyHour(ctx, key, work)
@@ -878,11 +889,33 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 	return series
 }
 
+// Missing historical members must never assign a shared account's entire
+// decrease to just its surviving keys. Use only the Key series' opaque IDs.
+func dashboardAccountMembers(histories []string, keyByHistory map[string]string) string {
+	keys := make([]string, len(histories))
+	for i, history := range histories {
+		key := keyByHistory[history]
+		if key == "" {
+			return ""
+		}
+		keys[i] = key
+	}
+	return strings.Join(keys, ",")
+}
+
 func channelKeyDashboardBalances(query model.DashboardQuery, target model.DashboardTarget, hours map[int64]*channelKeyDashboardHour, coverage *model.DashboardCoverage) []model.DashboardSeries {
 	coverage.Source, coverage.Reason = "channel_history", "channel_balance_shared_inference"
 	var samples []model.ChannelBalanceSample
+	keyByHistory := make(map[string]string)
 	for _, data := range hours {
 		samples = append(samples, data.balances...)
+		if target.Instant {
+			for key, history := range data.balanceIDs {
+				if data.labels[key] != "" {
+					keyByHistory[history] = key
+				}
+			}
+		}
 	}
 	slices.SortFunc(samples, func(a, b model.ChannelBalanceSample) int {
 		if a.CheckedAt < b.CheckedAt {
@@ -908,6 +941,7 @@ func channelKeyDashboardBalances(query model.DashboardQuery, target model.Dashbo
 	previousConfiguration := ""
 	values := map[string]map[int64]float64{}
 	labels := map[string]string{}
+	members := map[string]string{}
 	from, to, step := (query.From+999)/1000, (query.To+999)/1000, max(int64(1), coverage.EffectiveIntervalMS/1000)
 	coverage.ObservedFrom, coverage.ObservedUntil = 0, 0
 	for _, sample := range samples {
@@ -918,7 +952,7 @@ func channelKeyDashboardBalances(query model.DashboardQuery, target model.Dashbo
 		type interval struct {
 			decrease  decimal.Decimal
 			ids       []string
-			names     []string
+			numbers   []int
 			at, start int64
 			currency  string
 		}
@@ -961,7 +995,7 @@ func channelKeyDashboardBalances(query model.DashboardQuery, target model.Dashbo
 			}
 			entry.start, entry.at = min(entry.start, before.at), max(entry.at, now.at)
 			entry.ids = append(entry.ids, id)
-			entry.names = append(entry.names, fmt.Sprintf("Key #%d", reading.Index+1))
+			entry.numbers = append(entry.numbers, reading.Index+1)
 		}
 		previous = current // failures, removed keys and missing readings break continuity
 		for _, entry := range intervals {
@@ -982,12 +1016,19 @@ func channelKeyDashboardBalances(query model.DashboardQuery, target model.Dashbo
 			}
 			coverage.ObservedUntil = max(coverage.ObservedUntil, entry.at*1000)
 			slices.Sort(entry.ids)
-			slices.Sort(entry.names)
+			slices.Sort(entry.numbers)
+			numbers := make([]string, len(entry.numbers))
+			for i, number := range entry.numbers {
+				numbers[i] = strconv.Itoa(number)
+			}
 			hash := sha256.Sum256([]byte(strings.Join(entry.ids, "/")))
 			id := hex.EncodeToString(hash[:])
-			labels[id] = strings.Join(entry.names, " / ")
+			labels[id] = "Key #" + strings.Join(numbers, ",")
 			if values[id] == nil {
 				values[id] = map[int64]float64{}
+				if target.Instant {
+					members[id] = dashboardAccountMembers(entry.ids, keyByHistory)
+				}
 			}
 			bucket := max(from, entry.at-entry.at%step)
 			if target.Instant {
@@ -1013,6 +1054,9 @@ func channelKeyDashboardBalances(query model.DashboardQuery, target model.Dashbo
 	result := make([]model.DashboardSeries, 0, len(ids))
 	for _, id := range ids {
 		item := model.DashboardSeries{RefID: target.RefID, Metric: target.Metric, Labels: map[string]string{"account": labels[id], "account_identity": id, "currency": "CNY"}, Points: []model.DashboardPoint{}}
+		if members[id] != "" {
+			item.Labels["account_keys"] = members[id]
+		}
 		for bucket := from - from%step; bucket < to; bucket += step {
 			at := max(from, bucket)
 			point := model.DashboardPoint{Ts: at * 1000}

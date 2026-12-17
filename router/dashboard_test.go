@@ -1353,6 +1353,11 @@ func TestDashboardQueryDatabaseMatrix(t *testing.T) {
 						} else if item.Metric == "channel_account_balance_decrease" {
 							require.NotNil(t, item.Points[0].Value)
 							assert.Equal(t, float64(15), *item.Points[0].Value, "shared balances are counted once across the interval")
+							assert.Equal(t, "Key #1,2", item.Labels["account"])
+							assert.ElementsMatch(t, []string{views[0].KeyIdentity, views[1].KeyIdentity}, strings.Split(item.Labels["account_keys"], ","))
+							for _, history := range identities {
+								assert.NotContains(t, item.Labels["account_keys"], history)
+							}
 						}
 					}
 					for _, coverage := range multi.Coverage {
