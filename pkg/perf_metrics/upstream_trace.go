@@ -187,7 +187,23 @@ func upstreamHTTPCause(err error) string {
 	if errors.As(err, &timeout) && timeout.Timeout() {
 		return "timeout"
 	}
+	if DeepSeekPingLost(err) {
+		return "ping_lost"
+	}
 	return "other"
+}
+
+// net/http closes the connection on a failed health check. Its bundled
+// HTTP/2 client exposes no sentinel for this particular transport error.
+func DeepSeekPingLost(err error) bool {
+	for err != nil {
+		inner := errors.Unwrap(err)
+		if inner == nil {
+			return err.Error() == "http2: client connection lost"
+		}
+		err = inner
+	}
+	return false
 }
 
 func upstreamHTTPClientState(ctx context.Context) string {

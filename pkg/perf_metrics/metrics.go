@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -61,8 +62,14 @@ func InitContext(ctx context.Context) func() {
 	}
 	stopObservations := StartDashboardObservations(ctx)
 	ctx, cancel := context.WithCancel(ctx)
+	var journalDone <-chan struct{}
 	if connections != nil {
-		go connections.run(ctx)
+		// STDOUT-only deployments still mount the private persistent log volume.
+		dir := *common.LogDir
+		if dir == "" {
+			dir = "/app/logs"
+		}
+		journalDone = connections.start(ctx, filepath.Join(dir, "deepseek-connections"))
 	}
 	done := make(chan struct{})
 	go func() {
@@ -74,6 +81,13 @@ func InitContext(ctx context.Context) func() {
 		stopObservations()
 		stopCacheHits()
 		<-done
+		if journalDone != nil {
+			// A stalled disk must never hold a gateway shutdown open.
+			select {
+			case <-journalDone:
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
 	})
 }
 

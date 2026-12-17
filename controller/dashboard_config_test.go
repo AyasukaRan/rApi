@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
@@ -354,6 +355,67 @@ func TestDashboardStreamProgressiveSnapshot(t *testing.T) {
 	t.Setenv("DASHBOARD_BUSINESS_SOURCES", "")
 	t.Setenv("DASHBOARD_BUSINESS_SOURCE", "")
 	t.Setenv("DASHBOARD_METRIC_NODES", "")
+	t.Run("historical Key tables stay subscribed until the cold hour is ready", func(t *testing.T) {
+		require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Log{}, &model.ChannelBalanceSample{}))
+		ch := model.Channel{Id: 91, Name: "DeepSeek", Type: constant.ChannelTypeDeepSeek, Key: "synthetic-key-for-dashboard"}
+		require.NoError(t, db.Create(&ch).Error)
+		hour := time.Now().UTC().Truncate(time.Hour).Add(-48 * time.Hour).Unix()
+		identity := ch.KeyIdentity(ch.Key)
+		meta := fmt.Sprintf(`{"cache_tokens":20,"input_tokens_total":100,"request_path":"/v1/chat/completions","admin_info":{"official_usage_key_identity":%q,"usage_billing_path":"upstream","upstream_usage_verified":true}}`, identity)
+		require.NoError(t, db.Create(&model.Log{Id: 310001, ChannelId: ch.Id, CreatedAt: hour + 1, Type: model.LogTypeConsume, ModelName: "deepseek-flash", PromptTokens: 100, CompletionTokens: 10, Other: meta}).Error)
+		ids, err := ch.BalanceHistoryIdentityByKey()
+		require.NoError(t, err)
+		for i, v := range []string{"100", "92"} {
+			at := hour + int64(i+1)*60
+			encoded, err := common.Marshal([]model.ChannelKeyBalance{{HistoryIdentity: ids[identity], RawBalance: v, RawCurrency: "CNY", ObservedAt: at}})
+			require.NoError(t, err)
+			require.NoError(t, db.Create(&model.ChannelBalanceSample{ChannelID: ch.Id, CheckedAt: at, ConfigurationHash: "same", Success: true, KeyBalancesJSON: string(encoded)}).Error)
+		}
+		rolling := false
+		q := model.DashboardQuery{From: hour * 1000, To: (hour + 3600) * 1000, IntervalMS: 60000, Rolling: &rolling, PointDeltas: true}
+		for _, metric := range []string{"channel_key_tokens", "channel_key_official_cost", "channel_account_balance_decrease"} {
+			q.Queries = append(q.Queries, model.DashboardTarget{RefID: metric, Metric: metric, Instant: true, Filters: model.DashboardFilters{Channels: []int{ch.Id}}})
+		}
+		router := gin.New()
+		router.POST("/api/dashboard/stream", middleware.AdminAuth(), StreamDashboard)
+		server := httptest.NewServer(router)
+		defer server.Close()
+		body, err := common.Marshal(q)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/api/dashboard/stream", bytes.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Dashboard-Progressive", "1")
+		resp, err := server.Client().Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		reader := bufio.NewReader(resp.Body)
+		event, first := readDashboardStreamTestEvent(t, reader)
+		require.Equal(t, "snapshot", event)
+		require.NotNil(t, first.Complete)
+		require.False(t, *first.Complete)
+		require.Len(t, first.Coverage, 3)
+		for _, item := range first.Coverage {
+			assert.Equal(t, "channel_key_aggregation_pending", item.Reason)
+		}
+		event, next := readDashboardStreamTestEvent(t, reader)
+		require.Equal(t, "update", event)
+		require.NotNil(t, next.Complete)
+		require.True(t, *next.Complete)
+		values := map[string]float64{}
+		for _, series := range next.Series {
+			require.Len(t, series.Points, 1)
+			require.NotNil(t, series.Points[0].Value)
+			values[series.Metric] = *series.Points[0].Value
+		}
+		assert.Equal(t, 110.0, values["channel_key_tokens"])
+		assert.Positive(t, values["channel_key_official_cost"])
+		assert.Equal(t, 8.0, values["channel_account_balance_decrease"])
+	})
 	for _, test := range []struct {
 		name, fast string
 		onlySlow   bool

@@ -18,6 +18,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -212,6 +213,69 @@ func TestFourShardHTTP2ReusesExactlyFourConnections(t *testing.T) {
 	defer mu.Unlock()
 	assert.Equal(t, uint32(0), nonHTTP2Count.Load())
 	assert.Len(t, addrs, 4, "four shards must establish and reuse exactly four connections")
+}
+
+func TestDeepSeekHTTP2ProbePoolIsolation(t *testing.T) {
+	initDefaultHTTPClientFixture(t)
+	common.RelayHTTP2PingIdleTimeout = 0
+	for _, proxy := range []string{"", "http://proxy.example:8080"} {
+		policy := NormalizeHTTPTransportPolicy(dto.ChannelSettings{HTTP2ConnectionShards: 8})
+		normal, err := GetHttpClientWithProxyPolicy(proxy, policy)
+		require.NoError(t, err)
+		policy.DeepSeek = true
+		ds, err := GetHttpClientWithProxyPolicy(proxy, policy)
+		require.NoError(t, err)
+		assert.NotSame(t, normal, ds)
+		reused, err := GetHttpClientWithProxyPolicy(proxy, policy)
+		require.NoError(t, err)
+		assert.Same(t, ds, reused)
+		for i, rt := range ds.Transport.(*shardedRoundTripper).shards {
+			config := rt.(*http.Transport).HTTP2
+			require.NotNil(t, config)
+			assert.Equal(t, 30*time.Second, config.SendPingTimeout)
+			assert.Equal(t, 15*time.Second, config.PingTimeout)
+			other := normal.Transport.(*shardedRoundTripper).shards[i].(*http.Transport)
+			assert.True(t, other.HTTP2 == nil || other.HTTP2.SendPingTimeout == 0)
+		}
+	}
+}
+
+func TestDeepSeekRetrySkipsTimedOutSocketsWithoutAffectingOtherRequests(t *testing.T) {
+	withRelayHTTPTransportSettings(t)
+	server := startHTTP2TLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Peer", r.RemoteAddr)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	policy := HTTPTransportPolicy{Protocol: dto.HTTPProtocolAuto, Shards: 3, DeepSeek: true}
+	client := newHTTPClientWithPolicyAndTLS(policy, testTLSClientConfig(t, server))
+	t.Cleanup(client.CloseIdleConnections)
+	request := func(c *gin.Context, attempt int) string {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+		require.NoError(t, err)
+		local := *client
+		local.Transport = DeepSeekAttemptTransport(c, req, client.Transport, attempt)
+		response, err := local.Do(req)
+		require.NoError(t, err)
+		drainClose(t, response)
+		require.Equal(t, 2, response.ProtoMajor)
+		return response.Header.Get("Peer")
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	other, _ := gin.CreateTestContext(httptest.NewRecorder())
+	first := request(c, 0)
+	AvoidTimedOutDeepSeekShard(c, 0)
+	second, third := request(other, 0), request(other, 0)
+	require.NotEqual(t, first, second)
+	require.NotEqual(t, second, third)
+	require.NotEqual(t, third, first)
+	// Two other requests have wrapped the shared cursor back to the
+	// failed socket. They can still use it, but this retry must skip it.
+	assert.Equal(t, second, request(c, 1))
+	AvoidTimedOutDeepSeekShard(c, 1)
+	assert.Equal(t, third, request(c, 2))
+	AvoidTimedOutDeepSeekShard(c, 2)
+	assert.Equal(t, first, request(c, 3), "a full round skips the most recent timeout")
+	assert.Equal(t, first, request(other, 0), "the normal cursor still advances exactly once per attempt")
 }
 
 func TestForcedHTTP1AgainstHTTP2Server(t *testing.T) {

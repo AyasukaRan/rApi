@@ -1811,6 +1811,73 @@ func TestDeepSeekHTTPTrace(t *testing.T) {
 	})
 }
 
+func TestDeepSeekConnectionJournal(t *testing.T) {
+	dir := t.TempDir()
+	at := time.Date(2026, 12, 17, 0, 0, 0, 0, deepSeekJournalZone)
+	f := func(day string) string { return filepath.Join(dir, "connections-"+day+".log") }
+	j := deepSeekJournal{dir: dir, runID: 1}
+	for _, name := range []string{f("2026-12-09"), f("2026-12-10"), f("not-a-date"), filepath.Join(dir, "gateway.log")} {
+		require.NoError(t, os.WriteFile(name, []byte("keep"), 0600))
+	}
+	ok, err := j.append(at, "deepseek_connection event=sample id=1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.NoFileExists(t, f("2026-12-09"))
+	assert.FileExists(t, f("2026-12-10"))
+	assert.FileExists(t, f("not-a-date"))
+	assert.FileExists(t, filepath.Join(dir, "gateway.log"))
+	restarted := deepSeekJournal{dir: dir, runID: 2}
+	ok, err = restarted.append(at, "deepseek_connection event=close id=1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	today := f("2026-12-17")
+	data, err := os.ReadFile(today)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "run=1 deepseek_connection event=sample id=1\n")
+	assert.Contains(t, string(data), "run=2 deepseek_connection event=close id=1\n")
+	st, err := os.Stat(today)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0600), st.Mode().Perm())
+	require.NoError(t, os.Truncate(today, deepSeekJournalSampleLimit))
+	ok, err = j.append(at, "deepseek_connection event=sample id=2")
+	require.NoError(t, err)
+	assert.False(t, ok)
+	ok, err = j.append(at, "deepseek_connection event=request_error id=2")
+	require.NoError(t, err)
+	assert.True(t, ok, "reserve space for errors")
+	require.NoError(t, os.Truncate(today, deepSeekJournalDayLimit))
+	ok, err = j.append(at, "deepseek_connection event=close id=2")
+	require.NoError(t, err)
+	assert.False(t, ok)
+	ok, err = j.append(at.Add(24*time.Hour), "deepseek_connection event=sample id=3")
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.NoFileExists(t, f("2026-12-10"))
+	assert.FileExists(t, f("2026-12-18"))
+}
+
+func TestDeepSeekPingLossWithBlockedJournal(t *testing.T) {
+	p := newPrometheusMetrics("blocked-journal")
+	m := p.connections
+	s := &deepSeekConnection{monitor: m, id: 1, opened: time.Now()}
+	m.slots[0].Store(s)
+	m.acquire(&deepSeekWireConn{stats: s})
+	s.observeEnd("close", nil)
+	s.closed.Store(true)
+	err := errors.New("http2: client connection lost")
+	response := &upstreamHTTPBody{source: io.NopCloser(iotest.ErrReader(err)), socket: s, metrics: p, client: t.Context(), started: time.Now(), connection: "reused", protocol: "http2"}
+	_, readErr := io.ReadAll(response)
+	require.ErrorIs(t, readErr, err)
+	require.NoError(t, response.Close())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	m.run(ctx, make(chan string)) // nobody is accepting diagnostic lines
+	result := httptest.NewRecorder()
+	p.handler.ServeHTTP(result, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	assert.Contains(t, result.Body.String(), `new_api_deepseek_connection_closed_total{cause="ping_lost"} 1`)
+	assert.Contains(t, result.Body.String(), "new_api_deepseek_connection_log_dropped_total 2\n")
+}
+
 type upstreamTraceTestBody struct {
 	io.ReadCloser
 	entered chan struct{}

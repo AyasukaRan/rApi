@@ -103,10 +103,6 @@ func testRelayDeepSeekBufferedChat(t *testing.T, kind, dsn string) {
 	require.NoError(t, db.Create(token).Error)
 	ch := &model.Channel{Name: "buffer-chat", Type: constant.ChannelTypeDeepSeek, Key: "synthetic-fixture-key", Models: "deepseek-chat", Group: "default", Status: common.ChannelStatusEnabled, BaseURL: common.GetPointer("http://fixture.invalid")}
 	require.NoError(t, ch.Insert())
-	client, err := service.GetHttpClientWithProxyPolicy("", service.NormalizeHTTPTransportPolicy(dto.ChannelSettings{}))
-	require.NoError(t, err)
-	oldTransport := client.Transport
-	t.Cleanup(func() { client.Transport = oldTransport })
 	const usage = `{"prompt_tokens":100,"completion_tokens":7,"total_tokens":107,"prompt_cache_hit_tokens":80,"prompt_cache_miss_tokens":20,"completion_tokens_details":{"reasoning_tokens":3},"server_tool_use":{"tool_search":0},"future_usage":{"integer":9007199254740993}}`
 	const first = ": heartbeat\r\n\r\ndata: {\"id\":\"upstream-private-id\",\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-chat\",\"choices\":[{\"index\":1,\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"x\\\":\"}}]},\"finish_reason\":null},{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"think \"},\"logprobs\":{\"reasoning_content\":[{\"token\":\"think\",\"logprob\":-0.1}]},\"finish_reason\":null}]}\r\n\r\n"
 	const second = `data: {"choices":[{"index":0,"delta":{"role":null},"finish_reason":null},{"index":1,"delta":{"role":null,"tool_calls":[{"index":0,"id":null,"type":null,"function":{"name":null}}]},"finish_reason":null}]}` + "\n\n" +
@@ -219,6 +215,12 @@ func testRelayDeepSeekBufferedChat(t *testing.T, kind, dsn string) {
 			var c *gin.Context
 			var recorder *httptest.ResponseRecorder
 			var responseBody *relayCancelOnReadBody
+			policy := service.NormalizeHTTPTransportPolicy(settings)
+			policy.DeepSeek = ch.Type == constant.ChannelTypeDeepSeek
+			client, err := service.GetHttpClientWithProxyPolicy("", policy)
+			require.NoError(t, err)
+			oldTransport := client.Transport
+			t.Cleanup(func() { client.Transport = oldTransport })
 			client.Transport = channelProbeTestTransport(func(req *http.Request) (*http.Response, error) {
 				attempts++
 				captured, err = io.ReadAll(req.Body)
@@ -1297,8 +1299,7 @@ func testRelayClientCanceledResponseBody(t *testing.T, kind, dsn string) {
 	require.NoError(t, db.Create(user).Error)
 	ch := &model.Channel{Name: "cancel-body", Type: constant.ChannelTypeDeepSeek, Key: "private-fixture-key", Models: "deepseek-chat", Group: "default", Status: common.ChannelStatusEnabled, BaseURL: common.GetPointer("http://fixture.invalid")}
 	require.NoError(t, ch.Insert())
-	client, err := service.GetHttpClientWithProxyPolicy("", service.NormalizeHTTPTransportPolicy(dto.ChannelSettings{}))
-	require.NoError(t, err)
+	client := deepSeekFixtureClient(t)
 	originalTransport := client.Transport
 	t.Cleanup(func() { client.Transport = originalTransport })
 	for _, fixture := range []struct {

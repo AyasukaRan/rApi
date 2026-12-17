@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/gin-gonic/gin"
 )
 
 // shardedRoundTripper fans requests for each origin across N independent
@@ -55,8 +56,10 @@ func (s *shardedRoundTripper) pickShard(origin string) uint32 {
 }
 
 func (s *shardedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	origin := originKey(req)
-	idx := s.pickShard(origin)
+	return s.roundTripShard(req, s.pickShard(originKey(req)))
+}
+
+func (s *shardedRoundTripper) roundTripShard(req *http.Request, idx uint32) (*http.Response, error) {
 	resp, err := s.shards[idx].RoundTrip(req)
 	if common.DebugEnabled {
 		proto := ""
@@ -79,6 +82,60 @@ func (s *shardedRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		)
 	}
 	return resp, err
+}
+
+const deepSeekShardKey = "relay.deepseek.shard"
+
+// The selection belongs to one logical relay. A credential change on retry
+// does not change the underlying pool. Never evict a shared transport here.
+type deepSeekShard struct {
+	pool         *shardedRoundTripper
+	origin       string
+	attempt      int
+	index, avoid uint32
+}
+
+func (s *deepSeekShard) RoundTrip(req *http.Request) (*http.Response, error) {
+	return s.pool.roundTripShard(req, s.index)
+}
+
+// DeepSeekAttemptTransport binds only the relay's shallow copy of the client.
+// The normal per-origin rotation advances once, including on retries.
+func DeepSeekAttemptTransport(c *gin.Context, req *http.Request, transport http.RoundTripper, attempt int) http.RoundTripper {
+	pool, ok := transport.(*shardedRoundTripper)
+	if !ok || !pool.policy.DeepSeek || pool.n < 2 || c == nil {
+		return transport
+	}
+	origin := originKey(req)
+	shard := &deepSeekShard{pool: pool, origin: origin, attempt: attempt, index: pool.pickShard(origin)}
+	value, _ := c.Get(deepSeekShardKey)
+	if prev, ok := value.(*deepSeekShard); ok && prev.pool == pool && prev.origin == origin {
+		shard.avoid = prev.avoid
+		for range pool.n {
+			if shard.avoid&(1<<shard.index) == 0 {
+				break
+			}
+			shard.index = (shard.index + 1) % pool.n
+		}
+	}
+	c.Set(deepSeekShardKey, shard)
+	return shard
+}
+
+func AvoidTimedOutDeepSeekShard(c *gin.Context, attempt int) {
+	value, _ := c.Get(deepSeekShardKey)
+	shard, ok := value.(*deepSeekShard)
+	if !ok || shard.attempt != attempt {
+		return
+	}
+	next := *shard
+	next.avoid |= 1 << shard.index
+	// A request may outlive a whole round. Still allow the next attempt
+	// on a different shard even if every shard previously timed out.
+	if next.avoid == (1<<shard.pool.n)-1 {
+		next.avoid = 1 << shard.index
+	}
+	c.Set(deepSeekShardKey, &next)
 }
 
 func (s *shardedRoundTripper) CloseIdleConnections() {
@@ -126,6 +183,16 @@ func applyHTTPTransportPolicy(transport *http.Transport, policy HTTPTransportPol
 	if policy.Protocol == dto.HTTPProtocolHTTP1 {
 		applyHTTP1Force(transport)
 		return
+	}
+	if policy.DeepSeek {
+		var config http.HTTP2Config
+		if transport.HTTP2 != nil {
+			config = *transport.HTTP2
+		}
+		// An acknowledged probe keeps even a long, silent generation alive.
+		config.SendPingTimeout = 30 * time.Second
+		config.PingTimeout = 15 * time.Second
+		transport.HTTP2 = &config
 	}
 	transport.ForceAttemptHTTP2 = true
 	transport.DisableKeepAlives = false

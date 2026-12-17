@@ -426,6 +426,29 @@ func TestGroupKeyRoutingDatabaseMatrix(t *testing.T) {
 	}
 }
 
+func deepSeekFixtureClient(t *testing.T) *http.Client {
+	t.Helper()
+	policy := service.NormalizeHTTPTransportPolicy(kitdto.ChannelSettings{})
+	policy.DeepSeek = true
+	client, err := service.GetHttpClientWithProxyPolicy("", policy)
+	require.NoError(t, err)
+	return client
+}
+
+func deepSeekRoutingFixtureDB(t *testing.T, kind, dsn string) *gorm.DB {
+	t.Helper()
+	db := modelManagementDB(t, kind, dsn)
+	require.NoError(t, db.AutoMigrate(&model.PerfMetric{}, &model.ChannelPerfMetric{}, &model.ChannelModelActivity{}, &model.ChannelBalanceSample{}, &model.Log{}))
+	if kind == "sqlite" {
+		// The asynchronous observation worker and routing fixture both write
+		// to this isolated SQLite file. Serialize them to avoid SQLITE_BUSY.
+		pool, err := db.DB()
+		require.NoError(t, err)
+		pool.SetMaxOpenConns(1)
+	}
+	return db
+}
+
 func TestGroupKeyTierFailoverDatabaseMatrix(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	previousHeaderLimit := common.MultiKeyFailoverResponseHeaderTimeout
@@ -453,7 +476,7 @@ func TestGroupKeyTierFailoverDatabaseMatrix(t *testing.T) {
 		*affinity = previousAffinity
 	})
 	service.InitHttpClient()
-	client := service.GetHttpClient()
+	client := deepSeekFixtureClient(t)
 	previousTransport := client.Transport
 	t.Cleanup(func() { client.Transport = previousTransport })
 	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
@@ -461,8 +484,7 @@ func TestGroupKeyTierFailoverDatabaseMatrix(t *testing.T) {
 			if dialect.env != "" && os.Getenv(dialect.env) == "" {
 				t.Skip("set " + dialect.env + " to run this database")
 			}
-			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
-			require.NoError(t, db.AutoMigrate(&model.PerfMetric{}, &model.ChannelPerfMetric{}, &model.ChannelModelActivity{}, &model.ChannelBalanceSample{}, &model.Log{}))
+			db := deepSeekRoutingFixtureDB(t, dialect.kind, os.Getenv(dialect.env))
 			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false", "quota_setting.enable_free_model_pre_consume": "false"}))
 			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":2}`))
 			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"deepseek-flash":0}`))
@@ -715,24 +737,13 @@ func TestDeepSeekInvalidKeyFailoverDatabaseMatrix(t *testing.T) {
 		constant.CountToken, common.LogConsumeEnabled, common.RequestTraceEnabled, constant.ErrorLogEnabled = previousCount, previousLogs, previousTrace, previousErrorLogs
 	})
 	service.InitHttpClient()
-	client := service.GetHttpClient()
-	previousTransport := client.Transport
-	t.Cleanup(func() { client.Transport = previousTransport })
+	dsClient := deepSeekFixtureClient(t)
 	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
 		t.Run(dialect.kind, func(t *testing.T) {
 			if dialect.env != "" && os.Getenv(dialect.env) == "" {
 				t.Skip("set " + dialect.env + " to run this database")
 			}
-			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
-			require.NoError(t, db.AutoMigrate(&model.PerfMetric{}, &model.ChannelPerfMetric{}, &model.ChannelModelActivity{}, &model.ChannelBalanceSample{}, &model.Log{}))
-			if dialect.kind == "sqlite" {
-				// Serialize the observation worker and the credential transaction
-				// on this isolated database. SQLite cannot upgrade a competing
-				// read snapshot to a writer.
-				pool, err := db.DB()
-				require.NoError(t, err)
-				pool.SetMaxOpenConns(1)
-			}
+			db := deepSeekRoutingFixtureDB(t, dialect.kind, os.Getenv(dialect.env))
 			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false", "quota_setting.enable_free_model_pre_consume": "false"}))
 			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"fallback":1}`))
 			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"deepseek-flash":0}`))
@@ -823,6 +834,12 @@ func TestDeepSeekInvalidKeyFailoverDatabaseMatrix(t *testing.T) {
 							require.True(t, service.ShouldSkipRetryAfterChannelAffinityFailure(c))
 						}
 						var used []string
+						client := dsClient
+						if test.otherProvider {
+							client = service.GetHttpClient()
+						}
+						previousTransport := client.Transport
+						t.Cleanup(func() { client.Transport = previousTransport })
 						client.Transport = channelProbeTestTransport(func(request *http.Request) (*http.Response, error) {
 							key := strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer ")
 							used = append(used, key)

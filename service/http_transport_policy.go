@@ -17,7 +17,8 @@ type HTTPTransportPolicy struct {
 	Protocol                     string // dto.HTTPProtocolAuto or dto.HTTPProtocolHTTP1
 	Shards                       int    // 1..dto.MaxHTTP2ConnectionShards
 	TLSInsecureSkipVerify        bool
-	ResponseHeaderTimeoutSeconds int // positive values cap the global header timeout
+	ResponseHeaderTimeoutSeconds int  // positive values cap the global header timeout
+	DeepSeek                     bool // separate HTTP/2 health checks and connection pools
 }
 
 var httpTransportPolicyWarnings sync.Map
@@ -87,7 +88,11 @@ func warnHTTPTransportPolicyOnce(field, value string) {
 }
 
 func (p HTTPTransportPolicy) cacheKeyPart() string {
-	return fmt.Sprintf("%s|%d|%t|%d", p.Protocol, p.Shards, p.TLSInsecureSkipVerify, p.ResponseHeaderTimeoutSeconds)
+	key := fmt.Sprintf("%s|%d|%t|%d", p.Protocol, p.Shards, p.TLSInsecureSkipVerify, p.ResponseHeaderTimeoutSeconds)
+	if p.DeepSeek {
+		return key + "|deepseek"
+	}
+	return key
 }
 
 func (p HTTPTransportPolicy) String() string {

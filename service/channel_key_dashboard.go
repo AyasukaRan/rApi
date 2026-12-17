@@ -272,6 +272,11 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 				}
 			}
 		}
+		// Start at this hour's first matching ID. Scanning the entire historical
+		// primary key prefix can exhaust every slice before the first page.
+		if source.FirstID > 0 {
+			work.after = max(work.after, source.FirstID-1)
+		}
 		channelKeyDashboardCache.Lock()
 		entry.working = work
 		channelKeyDashboardCache.Unlock()

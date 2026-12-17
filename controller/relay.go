@@ -417,6 +417,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		retryingSameKey := false
 		var timeoutError interface{ Timeout() bool }
 		isTimeout := relayInfo.UpstreamRequestTimedOut || errors.Is(newAPIError, context.DeadlineExceeded) || (errors.As(newAPIError, &timeoutError) && timeoutError.Timeout()) || newAPIError.StatusCode == http.StatusRequestTimeout || newAPIError.StatusCode == http.StatusGatewayTimeout || newAPIError.StatusCode == 524
+		if channel.Type == constant.ChannelTypeDeepSeek && (isTimeout || perfmetrics.DeepSeekPingLost(newAPIError)) {
+			service.AvoidTimedOutDeepSeekShard(c, relayInfo.RetryIndex)
+		}
 		conversation := relayFormat == types.RelayFormatClaude
 		switch relayInfo.RelayMode {
 		case relayconstant.RelayModeChatCompletions, relayconstant.RelayModeCompletions, relayconstant.RelayModeGemini, relayconstant.RelayModeResponses, relayconstant.RelayModeResponsesCompact:

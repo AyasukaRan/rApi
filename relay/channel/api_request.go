@@ -562,7 +562,8 @@ func (body *headerDeadlineBody) Close() error {
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	recognitionUpload := info.RelayMode == constant.RelayModeToolsOCR || info.RelayMode == constant.RelayModeToolsASR || info.RelayMode == constant.RelayModeToolsTTS
 	keyFailover := !recognitionUpload && !info.IsChannelTest && info.ChannelMeta != nil && info.ChannelIsMultiKey && service.HasChannelKeyFailover(c)
-	bufferDeepSeekChat := info.ChannelMeta != nil && info.ChannelType == appconstant.ChannelTypeDeepSeek &&
+	deepSeek := info.ChannelMeta != nil && info.ChannelType == appconstant.ChannelTypeDeepSeek
+	bufferDeepSeekChat := deepSeek &&
 		info.RelayMode == constant.RelayModeChatCompletions && info.RelayFormat == types.RelayFormatOpenAI && !info.IsStream
 	if (info.IsChannelTest || keyFailover || bufferDeepSeekChat) && c.Request != nil {
 		// Adaptors may build a background-context request. Health checks must
@@ -570,6 +571,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		req = req.WithContext(c.Request.Context())
 	}
 	policy := service.NormalizeHTTPTransportPolicy(info.ChannelSetting)
+	policy.DeepSeek = deepSeek
 	if keyFailover && common2.MultiKeyFailoverResponseHeaderTimeout > 0 {
 		policy.ResponseHeaderTimeoutSeconds = common2.MultiKeyFailoverResponseHeaderTimeout
 	}
@@ -635,6 +637,9 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 				cancelHeaderWait()
 			}
 		})
+	}
+	if deepSeek && policy.Shards > 1 {
+		relayClient.Transport = service.DeepSeekAttemptTransport(c, req, client.Transport, info.RetryIndex)
 	}
 	req, upstreamTrace := perfmetrics.TraceUpstreamRequest(req, info, c.Request.Context())
 	resp, err := relayClient.Do(req)

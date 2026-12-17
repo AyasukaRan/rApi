@@ -429,6 +429,14 @@ type dashboardPointRemoval struct {
 	Timestamps []int64 `json:"timestamps"`
 }
 
+// Fixed-range clients disconnect after the first complete event. A finished
+// query can still be waiting on the shared channel-key worker.
+func dashboardStreamComplete(queried, rolling bool, coverage []model.DashboardCoverage) bool {
+	return queried && (rolling || !slices.ContainsFunc(coverage, func(item model.DashboardCoverage) bool {
+		return item.Reason == "channel_key_aggregation_pending"
+	}))
+}
+
 func dashboardSeriesKey(series model.DashboardSeries) string {
 	labels, _ := common.Marshal(series.Labels)
 	return series.RefID + "|" + series.Metric + "|" + string(labels)
@@ -720,9 +728,10 @@ func StreamDashboard(c *gin.Context) {
 			data = struct {
 				*model.DashboardQueryResult
 				Complete bool `json:"complete"`
-			}{value, queryComplete}
+			}{value, dashboardStreamComplete(queryComplete, *query.Rolling, value.Coverage)}
 		case dashboardDataUpdate:
-			value.Complete = &queryComplete
+			complete := dashboardStreamComplete(queryComplete, *query.Rolling, value.Coverage)
+			value.Complete = &complete
 			data = value
 		}
 		encoded, err := common.Marshal(data)

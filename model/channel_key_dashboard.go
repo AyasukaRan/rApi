@@ -11,6 +11,7 @@ import (
 // count also detects a lower log ID committed after a higher ID was observed.
 type ChannelKeyDashboardSource struct {
 	Count       int64
+	FirstID     int
 	LastID      int
 	PrefixCount int64
 	Revision    int64
@@ -41,7 +42,7 @@ func channelKeyDashboardLogs(db *gorm.DB, channelID int, hour int64) *gorm.DB {
 func ReadChannelKeyDashboardSource(ctx context.Context, db *gorm.DB, channelID int, hour int64, after int) (ChannelKeyDashboardSource, error) {
 	var result ChannelKeyDashboardSource
 	err := channelKeyDashboardLogs(db.WithContext(ctx), channelID, hour).
-		Select("COUNT(*) AS count, COALESCE(MAX(id), 0) AS last_id, COALESCE(SUM(CASE WHEN id <= ? THEN 1 ELSE 0 END), 0) AS prefix_count", after).Scan(&result).Error
+		Select("COUNT(*) AS count, COALESCE(MIN(id), 0) AS first_id, COALESCE(MAX(id), 0) AS last_id, COALESCE(SUM(CASE WHEN id <= ? THEN 1 ELSE 0 END), 0) AS prefix_count", after).Scan(&result).Error
 	if err != nil {
 		return result, err
 	}

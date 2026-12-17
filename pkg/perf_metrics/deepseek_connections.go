@@ -37,12 +37,12 @@ type deepSeekConnection struct {
 	peer    netip.AddrPort
 	opened  time.Time
 
-	requests, failures  atomic.Uint64
-	active, peak        atomic.Int64
-	sent, received      atomic.Uint64
-	lastRead, lastWrite atomic.Int64
-	end                 atomic.Pointer[deepSeekEnd]
-	closed, goAway      atomic.Bool
+	requests, failures       atomic.Uint64
+	active, peak             atomic.Int64
+	sent, received           atomic.Uint64
+	lastRead, lastWrite      atomic.Int64
+	end                      atomic.Pointer[deepSeekEnd]
+	closed, goAway, pingLost atomic.Bool
 
 	// Only the background collector accesses these fields.
 	reportedAt                         time.Time
@@ -168,6 +168,9 @@ func (s *deepSeekConnection) finish(requestID, stage, cause, state string, err e
 	if state != "active" || cause == "success" || cause == "closed" || cause == "canceled" {
 		return
 	}
+	if cause == "ping_lost" {
+		s.pingLost.Store(true)
+	}
 	// The bundled HTTP/2 transport exposes some GOAWAY errors only as
 	// text. Never retain the error, its URL or its arbitrary debug payload.
 	if cause == "other" && err != nil {
@@ -203,12 +206,15 @@ type deepSeekConnections struct {
 	sent, received, requests, failures       prometheus.Counter
 	untracked, droppedSockets, droppedErrors prometheus.Counter
 	closed, exposed                          *prometheus.CounterVec
+	logDrops, logErrors                      prometheus.Counter
 }
 
 func newDeepSeekConnections(registry *prometheus.Registry) *deepSeekConnections {
 	const prefix = "new_api_deepseek_connection_"
 	m := &deepSeekConnections{
 		errors:         make(chan deepSeekFailure, 128),
+		logDrops:       prometheus.NewCounter(prometheus.CounterOpts{Name: prefix + "log_dropped_total", Help: "Connection journal lines omitted at the queue or daily size limit."}),
+		logErrors:      prometheus.NewCounter(prometheus.CounterOpts{Name: prefix + "log_errors_total", Help: "Failed writes or retention operations on the connection journal."}),
 		open:           prometheus.NewGauge(prometheus.GaugeOpts{Name: prefix + "open", Help: "Currently tracked direct TCP sockets, including TLS handshakes."}),
 		active:         prometheus.NewGauge(prometheus.GaugeOpts{Name: prefix + "active_requests", Help: "Outstanding DeepSeek HTTP assignments on tracked sockets, including unconsumed bodies."}),
 		busiest:        prometheus.NewGauge(prometheus.GaugeOpts{Name: prefix + "busiest_requests", Help: "Highest current outstanding HTTP assignments on one tracked socket."}),
@@ -223,16 +229,17 @@ func newDeepSeekConnections(registry *prometheus.Registry) *deepSeekConnections 
 		closed:         prometheus.NewCounterVec(prometheus.CounterOpts{Name: prefix + "closed_total", Help: "Closed tracked sockets by first observed wire error or local close."}, []string{"cause"}),
 		exposed:        prometheus.NewCounterVec(prometheus.CounterOpts{Name: prefix + "inflight_at_close_total", Help: "Outstanding HTTP assignments at the first wire error or local close. These are not necessarily failed requests."}, []string{"cause"}),
 	}
-	for _, cause := range []string{"local_close", "connection_reset", "broken_pipe", "timeout", "eof"} {
+	for _, cause := range []string{"local_close", "connection_reset", "broken_pipe", "timeout", "eof", "ping_lost"} {
 		m.closed.WithLabelValues(cause)
 		m.exposed.WithLabelValues(cause)
 	}
 	registry.MustRegister(m.open, m.active, m.busiest, m.oldest, m.sent, m.received, m.requests, m.failures,
-		m.untracked, m.droppedSockets, m.droppedErrors, m.closed, m.exposed)
+		m.untracked, m.droppedSockets, m.droppedErrors, m.closed, m.exposed, m.logDrops, m.logErrors)
 	return m
 }
 
-func (m *deepSeekConnections) run(ctx context.Context) {
+func (m *deepSeekConnections) run(ctx context.Context, lines chan<- string) {
+	defer close(lines)
 	defer func() {
 		if recover() != nil {
 			common.SysError(common.LogText("DeepSeek connection collector stopped unexpectedly"))
@@ -240,12 +247,20 @@ func (m *deepSeekConnections) run(ctx context.Context) {
 	}()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	emit := func(line string) {
+		select {
+		case lines <- line:
+		default:
+			m.logDrops.Inc()
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
+			m.collect(time.Now(), emit)
 			return
 		case now := <-ticker.C:
-			m.collect(now, common.SysLog)
+			m.collect(now, emit)
 		}
 	}
 }
@@ -279,6 +294,9 @@ func (m *deepSeekConnections) collect(now time.Time, log func(string)) {
 				continue
 			}
 			event, op, cause, exposed = "close", end.op, end.cause, end.active
+			if cause == "local_close" && s.pingLost.Load() {
+				op, cause = "http2", "ping_lost"
+			}
 			age = end.at.Sub(s.opened)
 			m.closed.WithLabelValues(cause).Inc()
 			m.exposed.WithLabelValues(cause).Add(float64(exposed))
