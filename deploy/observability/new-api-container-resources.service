@@ -5,6 +5,11 @@ Requires=docker.service
 
 [Service]
 Type=oneshot
+# The Docker CLI runs inside this service's task budget on large hosts.
+Environment=GOMAXPROCS=2
+RuntimeDirectory=new-api-container-resources
+RuntimeDirectoryMode=0700
+Environment=DOCKER_CONFIG=/run/new-api-container-resources
 ExecStart=/usr/bin/python3 /opt/new-api-observability/container_resources.py --config /etc/new-api-observability/container-resources.json --state /var/lib/new-api-container-resources/state.json --output /var/lib/new-api-node-network/textfile/container-resources.prom
 User=root
 UMask=0077
@@ -14,7 +19,7 @@ CPUQuota=50%
 IOWeight=1
 IOSchedulingClass=idle
 MemoryMax=64M
-TasksMax=32
+TasksMax=64
 TimeoutStartSec=8s
 NoNewPrivileges=true
 CapabilityBoundingSet=
