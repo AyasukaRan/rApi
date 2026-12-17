@@ -1,0 +1,205 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"errors"
+	"log"
+	"time"
+
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/tracearchive"
+	"gorm.io/gorm"
+)
+
+const (
+	chunks = "chunks"
+	legs   = "legs"
+)
+
+type job struct {
+	db     *gorm.DB
+	s      *store
+	dir    string
+	rate   int64
+	socket string
+}
+
+func eligible(bucket int64, now time.Time) bool {
+	return bucket > 0 && bucket%tracearchive.Day == 0 && bucket <= now.Unix()-2*tracearchive.Day
+}
+
+func (j job) source(ctx context.Context, bucket int64, kind string) *gorm.DB {
+	db := j.db.WithContext(ctx)
+	if kind == chunks {
+		return db.Model(&model.RequestTracePayloadChunk{}).Where("bucket = ?", bucket)
+	}
+	return db.Model(&model.RequestTrace{}).Where("created_at >= ? AND created_at < ?", bucket, bucket+tracearchive.Day).
+		Where("(body_encoding IS NULL OR body_encoding = '') AND body IS NOT NULL AND body <> ''")
+}
+
+// A bounded in-memory copy is only used during an offline bulk scan. The online
+// reader uses one SSD range per digest and never allocates a day's worth of data.
+func (c *catalog) preload() error {
+	budget := 768 << 20
+	for _, idx := range c.items {
+		size := idx.count * entryBytes
+		if size > budget {
+			break
+		}
+		idx.memory = make([]byte, size)
+		if _, err := idx.file.ReadAt(idx.memory, idx.base); err != nil {
+			return err
+		}
+		budget -= size
+	}
+	return nil
+}
+
+type stats struct {
+	Scanned, Added, Objects, Raw, Packed int64
+}
+
+// stage is deliberately read-only with respect to SQL. Interrupted scans can
+// reuse committed segments, and an unindexed object is never authoritative.
+func (j job) stage(ctx context.Context, bucket int64, kind string) (stats, error) {
+	var st stats
+	if !eligible(bucket, time.Now()) || (kind != chunks && kind != legs) {
+		return st, errors.New("invalid or still active archive day")
+	}
+	cat := catalog{root: j.dir}
+	defer cat.close()
+	if err := j.s.syncIndexes(ctx, j.dir, bucket); err != nil {
+		return st, err
+	}
+	if err := cat.refresh(bucket); err != nil {
+		return st, err
+	}
+	if err := cat.preload(); err != nil {
+		return st, err
+	}
+	b := builder{store: j.s, root: j.dir, bucket: bucket, rate: j.rate, started: time.Now()}
+	q := j.source(ctx, bucket, kind)
+	if kind == chunks {
+		q = q.Select("owner, digest, size, data")
+	} else {
+		q = q.Select("id, trace_id, seq, body")
+	}
+	rows, err := q.Rows()
+	if err != nil {
+		return st, err
+	}
+	defer rows.Close()
+	// Verify small groups on separate CPU lanes with a single SQL cursor
+	// and a single pack writer. The archive order remains the scan order.
+	var refs []tracearchive.Reference
+	var batch []auditEntry
+	var buffer []byte
+	flushChunks := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := verifyRanges(ctx, buffer, batch); err != nil {
+			return err
+		}
+		for i, rec := range batch {
+			if err := b.add(ctx, refs[i], buffer[rec.start:rec.end], int(rec.plain)); err != nil {
+				return err
+			}
+		}
+		refs, batch, buffer = refs[:0], batch[:0], buffer[:0]
+		return nil
+	}
+	var output bytes.Buffer
+	encoder, err := gzip.NewWriterLevel(&output, gzip.BestSpeed)
+	if err != nil {
+		return st, err
+	}
+	compressed := make([]byte, base64.StdEncoding.DecodedLen(64<<10))
+	for rows.Next() {
+		if err = ctx.Err(); err != nil {
+			return st, err
+		}
+		var source []byte
+		var scope, digest string
+		var size int
+		if kind == chunks {
+			if err = rows.Scan(&scope, &digest, &size, &source); err != nil {
+				return st, err
+			}
+			if size < 1 || size > tracearchive.MaxChunk || len(source) > 64<<10 {
+				return st, tracearchive.ErrInvalid
+			}
+		} else {
+			var id, seq int
+			var traceID string
+			if err = rows.Scan(&id, &traceID, &seq, &source); err != nil {
+				return st, err
+			}
+			if id <= 0 || len(source) == 0 || len(source) > tracearchive.MaxBody {
+				return st, tracearchive.ErrInvalid
+			}
+			scope = tracearchive.LegScope(traceID, seq, id)
+			digest = hashString(source)
+			size = len(source)
+		}
+		ref, err := tracearchive.NewReference(scope, digest)
+		if err != nil {
+			return st, err
+		}
+		st.Scanned++
+		if _, known, err := cat.find(ref.Key()); err != nil {
+			return st, err
+		} else if known {
+			continue
+		}
+		if kind == chunks {
+			n, err := base64.StdEncoding.Decode(compressed, source)
+			if err != nil {
+				return st, tracearchive.ErrInvalid
+			}
+			if n == 0 {
+				return st, tracearchive.ErrInvalid
+			}
+			refs = append(refs, ref)
+			batch = append(batch, auditEntry{uint32(len(buffer)), uint32(len(buffer) + n), uint32(size), [32]byte(ref[32:])})
+			buffer = append(buffer, compressed[:n]...)
+			if len(batch) == 256 || len(buffer) >= 2<<20 {
+				if err := flushChunks(); err != nil {
+					return st, err
+				}
+			}
+		} else {
+			output.Reset()
+			encoder.Reset(&output)
+			if _, err = encoder.Write(source); err != nil {
+				return st, err
+			}
+			if err = encoder.Close(); err != nil {
+				return st, err
+			}
+			if err := b.add(ctx, ref, output.Bytes(), size); err != nil {
+				return st, err
+			}
+		}
+		if st.Scanned%250000 == 0 {
+			log.Printf("stage progress bucket=%d kind=%s rows=%d objects=%d bytes=%d", bucket, kind, st.Scanned, b.objects, b.packed)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return st, err
+	}
+	if err = rows.Close(); err != nil {
+		return st, err
+	}
+	if err := flushChunks(); err != nil {
+		return st, err
+	}
+	if err = b.commit(ctx); err != nil {
+		return st, err
+	}
+	st.Added, st.Objects, st.Raw, st.Packed = b.added, b.objects, b.raw, b.packed
+	return st, nil
+}

@@ -1,0 +1,218 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/tracearchive"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestTraceArchiveProtocol(t *testing.T) {
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "read")
+	l, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	testBody := []byte("private test content")
+	digest := hashString(testBody)
+	ref, err := tracearchive.NewReference("u:1", digest)
+	require.NoError(t, err)
+	other, err := tracearchive.NewReference("u:2", digest)
+	require.NoError(t, err)
+	require.NotEqual(t, ref.Key(), other.Key())
+	srv := http.Server{Handler: tracearchive.Handler(func(ctx context.Context, bucket int64, refs []tracearchive.Reference) ([][]byte, error) {
+		if len(refs) != 1 || ref != refs[0] {
+			return nil, errors.New("unknown archive owner")
+		}
+		if bucket == 2*tracearchive.Day {
+			return [][]byte{[]byte("corrupt")}, nil
+		}
+		return [][]byte{testBody}, nil
+	})}
+	go func() { _ = srv.Serve(l) }()
+	defer srv.Close()
+	client := tracearchive.Client(socket)
+	defer client.CloseIdleConnections()
+	good, err := tracearchive.Read(t.Context(), client, tracearchive.Day, []tracearchive.Reference{ref}, len(testBody))
+	require.NoError(t, err)
+	assert.Equal(t, [][]byte{testBody}, good)
+	for _, tc := range []struct {
+		ref        tracearchive.Reference
+		day, limit int
+	}{
+		{other, 1, 64}, {ref, 2, 64}, {ref, 1, 3},
+	} {
+		bad, err := tracearchive.Read(t.Context(), client, int64(tc.day)*tracearchive.Day, []tracearchive.Reference{tc.ref}, tc.limit)
+		require.Error(t, err)
+		assert.Nil(t, bad)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = tracearchive.Read(ctx, client, tracearchive.Day, []tracearchive.Reference{ref}, 64)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestTraceArchiveRoundTrip(t *testing.T) {
+	if os.Getenv("TEST_TRACE_ARCHIVE_ISOLATED") != "1" {
+		t.Skip("requires a disposable loopback S3 fixture")
+	}
+	require.Equal(t, "http://127.0.0.1:9000", os.Getenv("TRACE_S3_ENDPOINT"))
+	require.Equal(t, "isolated-test", os.Getenv("TRACE_S3_BUCKET"))
+	ctx := t.Context()
+	s, err := newStore()
+	require.NoError(t, err)
+	require.NoError(t, s.initialize(ctx))
+	// Use one namespace per isolated invocation.
+	day := int64(20000 * tracearchive.Day)
+	require.NoError(t, s.list(ctx, objectRoot, func(string, int64) error { return errors.New("requires an empty fixture bucket") }))
+	root := t.TempDir()
+	socket := filepath.Join(root, "read.sock")
+	t.Setenv("TRACE_ARCHIVE_SOCKET", socket)
+	dbType := common.DatabaseType(os.Getenv("TEST_TRACE_DIALECT"))
+	dsn := os.Getenv("TEST_TRACE_LOG_DSN")
+	if dbType == common.DatabaseTypeSQLite {
+		dbFile := filepath.Join(root, "log.db")
+		require.NoError(t, os.WriteFile(dbFile, nil, 0600))
+		dsn = "sqlite://" + dbFile
+	} else {
+		require.Contains(t, []common.DatabaseType{common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL}, dbType)
+		require.Contains(t, dsn, "127.0.0.1:")
+		require.Contains(t, dsn, "/matrixlog?")
+	}
+	dsnFile := filepath.Join(root, "fixture.dsn")
+	require.NoError(t, os.WriteFile(dsnFile, []byte(dsn), 0600))
+	t.Setenv("TRACE_LOG_DSN_FILE", dsnFile)
+	oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	defer common.SetDatabaseTypes(oldMainType, oldLogType)
+	db, err := openLogDB()
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	defer pool.Close()
+	oldLog := model.LOG_DB
+	model.LOG_DB = db
+	defer func() { model.LOG_DB = oldLog }()
+	require.Equal(t, dbType, common.LogDatabaseType())
+	require.False(t, db.Migrator().HasTable(&model.RequestTrace{}))
+	require.NoError(t, model.MigrateRequestTraces())
+	a, b := strings.Repeat("first-context", 697), strings.Repeat("response", 440)
+	digestA, digestB := hashString([]byte(a)), hashString([]byte(b))
+	for _, raw := range []string{a, b} {
+		var packed bytes.Buffer
+		z := gzip.NewWriter(&packed)
+		_, err = z.Write([]byte(raw))
+		require.NoError(t, err)
+		require.NoError(t, z.Close())
+		require.NoError(t, db.Create(&model.RequestTracePayloadChunk{Bucket: day, Owner: "u:417", Size: len(raw), Digest: hashString([]byte(raw)), Data: base64.StdEncoding.EncodeToString(packed.Bytes())}).Error)
+	}
+	manifest, err := common.Marshal(map[string]any{"owner": "u:417", "bucket": day, "size": len(a + b + a), "digest": hashString([]byte(a + b + a)), "chunks": []string{digestA, digestB, digestA}})
+	require.NoError(t, err)
+	short := "isolated, retained inline body"
+	trace := model.RequestTrace{TraceId: "archive-fixture", Seq: 1, CreatedAt: day + 30, BodyEncoding: "chunks_v1", Body: string(manifest)}
+	inline := model.RequestTrace{TraceId: trace.TraceId, Seq: 2, CreatedAt: day + 32, Body: short, BodySize: 999, Truncated: true}
+	require.NoError(t, db.Create(&trace).Error)
+	require.NoError(t, db.Create(&inline).Error)
+	require.NoError(t, model.MigrateRequestTraces())
+	j := job{db: db, s: s, dir: filepath.Join(root, "index"), socket: socket}
+	_, err = j.stage(ctx, time.Now().Unix()/tracearchive.Day*tracearchive.Day, chunks)
+	require.Error(t, err)
+	for _, kind := range []string{chunks, legs} {
+		st, err := j.stage(ctx, day, kind)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int64{chunks: 2, legs: 1}[kind], st.Added)
+		assert.Equal(t, int64(1), st.Objects)
+		again, err := j.stage(ctx, day, kind)
+		require.NoError(t, err)
+		assert.Zero(t, again.Added)
+		assert.Zero(t, again.Objects)
+	}
+	var hot int64
+	require.NoError(t, db.Model(&model.RequestTracePayloadChunk{}).Count(&hot).Error)
+	assert.Equal(t, int64(2), hot)
+	r := reader{store: s, catalog: catalog{root: j.dir}}
+	defer r.catalog.close()
+	listener, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	srv := http.Server{Handler: tracearchive.Handler(r.read)}
+	go func() { _ = srv.Serve(listener) }()
+	defer srv.Close()
+	verified := catalog{root: j.dir}
+	audited, err := j.audit(ctx, &verified, day)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), audited.Chunks)
+	assert.Equal(t, int64(1), audited.Legs)
+	require.NoError(t, j.checkReader(ctx, day, audited))
+	broken := j
+	broken.socket = filepath.Join(root, "offline")
+	require.Error(t, broken.retire(ctx, &verified, audited, chunks))
+	require.Error(t, broken.retire(ctx, &verified, audited, legs))
+	require.NoError(t, db.Model(&model.RequestTracePayloadChunk{}).Count(&hot).Error)
+	require.Equal(t, int64(2), hot)
+	require.NoError(t, db.Model(&inline).Update("body", "modified after the audit").Error)
+	require.Error(t, j.retire(ctx, &verified, audited, legs))
+	require.NoError(t, db.Model(&inline).Update("body", short).Error)
+	require.NoError(t, j.retire(ctx, &verified, audited, legs))
+	require.NoError(t, j.retire(ctx, &verified, audited, chunks))
+	require.NoError(t, db.Model(&model.RequestTracePayloadChunk{}).Count(&hot).Error)
+	require.Zero(t, hot)
+	verified.close()
+	// Lose the local cache entirely. The reader must recover it from S3.
+	require.NoError(t, os.RemoveAll(j.dir))
+	require.NoError(t, j.expire(ctx, time.Unix(day+400*tracearchive.Day, 0)))
+	got, err := model.GetRequestTraceLegContext(ctx, trace.TraceId, 1)
+	require.NoError(t, err)
+	assert.Equal(t, a+b+a, got.Body)
+	// A repeated late leg is staged and verified without touching previous references.
+	late := model.RequestTrace{TraceId: trace.TraceId, Seq: 3, CreatedAt: day + 86400 - 1, Body: "late arrival"}
+	require.NoError(t, db.Create(&late).Error)
+	require.NoError(t, j.archiveDay(ctx, day))
+	require.NoError(t, j.archiveDay(ctx, day))
+	gotAll, err := model.GetRequestTraces(trace.TraceId)
+	require.NoError(t, err)
+	require.Len(t, gotAll, 3)
+	assert.Equal(t, late.Body, gotAll[2].Body)
+	assert.Equal(t, a+b+a, gotAll[0].Body)
+	assert.Equal(t, short, gotAll[1].Body)
+	assert.True(t, gotAll[1].Truncated)
+	assert.Equal(t, int64(999), gotAll[1].BodySize)
+	var own catalog
+	own.root = j.dir
+	defer own.close()
+	require.NoError(t, own.refresh(day))
+	require.NoError(t, own.verifyObjects(ctx, s))
+	// An immutable pack containing repeated bytes exercises the real 64 MiB
+	// boundary, a retry and an exact range ending at EOF without fake traffic.
+	data := make([]byte, maxObjectBytes)
+	copy(data[len(data)-8:], "tailread")
+	object := objectName("pack", day, sha256.Sum256(data))
+	require.NoError(t, s.putVerified(ctx, object, data))
+	require.NoError(t, s.putVerified(ctx, object, data))
+	window, err := s.readRange(ctx, object, len(data)-8, len(data), len(data))
+	require.NoError(t, err)
+	assert.Equal(t, "tailread", string(window))
+	require.NoError(t, srv.Close())
+	_, err = model.GetRequestTraceLegContext(ctx, trace.TraceId, 2)
+	require.Error(t, err)
+	meta, err := model.GetRequestTraceMetadata(trace.TraceId)
+	require.NoError(t, err)
+	assert.Len(t, meta, 3)
+	require.NoError(t, db.Where("trace_id = ?", trace.TraceId).Delete(&model.RequestTrace{}).Error)
+	require.NoError(t, j.expire(ctx, time.Unix(day+400*tracearchive.Day, 0)))
+	var remaining int
+	require.NoError(t, s.list(ctx, objectRoot, func(string, int64) error { remaining++; return nil }))
+	assert.Zero(t, remaining)
+}

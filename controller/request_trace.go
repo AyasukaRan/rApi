@@ -55,7 +55,7 @@ func GetRequestTrace(c *gin.Context) {
 	if metadataOnly {
 		traces, err = model.GetRequestTraceMetadata(traceId)
 	} else {
-		traces, err = model.GetRequestTraces(traceId)
+		traces, err = model.GetRequestTracesContext(c.Request.Context(), traceId)
 	}
 	if err != nil {
 		common.ApiError(c, err)

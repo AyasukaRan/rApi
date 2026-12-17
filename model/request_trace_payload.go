@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/tracearchive"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -242,6 +243,19 @@ func materializeRequestTraceBody(ctx context.Context, trace *RequestTrace) error
 	if trace.BodyEncoding == "" {
 		return nil
 	}
+	if trace.BodyEncoding == tracearchive.InlineEncoding {
+		ref, err := tracearchive.NewReference(tracearchive.LegScope(trace.TraceId, trace.Seq, trace.Id), trace.Body)
+		if err != nil {
+			return err
+		}
+		day := trace.CreatedAt / requestTraceBucketSeconds * requestTraceBucketSeconds
+		raw, err := tracearchive.Fetch(ctx, day, []tracearchive.Reference{ref}, requestTraceBodyMaxBytes)
+		if err != nil {
+			return err
+		}
+		trace.Body = string(raw[0])
+		return nil
+	}
 	if trace.BodyEncoding != requestTraceChunksEncoding {
 		return fmt.Errorf("unsupported request trace body encoding %q", trace.BodyEncoding)
 	}
@@ -292,6 +306,34 @@ func materializeRequestTraceBody(ctx context.Context, trace *RequestTrace) error
 				return errors.New("request trace chunk integrity check failed")
 			}
 			chunks[chunk.Digest] = string(body)
+		}
+	}
+	// An archived day can also have late arrivals still in the hot table.
+	// Resolve only absent chunks and preserve complete-body integrity checks.
+	var missing []tracearchive.Reference
+	for _, digest := range digests {
+		if chunks[digest] != "" {
+			continue
+		}
+		if common.IsSatellite() {
+			return errors.New("request trace chunk is missing")
+		}
+		ref, err := tracearchive.NewReference(manifest.Owner, digest)
+		if err != nil {
+			return err
+		}
+		missing = append(missing, ref)
+	}
+	if len(missing) > 0 {
+		data, err := tracearchive.Fetch(ctx, manifest.Bucket, missing, manifest.Size)
+		if err != nil {
+			return fmt.Errorf("request trace chunk is missing: %w", err)
+		}
+		for i, ref := range missing {
+			if len(data[i]) > requestTraceChunkMaxBytes {
+				return errors.New("invalid archived request trace chunk size")
+			}
+			chunks[hex.EncodeToString(ref[32:])] = string(data[i])
 		}
 	}
 	var body strings.Builder

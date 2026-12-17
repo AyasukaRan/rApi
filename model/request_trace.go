@@ -167,15 +167,19 @@ func SaveRequestTraces(traces []*RequestTrace) error {
 }
 
 func GetRequestTraces(traceId string) ([]*RequestTrace, error) {
+	return GetRequestTracesContext(context.Background(), traceId)
+}
+
+func GetRequestTracesContext(ctx context.Context, traceId string) ([]*RequestTrace, error) {
 	if traceId == "" {
 		return nil, nil
 	}
 	var traces []*RequestTrace
-	if err := LOG_DB.Where("trace_id = ?", traceId).Order("seq asc").Find(&traces).Error; err != nil {
+	if err := LOG_DB.WithContext(ctx).Where("trace_id = ?", traceId).Order("seq asc").Find(&traces).Error; err != nil {
 		return nil, err
 	}
 	for _, trace := range traces {
-		if err := materializeRequestTraceBody(context.Background(), trace); err != nil {
+		if err := materializeRequestTraceBody(ctx, trace); err != nil {
 			return nil, err
 		}
 	}
