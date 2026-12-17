@@ -145,6 +145,7 @@ function summarizeKeys(
       key: i18n.t("Total"),
       usage: total,
       share: denominator !== null ? 100 : null,
+      unconfirmed: unconfirmedCount,
       note,
       labels: { channel_id: id },
     });

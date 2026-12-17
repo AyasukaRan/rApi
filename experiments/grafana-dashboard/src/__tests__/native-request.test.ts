@@ -794,8 +794,10 @@ describe("retained Grafana runRequest", () => {
       expect(field("Cost share").values[3]).toBeNull();
       expect(field("Balance decrease").values).toEqual([8, 6, 2, 5, null, 5]);
       expect(field("Balance share").values).toEqual([100, 75, 25, 100, null, 100]);
-      expect(field("Note").values[0]).toContain("3");
-      expect(field("Note").values[1]).toContain("3");
+      expect(field("Note").values.slice(0, 2)).toEqual([
+        i18n.t("Unconfirmed: {{requests}}", { requests: 3 }),
+        i18n.t("Unconfirmed: {{requests}}", { requests: 3 }),
+      ]);
       expect(field("Note").values[2]).toBe("");
       expect(JSON.stringify(table)).not.toContain("sk-");
       expect(field("Official cost").config.decimals).toBe(2);

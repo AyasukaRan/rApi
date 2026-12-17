@@ -79,7 +79,7 @@ function accountAmount(members: Array<Amount | undefined>, total?: Amount): Amou
     if (member.usage !== null) sum = (sum ?? 0) + member.usage;
   }
   const share = sum !== null && total?.usage && total.usage > 0 ? (sum / total.usage) * 100 : null;
-  return { usage: sum, share, note: count ? unconfirmedCostNote(sum, count) : "" };
+  return { usage: sum, share, unconfirmed: count, note: "" };
 }
 
 interface BalanceGroup {
@@ -237,7 +237,7 @@ export function channelKeyReportFrame(
   ] as const;
   for (const [kind, name, displayNameFromDS, share, shareLabel, color] of columns) {
     const tokens = kind === "tokens";
-    const width = { tokens: 85, cost: 152, balance: 126 }[kind];
+    const width = { tokens: 80, cost: 146, balance: 120 }[kind];
     fields.push(
       {
         name,
@@ -263,7 +263,7 @@ export function channelKeyReportFrame(
           max: 100,
           color: { mode: "fixed", fixedColor: color },
           custom: {
-            width: 116,
+            width: kind === "cost" ? 116 : 104,
             cellOptions: { type: "gauge", mode: "basic", valueDisplayMode: "text" },
           },
         },
@@ -271,14 +271,19 @@ export function channelKeyReportFrame(
       },
     );
   }
-  const notes = rows.map((row) =>
-    [...new Set([row.tokens?.note, row.cost?.note, row.balance?.note].filter(Boolean))].join(" · "),
-  );
+  const notes = rows.map((row) => {
+    const costNote = row.cost?.unconfirmed
+      ? i18n.t("Unconfirmed: {{requests}}", { requests: row.cost.unconfirmed })
+      : row.cost?.note;
+    return [...new Set([row.tokens?.note, costNote, row.balance?.note].filter(Boolean))].join(
+      " · ",
+    );
+  });
   if (notes.some(Boolean)) {
     fields.push({
       name: "Note",
       type: FieldType.string,
-      config: { displayNameFromDS: i18n.t("Note"), custom: { minWidth: 182, wrapText: true } },
+      config: { displayNameFromDS: i18n.t("Note"), custom: { minWidth: 120 } },
       values: notes,
     });
   }
