@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "services": [
+    {
+      "service": "gateway",
+      "name_pattern": "new-api-us2b-(app|(?:blue|green)-(?:[a-f0-9]{9}|v[0-9]+\\.[0-9]+\\.[0-9]+)-[a-f0-9]{8})",
+      "labels": {
+        "io.new-api.deployment": "us2b"
+      },
+      "max_count": 2
+    },
+    {
+      "service": "postgres",
+      "name_pattern": "new-api-us2b-postgres",
+      "labels": {
+        "io.new-api.deployment": "us2b"
+      }
+    },
+    {
+      "service": "redis",
+      "name_pattern": "new-api-us2b-redis",
+      "labels": {
+        "io.new-api.deployment": "us2b"
+      }
+    },
+    {
+      "service": "edge",
+      "name_pattern": "new-api-us2b-caddy",
+      "labels": {
+        "io.new-api.deployment": "us2b"
+      }
+    },
+    {
+      "service": "network_exporter",
+      "name_pattern": "new-api-us2b-node-network",
+      "labels": {
+        "io.new-api.deployment": "us2b-metrics"
+      }
+    },
+    {
+      "service": "cf_return",
+      "name_pattern": "new-api-us2b-cf-return",
+      "image_id": "sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
+    },
+    {
+      "service": "trace_egress",
+      "name_pattern": "ran-trace-egress",
+      "labels": {
+        "com.docker.compose.project": "ran-trace-delta",
+        "com.docker.compose.service": "egress"
+      }
+    },
+    {
+      "service": "documents",
+      "name_pattern": "new-api-document-pages",
+      "labels": {
+        "com.docker.compose.project": "rapi-document-pages",
+        "com.docker.compose.service": "document-pages"
+      }
+    }
+  ]
+}

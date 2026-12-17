@@ -23,6 +23,50 @@ SAMPLE = {'usage_usec': 1000000, 'monotonic': 10, 'memory_current_bytes': 100, '
 
 
 class ContainerResourceTests(unittest.TestCase):
+    def test_us2b_accepts_versioned_and_legacy_slots_during_rollout(self):
+        root = Path(__file__).parents[1]
+        rules = json.loads((root / 'container-resources-us2b.json').read_text())['services']
+        gateway = next(rule for rule in rules if rule['service'] == 'gateway')
+        old = container('a', 'new-api-us2b-green-4aa3f4353-12345678')
+        new = container('b', 'new-api-us2b-blue-v1.0.13-066e3388')
+        for item in (new, old):
+            item['Config']['Labels'] = {'io.new-api.deployment': 'us2b'}
+        preview = copy.deepcopy(new)
+        preview['Name'] = '/new-api-us2b-blue-v1.0.13-preview-12345678'
+        foreign = copy.deepcopy(old)
+        foreign['Config']['Labels'] = {'io.new-api.deployment': 'us2'}
+        selected = collector.select_containers([old, new, preview, foreign], [gateway])
+        self.assertEqual([item['id'] for item in selected], [old['Id'], new['Id']])
+        old['State']['Running'] = False
+        self.assertEqual(collector.select_containers([old, new], [gateway])[0]['id'], new['Id'])
+        with self.assertRaises(ValueError):
+            collector.select_containers([old, preview, foreign], [gateway])
+
+    def test_active_home_scope_after_management_and_la_retirement(self):
+        root = Path(__file__).parents[1]
+        rules = json.loads((root / 'container-resources-110.json').read_text())['services']
+        inventory = json.loads((Path(__file__).parent / 'home_inventory_20261211.json').read_text())
+        retired = {'new-api-operations-management', 'new-api-la-metrics-prometheus',
+                   'new-api-us2-receiver-sync', 'new-api-us2-receiver-trace'}
+        for item in inventory:
+            if item['Name'].removeprefix('/') in retired:
+                item['State']['Running'] = False
+        edge = next(i for i in inventory if i['Name'] == '/new-api-ran-edge110')
+        guard = container('a', 'new-api-metrics-receiver-guard')
+        guard['Image'] = edge['Image']
+        archive = container('b', 'rapi-trace-store')
+        archive['Config']['Labels'] = {'rapi.role': 'trace-archive'}
+        receive = container('c', 'ran-trace-receive')
+        importer = container('d', 'ran-trace-import')
+        for item in (receive, importer):
+            item['Config']['Labels'] = {'com.docker.compose.project': 'new-api-us2b-receiver'}
+        inventory.extend([guard, archive, receive, importer])
+        expected = {i['Name'][1:] for i in inventory if i['State']['Running']} - {'unrelated-web'}
+        self.assertEqual({i['container'] for i in collector.select_containers(inventory, rules)}, expected)
+        archive['State']['Running'] = False
+        with self.assertRaises(ValueError):
+            collector.select_containers(inventory, rules)
+
     def test_home_scope_covers_all_project_components_and_keeps_complete_samples(self):
         root = Path(__file__).parents[1]
         config = json.loads((root / 'container-resources-home.json').read_text())

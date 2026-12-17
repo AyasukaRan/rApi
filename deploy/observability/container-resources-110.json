@@ -1,0 +1,200 @@
+{
+  "version": 1,
+  "services": [
+    {
+      "service": "gateway",
+      "name_pattern": "new-api-ran-(app|bridge)",
+      "labels": {
+        "com.docker.compose.project": "new-api-ran",
+        "com.docker.compose.service": "new-api"
+      },
+      "max_count": 4
+    },
+    {
+      "service": "postgres",
+      "name_pattern": "new-api-ran-postgres",
+      "labels": {
+        "com.docker.compose.project": "new-api-ran",
+        "com.docker.compose.service": "postgres"
+      }
+    },
+    {
+      "service": "redis",
+      "name_pattern": "new-api-ran-redis",
+      "labels": {
+        "com.docker.compose.project": "new-api-ran",
+        "com.docker.compose.service": "redis"
+      }
+    },
+    {
+      "service": "edge",
+      "name_pattern": "new-api-ran-edge110",
+      "image_id": "sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3"
+    },
+    {
+      "service": "documents",
+      "name_pattern": "new-api-document-pages",
+      "labels": {
+        "com.docker.compose.project": "new-api-document-pages",
+        "com.docker.compose.service": "document-pages"
+      }
+    },
+    {
+      "service": "prometheus",
+      "name_pattern": "new-api-ran-prometheus",
+      "labels": {
+        "com.docker.compose.project": "new-api-observability",
+        "com.docker.compose.service": "prometheus"
+      }
+    },
+    {
+      "service": "grafana",
+      "name_pattern": "new-api-ran-grafana",
+      "labels": {
+        "com.docker.compose.project": "new-api-observability",
+        "com.docker.compose.service": "grafana"
+      }
+    },
+    {
+      "service": "native_tunnel",
+      "name_pattern": "new-api-native-metrics-frp",
+      "image_id": "sha256:ddff16f5347567648e5a2f396c416a78e8da468539cb51914f0456e459121271"
+    },
+    {
+      "service": "us2b_native_tunnel",
+      "name_pattern": "new-api-us2b-metrics-native",
+      "labels": {
+        "com.docker.compose.project": "new-api-us2b-metrics",
+        "com.docker.compose.service": "native"
+      },
+      "image_id": "sha256:ddff16f5347567648e5a2f396c416a78e8da468539cb51914f0456e459121271"
+    },
+    {
+      "service": "us2b_metrics_tunnel",
+      "name_pattern": "new-api-us2b-metrics-prometheus",
+      "labels": {
+        "com.docker.compose.project": "new-api-us2b-metrics",
+        "com.docker.compose.service": "prometheus"
+      },
+      "image_id": "sha256:ddff16f5347567648e5a2f396c416a78e8da468539cb51914f0456e459121271"
+    },
+    {
+      "service": "network_exporter",
+      "name_pattern": "new-api-node-network",
+      "labels": {
+        "com.docker.compose.project": "new-api-node-network",
+        "com.docker.compose.service": "network-exporter"
+      }
+    },
+    {
+      "service": "home_cf_sync",
+      "name_pattern": "new\\-api\\-home\\-cf\\-sync",
+      "image_id": "sha256:b269e8abd07a5bf6f3f4be65d5050b2174eca89c56a0241a8ff32a16aec454e4"
+    },
+    {
+      "service": "us2b_receiver_trace",
+      "name_pattern": "(new-api-us2b-receiver-trace|ran-trace-receive|ran-trace-import)",
+      "labels": {
+        "com.docker.compose.project": "new-api-us2b-receiver"
+      },
+      "max_count": 3
+    },
+    {
+      "service": "us2b_receiver_sync",
+      "name_pattern": "new\\-api\\-us2b\\-receiver\\-sync",
+      "labels": {
+        "com.docker.compose.project": "new-api-us2b-receiver",
+        "com.docker.compose.service": "sync"
+      }
+    },
+    {
+      "service": "web",
+      "name_pattern": "new\\-api\\-ran\\-web",
+      "labels": {
+        "com.docker.compose.project": "new-api-ran-web",
+        "com.docker.compose.service": "web"
+      }
+    },
+    {
+      "service": "receiver120_edge",
+      "name_pattern": "new\\-api\\-receiver120\\-edge\\-1",
+      "labels": {
+        "com.docker.compose.project": "new-api-receiver120",
+        "com.docker.compose.service": "edge"
+      }
+    },
+    {
+      "service": "receiver120_trace",
+      "name_pattern": "new\\-api\\-receiver120\\-trace\\-1",
+      "labels": {
+        "com.docker.compose.project": "new-api-receiver120",
+        "com.docker.compose.service": "trace"
+      }
+    },
+    {
+      "service": "receiver120_sync",
+      "name_pattern": "new\\-api\\-receiver120\\-sync\\-1",
+      "labels": {
+        "com.docker.compose.project": "new-api-receiver120",
+        "com.docker.compose.service": "sync"
+      }
+    },
+    {
+      "service": "cloudflare_ingress",
+      "name_pattern": "cloudflared\\-llmapi\\-110",
+      "labels": {
+        "com.docker.compose.project": "new-api-home110-tunnel",
+        "com.docker.compose.service": "cloudflared"
+      }
+    },
+    {
+      "service": "ingress",
+      "name_pattern": "new\\-api\\-ran\\-ingress110",
+      "image_id": "sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3"
+    },
+    {
+      "service": "relay110_edge",
+      "name_pattern": "new\\-api\\-relay110\\-edge\\-1",
+      "labels": {
+        "com.docker.compose.project": "new-api-relay110",
+        "com.docker.compose.service": "edge"
+      }
+    },
+    {
+      "service": "relay110_app",
+      "name_pattern": "new\\-api\\-relay110\\-app\\-1",
+      "labels": {
+        "com.docker.compose.project": "new-api-relay110",
+        "com.docker.compose.service": "app"
+      }
+    },
+    {
+      "service": "relay110_postgres",
+      "name_pattern": "new\\-api\\-relay110\\-postgres\\-1",
+      "labels": {
+        "com.docker.compose.project": "new-api-relay110",
+        "com.docker.compose.service": "postgres"
+      }
+    },
+    {
+      "service": "relay110_redis",
+      "name_pattern": "new\\-api\\-relay110\\-redis\\-1",
+      "labels": {
+        "com.docker.compose.project": "new-api-relay110",
+        "com.docker.compose.service": "redis"
+      }
+    },
+    {
+      "service": "metrics_receiver_guard",
+      "name_pattern": "new-api-metrics-receiver-guard",
+      "image_id": "sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3"
+    },
+    {
+      "service": "trace_store",
+      "name_pattern": "rapi-trace-store",
+      "labels": {
+        "rapi.role": "trace-archive"
+      }
+    }
+  ]
+}
