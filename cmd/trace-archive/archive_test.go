@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -111,14 +112,28 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	require.NoError(t, model.MigrateRequestTraces())
 	a, b := strings.Repeat("first-context", 697), strings.Repeat("response", 440)
 	digestA, digestB := hashString([]byte(a)), hashString([]byte(b))
-	for _, raw := range []string{a, b} {
-		var packed bytes.Buffer
-		z := gzip.NewWriter(&packed)
+	// Span one retirement page within an owner and cross to another
+	// owner with the same digest. Both scoped references must survive.
+	bodies := []string{a, b}
+	for i := range 192 {
+		bodies = append(bodies, "page boundary "+strconv.Itoa(i))
+	}
+	var sources []model.RequestTracePayloadChunk
+	var packed bytes.Buffer
+	z := gzip.NewWriter(&packed)
+	for _, raw := range bodies {
+		packed.Reset()
+		z.Reset(&packed)
 		_, err = z.Write([]byte(raw))
 		require.NoError(t, err)
 		require.NoError(t, z.Close())
-		require.NoError(t, db.Create(&model.RequestTracePayloadChunk{Bucket: day, Owner: "u:417", Size: len(raw), Digest: hashString([]byte(raw)), Data: base64.StdEncoding.EncodeToString(packed.Bytes())}).Error)
+		sources = append(sources, model.RequestTracePayloadChunk{Bucket: day, Owner: "u:417", Size: len(raw), Digest: hashString([]byte(raw)), Data: base64.StdEncoding.EncodeToString(packed.Bytes())})
 	}
+	shared := sources[0]
+	shared.Owner = "u:418"
+	sources = append(sources, shared)
+	require.NoError(t, db.CreateInBatches(sources, 100).Error)
+	chunkCount := int64(len(sources))
 	manifest, err := common.Marshal(map[string]any{"owner": "u:417", "bucket": day, "size": len(a + b + a), "digest": hashString([]byte(a + b + a)), "chunks": []string{digestA, digestB, digestA}})
 	require.NoError(t, err)
 	short := "isolated, retained inline body"
@@ -133,7 +148,7 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	for _, kind := range []string{chunks, legs} {
 		st, err := j.stage(ctx, day, kind)
 		require.NoError(t, err)
-		assert.Equal(t, map[string]int64{chunks: 2, legs: 1}[kind], st.Added)
+		assert.Equal(t, map[string]int64{chunks: chunkCount, legs: 1}[kind], st.Added)
 		assert.Equal(t, int64(1), st.Objects)
 		again, err := j.stage(ctx, day, kind)
 		require.NoError(t, err)
@@ -142,7 +157,7 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	}
 	var hot int64
 	require.NoError(t, db.Model(&model.RequestTracePayloadChunk{}).Count(&hot).Error)
-	assert.Equal(t, int64(2), hot)
+	assert.Equal(t, chunkCount, hot)
 	r := reader{store: s, catalog: catalog{root: j.dir}}
 	defer r.catalog.close()
 	listener, err := net.Listen("unix", socket)
@@ -153,7 +168,7 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	verified := catalog{root: j.dir}
 	audited, err := j.audit(ctx, &verified, day)
 	require.NoError(t, err)
-	assert.Equal(t, int64(2), audited.Chunks)
+	assert.Equal(t, chunkCount, audited.Chunks)
 	assert.Equal(t, int64(1), audited.Legs)
 	require.NoError(t, j.checkReader(ctx, day, audited))
 	broken := j
@@ -161,7 +176,7 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	require.Error(t, broken.retire(ctx, &verified, audited, chunks))
 	require.Error(t, broken.retire(ctx, &verified, audited, legs))
 	require.NoError(t, db.Model(&model.RequestTracePayloadChunk{}).Count(&hot).Error)
-	require.Equal(t, int64(2), hot)
+	require.Equal(t, chunkCount, hot)
 	require.NoError(t, db.Model(&inline).Update("body", "modified after the audit").Error)
 	require.Error(t, j.retire(ctx, &verified, audited, legs))
 	require.NoError(t, db.Model(&inline).Update("body", short).Error)
@@ -170,6 +185,13 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	require.NoError(t, db.Model(&model.RequestTracePayloadChunk{}).Count(&hot).Error)
 	require.Zero(t, hot)
 	verified.close()
+	otherOwner, err := tracearchive.NewReference("u:418", digestA)
+	require.NoError(t, err)
+	client := tracearchive.Client(socket)
+	defer client.CloseIdleConnections()
+	otherBody, err := tracearchive.Read(ctx, client, day, []tracearchive.Reference{otherOwner}, len(a))
+	require.NoError(t, err)
+	assert.Equal(t, [][]byte{[]byte(a)}, otherBody)
 	// Lose the local cache entirely. The reader must recover it from S3.
 	require.NoError(t, os.RemoveAll(j.dir))
 	require.NoError(t, j.expire(ctx, time.Unix(day+400*tracearchive.Day, 0)))

@@ -98,7 +98,9 @@ func (j job) retire(ctx context.Context, c *catalog, proof auditResult, kind str
 		var rows []struct{ Owner, Digest string }
 		q := j.source(ctx, day, chunks).Select("owner,digest")
 		if owner != "" {
-			q = q.Where("owner >= ? AND (owner > ? OR digest > ?)", owner, owner, digest)
+			// Seek the full primary key. A disjunction can repeatedly walk a
+			// large owner's retired prefix until the database vacuums it.
+			q = q.Where("(owner, bucket, digest) > (?, ?, ?)", owner, day, digest)
 		}
 		if err := q.Order("owner,digest").Limit(pageSize).Find(&rows).Error; err != nil {
 			return err
