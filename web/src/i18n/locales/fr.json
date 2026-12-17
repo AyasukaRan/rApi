@@ -1815,6 +1815,7 @@
     "Confirmed at {{time}} by user #{{userId}}": "Confirmé le {{time}} par l’utilisateur #{{userId}}",
     "Confirmed payment compliance": "Conformité de paiement confirmée",
     "Confirmed removal of Passkey domains: {{domains}}; affected {{known}}; unknown {{unknown}}": "Suppression des domaines de clés d’accès confirmée : {{domains}} ; affectées {{known}} ; domaine inconnu {{unknown}}",
+    "Confirmed share": "Part confirmée",
     "Confirmed since start": "Confirmés depuis le démarrage",
     "Confirmed throughput over the last {{seconds}} seconds": "Débit confirmé sur les {{seconds}} dernières secondes",
     "Confirming the account linked to your profile.": "Vérification du compte associé à votre profil.",

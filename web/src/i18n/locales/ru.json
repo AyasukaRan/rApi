@@ -1815,6 +1815,7 @@
     "Confirmed at {{time}} by user #{{userId}}": "Подтверждено {{time}} пользователем #{{userId}}",
     "Confirmed payment compliance": "Соответствие платежа подтверждено",
     "Confirmed removal of Passkey domains: {{domains}}; affected {{known}}; unknown {{unknown}}": "Удаление доменов ключей доступа подтверждено: {{domains}}; затронуто {{known}}; домен неизвестен {{unknown}}",
+    "Confirmed share": "Доля подтверждённых сумм",
     "Confirmed since start": "Подтверждено с момента запуска",
     "Confirmed throughput over the last {{seconds}} seconds": "Подтверждённая скорость за последние {{seconds}} с",
     "Confirming the account linked to your profile.": "Проверяем привязанный к профилю аккаунт.",

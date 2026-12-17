@@ -1815,6 +1815,7 @@
     "Confirmed at {{time}} by user #{{userId}}": "Được xác nhận lúc {{time}} bởi người dùng #{{userId}}",
     "Confirmed payment compliance": "Đã xác nhận tuân thủ thanh toán",
     "Confirmed removal of Passkey domains: {{domains}}; affected {{known}}; unknown {{unknown}}": "Đã xác nhận xóa miền khóa truy cập: {{domains}}; bị ảnh hưởng {{known}}; chưa rõ miền {{unknown}}",
+    "Confirmed share": "Tỷ lệ đã xác nhận",
     "Confirmed since start": "Đã xác nhận từ khi khởi động",
     "Confirmed throughput over the last {{seconds}} seconds": "Tốc độ đã xác nhận trong {{seconds}} giây gần nhất",
     "Confirming the account linked to your profile.": "Đang xác minh tài khoản đã liên kết với hồ sơ của bạn.",

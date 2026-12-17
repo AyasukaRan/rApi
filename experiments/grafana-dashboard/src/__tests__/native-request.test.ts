@@ -742,7 +742,7 @@ describe("retained Grafana runRequest", () => {
     },
   );
 
-  it("keeps confirmed key amounts and channel subtotals without inventing missing amounts or shares", async () => {
+  it("shows each key's share of the confirmed subtotal and leaves unknown amounts out", async () => {
     const metric = "channel_key_official_cost";
     const points = [
       { ts: 0, value: 4.5 },
@@ -781,15 +781,17 @@ describe("retained Grafana runRequest", () => {
       const usage = fields.find((field: Field) => field.name === "Usage")!;
       expect(usage.config.displayNameFromDS).toBe(i18n.t("Confirmed amount"));
       expect(usage.values).toEqual([7, 4.5, 2.5, 0, null, null, null]);
-      expect(fields.find((field: Field) => field.name === "Share")?.values).toEqual([
-        null,
-        null,
-        null,
-        null,
+      const share = fields.find((field: Field) => field.name === "Share")!;
+      expect(share.values).toEqual([
+        100,
+        expect.closeTo(64.285714, 5),
+        expect.closeTo(35.714286, 5),
+        0,
         null,
         null,
         null,
       ]);
+      expect(share.config.displayNameFromDS).toBe(i18n.t("Confirmed share"));
       expect(fields.find((field: Field) => field.name === "Note")?.values).toEqual([
         i18n.t("Confirmed amount; unconfirmed records: {{count}}", { count: 6 }),
         "",

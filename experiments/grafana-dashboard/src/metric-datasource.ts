@@ -122,6 +122,9 @@ function channelKeySummaryFrame(
         ? amounts.reduce<number>((total, amount) => total + (amount ?? 0), 0)
         : null;
     const total = sum !== null && Number.isFinite(sum) ? sum : null;
+    // A partial official-cost total contains only confirmed amounts. Use that
+    // same denominator for the visible rows, keeping an unknown key distinct from zero.
+    const denominator = total !== null && total > 0 ? total : null;
     const reason = channel.coverage?.reason;
     let note = "";
     if (
@@ -146,7 +149,7 @@ function channelKeySummaryFrame(
       channel: channel.name,
       key: i18n.t("Total"),
       usage: total,
-      share: complete && total !== null && total > 0 ? 100 : null,
+      share: denominator !== null ? 100 : null,
       note,
     });
     identities.push({ channel_id: id });
@@ -170,8 +173,7 @@ function channelKeySummaryFrame(
         channel: channel.name,
         key,
         usage,
-        share:
-          complete && total !== null && total > 0 && usage !== null ? (usage / total) * 100 : null,
+        share: denominator !== null && usage !== null ? (usage / denominator) * 100 : null,
         note: memberNote,
       });
       identities.push(member.labels);
@@ -215,7 +217,7 @@ function channelKeySummaryFrame(
         name: "Share",
         type: FieldType.number,
         config: {
-          displayNameFromDS: i18n.t("Share"),
+          displayNameFromDS: hasUnconfirmedAmount ? i18n.t("Confirmed share") : i18n.t("Share"),
           unit: "percent",
           min: 0,
           max: 100,

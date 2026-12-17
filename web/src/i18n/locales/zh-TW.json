@@ -1815,6 +1815,7 @@
     "Confirmed at {{time}} by user #{{userId}}": "用戶 #{{userId}} 於 {{time}} 確認",
     "Confirmed payment compliance": "確認支付合規",
     "Confirmed removal of Passkey domains: {{domains}}; affected {{known}}; unknown {{unknown}}": "已確認刪除通行金鑰網域：{{domains}}；已知受影響 {{known}}；歸屬未知 {{unknown}}",
+    "Confirmed share": "已確認金額占比",
     "Confirmed since start": "本次啟動以來已確認",
     "Confirmed throughput over the last {{seconds}} seconds": "最近 {{seconds}} 秒的已確認傳輸速率",
     "Confirming the account linked to your profile.": "正在確認已綁定的帳號。",

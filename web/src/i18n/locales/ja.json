@@ -1815,6 +1815,7 @@
     "Confirmed at {{time}} by user #{{userId}}": "ユーザー #{{userId}} が {{time}} に確認しました",
     "Confirmed payment compliance": "支払いコンプライアンスを確認しました",
     "Confirmed removal of Passkey domains: {{domains}}; affected {{known}}; unknown {{unknown}}": "パスキードメインの削除を確認：{{domains}}、影響あり {{known}}、ドメイン不明 {{unknown}}",
+    "Confirmed share": "確定額の割合",
     "Confirmed since start": "起動後の確認済み件数",
     "Confirmed throughput over the last {{seconds}} seconds": "直近 {{seconds}} 秒の確認済み転送速度",
     "Confirming the account linked to your profile.": "連携済みのアカウントを確認しています。",

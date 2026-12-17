@@ -1815,6 +1815,7 @@
     "Confirmed at {{time}} by user #{{userId}}": "Confirmed at {{time}} by user #{{userId}}",
     "Confirmed payment compliance": "Confirmed payment compliance",
     "Confirmed removal of Passkey domains: {{domains}}; affected {{known}}; unknown {{unknown}}": "Confirmed removal of Passkey domains: {{domains}}; affected {{known}}; unknown {{unknown}}",
+    "Confirmed share": "Confirmed share",
     "Confirmed since start": "Confirmed since start",
     "Confirmed throughput over the last {{seconds}} seconds": "Confirmed throughput over the last {{seconds}} seconds",
     "Confirming the account linked to your profile.": "Confirming the account linked to your profile.",
