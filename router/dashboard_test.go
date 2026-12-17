@@ -1004,6 +1004,69 @@ func TestDashboardQueryDatabaseMatrix(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, views, 2)
 				hour := time.Date(2026, 12, 2, 4, 0, 0, 0, time.UTC).Unix()
+				t.Run("short ranges retain account membership without using yesterday's amounts", func(t *testing.T) {
+					ctx := t.Context()
+					current := model.Channel{Id: 7015, Type: constant.ChannelTypeDeepSeek, Key: "first-test-key\nsecond-test-key", ChannelInfo: model.ChannelInfo{
+						IsMultiKey: true, MultiKeyMode: constant.MultiKeyModeWeightedUsage,
+						DailyBalanceWeighting: &model.ChannelDailyBalanceWeighting{Enabled: true},
+					}}
+					if !db.Migrator().HasTable(&model.SystemTask{}) {
+						require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+						t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(&model.SystemTask{})) })
+					}
+					require.NoError(t, db.Create(&current).Error)
+					t.Cleanup(func() {
+						assert.NoError(t, db.Where("channel_id = ?", current.Id).Delete(&model.Log{}).Error)
+						assert.NoError(t, db.Delete(&current).Error)
+					})
+					keys, _, err := current.KeyConfiguration()
+					require.NoError(t, err)
+					require.Len(t, keys, 2)
+					test := model.Log{Id: 701555, ChannelId: current.Id, CreatedAt: hour + 10, Type: model.LogTypeConsume, ModelName: "deepseek-flash", PromptTokens: 100, CompletionTokens: 10, Other: fmt.Sprintf(`{"cache_tokens":20,"input_tokens_total":100,"request_path":"/v1/chat/completions","admin_info":{"official_usage_key_identity":%q,"usage_billing_path":"upstream","upstream_usage_verified":true}}`, keys[0].KeyIdentity)}
+					require.NoError(t, db.Create(&test).Error)
+					daily := &model.ChannelDailyWeightResult{
+						Source: "calendar_day", Status: "ready", StartedAt: hour - 86400, EndedAt: hour, CheckedAt: hour + 30,
+						Accounts: []model.ChannelDailyAccountUsage{{
+							Account: "1", Status: "ready", KeyIdentities: []string{keys[1].KeyIdentity, keys[0].KeyIdentity},
+							StartBalance: "800", EndBalance: "700", GatewayUsage: "50",
+						}},
+					}
+					require.NoError(t, model.SaveChannelDailyWeights(ctx, &current, daily))
+					check := func(at int64, grouped bool) {
+						t.Helper()
+						done, err := service.RefreshChannelKeyDashboardHour(ctx, current.Id, at, true)
+						require.NoError(t, err)
+						require.True(t, done)
+						q := model.DashboardQuery{From: at * 1000, To: (at + 45) * 1000, IntervalMS: 1000}
+						for _, name := range []string{"channel_key_tokens", "channel_key_official_cost", "channel_account_balance_decrease"} {
+							q.Queries = append(q.Queries, model.DashboardTarget{RefID: name, Metric: name, Instant: true, Filters: model.DashboardFilters{Channels: []int{current.Id}}})
+						}
+						result := service.QueryChannelKeyDashboard(ctx, q)
+						require.Len(t, result.Coverage, 3)
+						assert.Equal(t, "channel_balance_observations_missing", result.Coverage[2].Reason)
+						require.Len(t, result.Series, 4)
+						for _, item := range result.Series {
+							assert.NotEqual(t, "channel_account_balance_decrease", item.Metric)
+							require.Len(t, item.Points, 1)
+							require.NotNil(t, item.Points[0].Value)
+							if grouped {
+								assert.NotEmpty(t, item.Labels["shared_account"])
+								assert.Equal(t, result.Series[0].Labels["shared_account"], item.Labels["shared_account"])
+							} else {
+								assert.NotContains(t, item.Labels, "shared_account")
+							}
+							if item.Metric == "channel_key_tokens" && item.Labels["key_identity"] == keys[0].KeyIdentity && at == hour {
+								assert.Equal(t, 110.0, *item.Points[0].Value)
+							} else {
+								assert.Less(t, *item.Points[0].Value, 1.0)
+							}
+						}
+					}
+					check(hour, true)
+					check(hour+86400, false)
+					require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", current.Id).Update("base_url", "https://example.invalid").Error)
+					check(hour, false)
+				})
 				t.Run("joint Key flow preserves routes and unknown history", func(t *testing.T) {
 					require.NoError(t, db.AutoMigrate(&model.Token{}))
 					usersExisted := db.Migrator().HasTable(&model.User{})

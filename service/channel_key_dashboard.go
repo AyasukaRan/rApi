@@ -52,22 +52,23 @@ type channelKeyFlowSecond struct {
 	route channelKeyFlowRoute
 }
 type channelKeyDashboardHour struct {
-	builtAt     time.Time
-	source      model.ChannelKeyDashboardSource
-	count       int64
-	cursor      model.ChannelKeyDashboardCursor
-	channelType int
-	labels      map[string]string
-	amounts     map[string]channelKeyDashboardAmount
-	seconds     map[channelKeyDashboardSecond]channelKeyDashboardAmount
-	flow        map[channelKeyFlowRoute]channelKeyFlowAmount
-	flowSeconds map[channelKeyFlowSecond]channelKeyFlowAmount
-	flowInvalid bool
-	flowLimited bool
-	detailed    bool
-	persisted   bool
-	balances    []model.ChannelBalanceSample
-	balanceIDs  map[string]string
+	builtAt        time.Time
+	source         model.ChannelKeyDashboardSource
+	count          int64
+	cursor         model.ChannelKeyDashboardCursor
+	channelType    int
+	labels         map[string]string
+	amounts        map[string]channelKeyDashboardAmount
+	seconds        map[channelKeyDashboardSecond]channelKeyDashboardAmount
+	flow           map[channelKeyFlowRoute]channelKeyFlowAmount
+	flowSeconds    map[channelKeyFlowSecond]channelKeyFlowAmount
+	flowInvalid    bool
+	flowLimited    bool
+	detailed       bool
+	persisted      bool
+	balances       []model.ChannelBalanceSample
+	balanceIDs     map[string]string
+	sharedAccounts map[string]string
 }
 type channelKeyDashboardEntry struct {
 	used, checked, detailUsed time.Time
@@ -439,6 +440,7 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 	if err := key.main.WithContext(ctx).First(&balanceChannel, key.channel).Error; err != nil {
 		return false, err
 	}
+	work.sharedAccounts = balanceChannel.DashboardSharedAccounts(key.hour)
 	var cursor int64
 	for {
 		rows, err := model.ListChannelKeyDashboardBalances(ctx, key.main, key.channel, key.hour, key.hour+3600, cursor)
@@ -856,6 +858,14 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 			coverage.Reason = "channel_key_identity_unknown"
 		}
 		item := model.DashboardSeries{RefID: target.RefID, Metric: target.Metric, Labels: map[string]string{"key": label, "key_identity": id}, Points: []model.DashboardPoint{}}
+		if target.Instant && len(ordered) > 0 {
+			// Group numbers are local to one reconciliation. Use exactly one
+			// snapshot for the entire channel, even across a midnight boundary.
+			latest := hours[ordered[len(ordered)-1]]
+			if group := latest.sharedAccounts[id]; group != "" && latest.labels[id] != "" {
+				item.Labels["shared_account"] = group
+			}
+		}
 		for bucket := from - from%step; bucket < to; bucket += step {
 			at := max(from, bucket)
 			amount := buckets[id][at]

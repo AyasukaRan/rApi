@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"strconv"
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
@@ -23,6 +24,36 @@ type ChannelKeyDashboardSnapshot struct {
 }
 
 var channelKeySnapshotDB atomic.Pointer[gorm.DB]
+
+// DashboardSharedAccounts supplies membership only, never a balance or cost.
+// A daily reconciliation covers its own day and the following day, until a
+// new pair of midnight observations is due. Reject edits to the balance source.
+func (channel *Channel) DashboardSharedAccounts(hour int64) map[string]string {
+	config, day := channel.ChannelInfo.DailyBalanceWeighting, channel.ChannelInfo.DailyBalanceWeights
+	if channel.Type != constant.ChannelTypeDeepSeek || !channel.ChannelInfo.IsMultiKey ||
+		channel.ChannelInfo.MultiKeyMode != constant.MultiKeyModeWeightedUsage ||
+		config == nil || !config.Enabled || day == nil || day.Status != "ready" || day.Source != "calendar_day" ||
+		day.StartedAt <= 0 || day.EndedAt <= day.StartedAt || hour < day.StartedAt/3600*3600 || hour >= day.EndedAt/3600*3600+86400 {
+		return nil
+	}
+	configuration, err := channelBalanceConfigurationHash(channel)
+	if err != nil || configuration != day.BalanceConfigurationHash {
+		return nil
+	}
+	groups := make(map[string]string)
+	for i, account := range day.Accounts {
+		if account.Status != "ready" || len(account.KeyIdentities) < 2 {
+			continue
+		}
+		for _, id := range account.KeyIdentities {
+			if _, duplicate := groups[id]; duplicate || id == "" {
+				return nil
+			}
+			groups[id] = strconv.Itoa(i + 1)
+		}
+	}
+	return groups
+}
 
 func InitChannelKeyDashboardSnapshots(migrate bool) error {
 	channelKeySnapshotDB.Store(nil)
