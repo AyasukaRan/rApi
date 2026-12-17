@@ -19,6 +19,7 @@ import { formatTimestamp } from "@/lib/format";
 import { getMetricVariables } from "./dashboard-api";
 import {
   isChannelKeyMetric,
+  isChannelKeyReport,
   isContainerMetric,
   isConsumedMetric,
   isMonitoringMetric,
@@ -28,6 +29,13 @@ import {
   type MetricFilters,
   type MetricTarget,
 } from "./dashboard-config";
+import {
+  channelKeyReportFrame,
+  tableAmountFormat,
+  unconfirmedCostNote,
+  type KeySummary,
+  type KeySummaryRow,
+} from "./channel-key-report";
 import { SharedMetrics } from "./shared-metrics";
 import { metricCoverageLabels, type MetricCoverage, type MetricSeries } from "./metrics";
 
@@ -59,12 +67,11 @@ const informationalCoverage = new Set([
 
 // These totals describe one channel and one metric's recorded range. In particular,
 // balance groups must never be combined into a supplier-wide account balance.
-function channelKeySummaryFrame(
+function summarizeKeys(
   target: MetricTarget,
   series: MetricSeries[],
   coverage: MetricCoverage[],
-  notices: NonNullable<DataFrame["meta"]>["notices"],
-): DataFrame | undefined {
+): KeySummary | undefined {
   const channels = new Map<
     string,
     { name: string; coverage?: MetricCoverage; members: MetricSeries[] }
@@ -91,14 +98,7 @@ function channelKeySummaryFrame(
 
   const officialCost = target.metric === "channel_key_official_cost";
   let hasUnconfirmedAmount = false;
-  const rows: Array<{
-    channel: string;
-    key: string;
-    usage: number | null;
-    share: number | null;
-    note: string;
-  }> = [];
-  const identities: Array<Record<string, string>> = [];
+  const rows: KeySummaryRow[] = [];
   for (const [id, channel] of [...channels].sort(([a], [b]) => Number(a) - Number(b))) {
     const points = channel.members.map((member) =>
       channel.coverage?.status !== "unavailable" && member.points.length === 1
@@ -138,12 +138,7 @@ function channelKeySummaryFrame(
       note = i18n.t("Data is incomplete.");
     }
     if (unconfirmedCount > 0) {
-      note = i18n.t(
-        total === null
-          ? "Unconfirmed usage records: {{count}}"
-          : "Confirmed amount; unconfirmed records: {{count}}",
-        { count: unconfirmedCount },
-      );
+      note = unconfirmedCostNote(total, unconfirmedCount);
     }
     rows.push({
       channel: channel.name,
@@ -151,8 +146,8 @@ function channelKeySummaryFrame(
       usage: total,
       share: denominator !== null ? 100 : null,
       note,
+      labels: { channel_id: id },
     });
-    identities.push({ channel_id: id });
     channel.members.forEach((member, index) => {
       const key =
         member.labels.key_identity === "unknown" || member.labels.key === "Unknown key"
@@ -162,23 +157,32 @@ function channelKeySummaryFrame(
       const unknown = officialCost ? (points[index]?.unconfirmed_count ?? 0) : 0;
       let memberNote = usage === null ? note || i18n.t("Data is incomplete.") : "";
       if (unknown > 0) {
-        memberNote = i18n.t(
-          usage === null
-            ? "Unconfirmed usage records: {{count}}"
-            : "Confirmed amount; unconfirmed records: {{count}}",
-          { count: unknown },
-        );
+        memberNote = unconfirmedCostNote(usage, unknown);
       }
       rows.push({
         channel: channel.name,
         key,
         usage,
         share: denominator !== null && usage !== null ? (usage / denominator) * 100 : null,
+        unconfirmed: unknown,
         note: memberNote,
+        labels: member.labels,
       });
-      identities.push(member.labels);
     });
   }
+  return { rows, hasUnconfirmedAmount };
+}
+
+function channelKeySummaryFrame(
+  target: MetricTarget,
+  series: MetricSeries[],
+  coverage: MetricCoverage[],
+  notices: NonNullable<DataFrame["meta"]>["notices"],
+): DataFrame | undefined {
+  const summary = summarizeKeys(target, series, coverage);
+  if (!summary) return undefined;
+  const { rows, hasUnconfirmedAmount } = summary;
+  const identities = rows.map((row) => row.labels);
   return {
     name: target.metric,
     refId: target.refId,
@@ -207,7 +211,7 @@ function channelKeySummaryFrame(
         config: {
           displayNameFromDS: i18n.t(hasUnconfirmedAmount ? "Confirmed amount" : "Usage"),
           unit: target.metric === "channel_key_tokens" ? "sishort" : "currency:financial:¥",
-          decimals: target.metric === "channel_key_tokens" ? undefined : 8,
+          ...(target.metric === "channel_key_tokens" ? {} : tableAmountFormat),
           noValue: "—",
           custom: target.metric === "channel_key_tokens" ? { width: 120 } : { minWidth: 150 },
         },
@@ -308,7 +312,7 @@ function consumedSummaryFrame(
         config: {
           displayNameFromDS: i18n.t(metricLabels[target.metric]),
           unit,
-          ...(unit?.startsWith("currency:") ? { decimals: 8 } : {}),
+          ...(unit?.startsWith("currency:") ? tableAmountFormat : {}),
           noValue: "—",
           custom: { width: 140 },
         },
@@ -492,6 +496,7 @@ export class NewApiDataSource extends RuntimeDataSource {
             }
           }
           let frames: DataFrame[] = seriesWithCoverage.map((series) => {
+            const amountDecimals = series.metric === "consumed_mean_billed_cny" ? 4 : 2;
             const coverage =
               update.batch?.coverage.find(
                 (item) =>
@@ -599,7 +604,7 @@ export class NewApiDataSource extends RuntimeDataSource {
                         unit: coverage?.unit === "count:tokens/request" ? "short" : coverage?.unit,
                         ...(isConsumedMetric(series.metric) &&
                         coverage?.unit.startsWith("currency:")
-                          ? { decimals: 8 }
+                          ? { decimals: amountDecimals }
                           : {}),
                         displayNameFromDS: [
                           i18n.t(metricLabels[series.metric]),
@@ -614,30 +619,54 @@ export class NewApiDataSource extends RuntimeDataSource {
             };
           });
           if (panel instanceof VizPanel && panel.state.pluginId === "table") {
-            for (const target of queries) {
-              if (
-                !target.instant ||
-                (!isChannelKeyMetric(target.metric) && !isConsumedMetric(target.metric))
-              )
-                continue;
-              const notices = frames
-                .filter((frame) => frame.refId === target.refId)
-                .flatMap((frame) => frame.meta?.notices ?? []);
-              const summarize = isChannelKeyMetric(target.metric)
-                ? channelKeySummaryFrame
-                : consumedSummaryFrame;
-              const summary = summarize(
-                target,
-                seriesWithCoverage.filter((series) => series.refId === target.refId),
-                update.batch?.coverage.filter((coverage) => coverage.refId === target.refId) ?? [],
-                [
-                  ...new Map(
-                    notices.map((notice) => [`${notice.severity}:${notice.text}`, notice]),
-                  ).values(),
-                ],
-              );
-              if (summary)
-                frames = [...frames.filter((frame) => frame.refId !== target.refId), summary];
+            if (isChannelKeyReport(queries)) {
+              const coverage = update.batch?.coverage ?? [];
+              const notices = frames.flatMap((frame) => frame.meta?.notices ?? []);
+              const summaries: Parameters<typeof channelKeyReportFrame>[1] = {};
+              for (const target of queries) {
+                const summary = summarizeKeys(
+                  target,
+                  seriesWithCoverage.filter((series) => series.refId === target.refId),
+                  coverage.filter((item) => item.refId === target.refId),
+                );
+                if (target.metric === "channel_key_tokens") summaries.tokens = summary;
+                if (target.metric === "channel_key_official_cost") summaries.cost = summary;
+                if (target.metric === "channel_account_balance_decrease")
+                  summaries.balance = summary;
+              }
+              const report = channelKeyReportFrame(queries[0].refId, summaries, coverage, [
+                ...new Map(
+                  notices.map((notice) => [`${notice.severity}:${notice.text}`, notice]),
+                ).values(),
+              ]);
+              if (report) frames = [report];
+            } else {
+              for (const target of queries) {
+                if (
+                  !target.instant ||
+                  (!isChannelKeyMetric(target.metric) && !isConsumedMetric(target.metric))
+                )
+                  continue;
+                const notices = frames
+                  .filter((frame) => frame.refId === target.refId)
+                  .flatMap((frame) => frame.meta?.notices ?? []);
+                const summarize = isChannelKeyMetric(target.metric)
+                  ? channelKeySummaryFrame
+                  : consumedSummaryFrame;
+                const summary = summarize(
+                  target,
+                  seriesWithCoverage.filter((series) => series.refId === target.refId),
+                  update.batch?.coverage.filter((coverage) => coverage.refId === target.refId) ??
+                    [],
+                  [
+                    ...new Map(
+                      notices.map((notice) => [`${notice.severity}:${notice.text}`, notice]),
+                    ).values(),
+                  ],
+                );
+                if (summary)
+                  frames = [...frames.filter((frame) => frame.refId !== target.refId), summary];
+              }
             }
           }
           return {

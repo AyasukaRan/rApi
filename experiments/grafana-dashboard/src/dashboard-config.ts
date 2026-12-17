@@ -611,6 +611,94 @@ export function createAnalyticsPanels(
   });
 }
 
+export function isChannelKeyReport(targets: MetricTarget[]): boolean {
+  return (
+    targets.length === channelKeyMetricNames.length &&
+    channelKeyMetricNames.every((metric) => targets.some((target) => target.metric === metric)) &&
+    targets.every(
+      (target) =>
+        target.instant &&
+        !target.hide &&
+        target.groupBy === targets[0].groupBy &&
+        dashboardFilterScope(target.filters) === dashboardFilterScope(targets[0].filters),
+    )
+  );
+}
+
+function channelKeyReportPanel(
+  targets: MetricTarget[],
+  gridPos: DashboardPanel["gridPos"],
+): DashboardPanel {
+  return {
+    ...createPanel(31, "table", i18n.t("Channel Key consumption")),
+    description: i18n.t(
+      "Keys with matching balance readings share one row. Tokens and official costs are added together, and the balance decrease is counted once. Each share uses the channel total for that metric.",
+    ),
+    gridPos,
+    targets: targets.map((target, index) => ({ ...target, refId: ["A", "B", "C"][index] })),
+    options: {
+      cellHeight: "sm",
+      showHeader: true,
+      enablePagination: false,
+      frozenColumns: { left: 1 },
+    },
+    fieldConfig: { defaults: { noValue: "—" }, overrides: [] },
+  };
+}
+
+// Upgrade the three original summary tables on load. Leave custom comparisons,
+// hidden series and mismatched scopes intact. No server write until the user saves.
+export function withChannelKeyReport(dashboard: DashboardConfig): DashboardConfig {
+  const originals = dashboard.panels
+    .filter(
+      (panel) =>
+        panel.type === "table" &&
+        panel.targets.length === 1 &&
+        channelKeyMetricNames[panel.id - 31] === panel.targets[0].metric,
+    )
+    .sort((a, b) => a.id - b.id);
+  const targets = originals.map((panel) => panel.targets[0]);
+  if (!isChannelKeyReport(targets)) return dashboard;
+
+  const others = dashboard.panels.filter((panel) => !originals.includes(panel));
+  const [first, second, third] = originals.map((panel) => panel.gridPos);
+  const x = Math.min(first.x, second.x);
+  const y = Math.min(first.y, second.y);
+  const w = Math.min(24 - x, Math.max(12, first.x + first.w - x, second.x + second.w - x));
+  const h = Math.max(first.h, second.h, 8);
+  const neighbors = others.filter(
+    ({ gridPos: p }) => p.x < x + w && p.x + p.w > x && p.y < y + h && p.y + p.h > y,
+  );
+  // On compact dashboards an adjacent table can use the vacated balance
+  // slot. Never move a chart or overwrite a custom layout that doesn't fit.
+  const spare = neighbors[0];
+  const canSwap =
+    neighbors.length === 1 &&
+    spare.type === "table" &&
+    spare.gridPos.w <= third.w &&
+    spare.gridPos.h <= third.h &&
+    third.y >= y + h;
+  const canFit = w >= 12 && first.y === second.y && (neighbors.length === 0 || canSwap);
+  const end = Math.max(...dashboard.panels.map(({ gridPos: p }) => p.y + p.h));
+  if (!canFit && end > 100000) return dashboard;
+  const report = channelKeyReportPanel(
+    targets,
+    canFit ? { x, y, w, h } : { x: 0, y: end, w: 24, h: 8 },
+  );
+  const compactFullRow = canFit && !neighbors.length && third.w === 24 && third.y === y + h;
+  const panels = dashboard.panels
+    .filter((panel) => !originals.slice(1).includes(panel))
+    .map((panel) => {
+      if (panel === originals[0]) return report;
+      if (canFit && canSwap && panel === spare) return { ...panel, gridPos: third };
+      if (compactFullRow && panel.gridPos.y >= third.y + third.h) {
+        return { ...panel, gridPos: { ...panel.gridPos, y: panel.gridPos.y - third.h } };
+      }
+      return panel;
+    });
+  return { ...dashboard, panels };
+}
+
 export function createDashboard(
   title: string,
   canReadChannels = false,
@@ -834,35 +922,12 @@ export function createDashboard(
     });
   }
   if (canReadChannels) {
-    const descriptions = [
-      "Recorded input and output tokens by channel and key in the selected time range. Shares are calculated within each channel.",
-      "Reference consumption at official prices in RMB by channel and key; not actual supplier charges. Shares are calculated within each channel.",
-      "Supplier balance decreases in RMB by channel and inferred account group. Matching balance histories are counted once; recharges and missing readings are excluded.",
-    ];
-    for (const [index, metric] of channelKeyMetricNames.entries()) {
-      panels.push({
-        ...createPanel(index + 31, "table", i18n.t(metricLabels[metric])),
-        description: i18n.t(descriptions[index]),
-        gridPos: {
-          x: (index % 2) * 12,
-          y: 92 + Math.floor(index / 2) * 8,
-          w: index === 2 ? 24 : 12,
-          h: 8,
-        },
-        targets: [{ refId: "A", metric, instant: true }],
-        options: {
-          cellHeight: "sm",
-          showHeader: true,
-          enablePagination: false,
-        },
-        fieldConfig: {
-          defaults: {
-            noValue: "—",
-          },
-          overrides: [],
-        },
-      });
-    }
+    panels.push(
+      channelKeyReportPanel(
+        channelKeyMetricNames.map((metric) => ({ refId: "", metric, instant: true })),
+        { x: 0, y: 92, w: 24, h: 8 },
+      ),
+    );
   }
   const dashboard = withMonitoringTotals({
     schemaVersion: 1,

@@ -3,6 +3,7 @@ import { api } from "@/lib/http-client";
 import { requireServerSuccess } from "@/lib/server-error-message";
 import {
   withCacheHitPercentiles,
+  withChannelKeyReport,
   withMonitoringTotals,
   withNetThroughputPanels,
   type DashboardConfig,
@@ -24,7 +25,9 @@ export async function loadDashboard(signal?: AbortSignal): Promise<DashboardEnve
         ...envelope,
         dashboard: withNetThroughputPanels(
           withCacheHitPercentiles(
-            withMonitoringTotals(migrateLedgerBillingTotals(envelope.dashboard)),
+            withMonitoringTotals(
+              withChannelKeyReport(migrateLedgerBillingTotals(envelope.dashboard)),
+            ),
           ),
         ),
       }

@@ -1,0 +1,292 @@
+import {
+  FieldType,
+  MappingType,
+  type DataFrame,
+  type Field,
+  type FieldConfig,
+} from "@grafana/data";
+import i18n from "i18next";
+import type { MetricCoverage } from "./metrics";
+
+export interface KeySummaryRow extends Amount {
+  channel: string;
+  key: string;
+  labels: Record<string, string>;
+}
+
+export interface KeySummary {
+  rows: KeySummaryRow[];
+  hasUnconfirmedAmount: boolean;
+}
+
+// Keep the actual numbers sortable, including tiny costs and real zeroes.
+export const tableAmountFormat: FieldConfig = {
+  decimals: 2,
+  mappings: [
+    {
+      type: MappingType.RangeToText,
+      options: { from: Number.MIN_VALUE, to: 0.01 - Number.EPSILON, result: { text: "<¥0.01" } },
+    },
+    {
+      type: MappingType.RangeToText,
+      options: { from: -0.01 + Number.EPSILON, to: -Number.MIN_VALUE, result: { text: ">−¥0.01" } },
+    },
+  ],
+};
+
+interface Amount {
+  usage: number | null;
+  share: number | null;
+  note: string;
+  unconfirmed?: number;
+}
+
+interface ReportRow {
+  name: string;
+  channel: string;
+  labels: Record<string, string>;
+  sharedAccount?: string;
+  tokens?: Amount;
+  cost?: Amount;
+  balance?: Amount;
+}
+
+interface ChannelRows {
+  total: ReportRow;
+  keys: Map<string, ReportRow>;
+  accounts: KeySummaryRow[];
+}
+
+export function unconfirmedCostNote(value: number | null, count: number): string {
+  return i18n.t(
+    value === null
+      ? "Unconfirmed usage records: {{count}}"
+      : "Confirmed amount; unconfirmed records: {{count}}",
+    { count },
+  );
+}
+
+function accountAmount(members: Array<Amount | undefined>, total?: Amount): Amount | undefined {
+  if (!members.length || members.every((item) => !item)) return undefined;
+  if (members.length === 1) return members[0];
+  let count = 0;
+  let sum: number | null = null;
+  for (const member of members) {
+    if (!member || (member.usage === null && !member.unconfirmed)) {
+      return { usage: null, share: null, note: member?.note || i18n.t("Data is incomplete.") };
+    }
+    count += member.unconfirmed ?? 0;
+    if (member.usage !== null) sum = (sum ?? 0) + member.usage;
+  }
+  const share = sum !== null && total?.usage && total.usage > 0 ? (sum / total.usage) * 100 : null;
+  return { usage: sum, share, note: count ? unconfirmedCostNote(sum, count) : "" };
+}
+
+interface BalanceGroup {
+  ids: Set<string>;
+  balances: KeySummaryRow[];
+}
+
+// A temporarily missing reading can split one account across several sets
+// of observations. Connect sets only by the server's stable key identities.
+// The server has already counted each change once in its collection interval.
+function rowsForChannel({ total, keys, accounts }: ChannelRows): ReportRow[] {
+  const rows: ReportRow[] = [];
+  const assigned = new Map<string, BalanceGroup>();
+  for (const balance of accounts) {
+    const ids = balance.labels.account_keys?.split(",") ?? [];
+    if (ids.length === 0 || ids.some((id) => !keys.has(id))) {
+      rows.push({ name: balance.key, channel: balance.channel, labels: balance.labels, balance });
+      continue;
+    }
+    const group: BalanceGroup = { ids: new Set(ids), balances: [balance] };
+    const overlaps = new Set(ids.map((id) => assigned.get(id)));
+    for (const other of overlaps) {
+      if (!other) continue;
+      for (const id of other.ids) group.ids.add(id);
+      group.balances.push(...other.balances);
+    }
+    for (const id of group.ids) assigned.set(id, group);
+  }
+  // Short ranges may have no pair of balance readings. The daily report
+  // provides membership only. Never override an observed group or carry
+  // yesterday's amounts into this range.
+  const daily = new Map<string, Set<string>>();
+  for (const [id, row] of keys) {
+    const hint = row.sharedAccount;
+    if (!hint) continue;
+    const members = daily.get(hint) ?? new Set<string>();
+    members.add(id);
+    daily.set(hint, members);
+  }
+  for (const ids of daily.values()) {
+    if (ids.size < 2 || [...ids].some((id) => assigned.has(id))) continue;
+    const group: BalanceGroup = { ids, balances: [] };
+    for (const id of ids) assigned.set(id, group);
+  }
+  for (const group of new Set(assigned.values())) {
+    const members = Array.from(group.ids, (id) => keys.get(id)!);
+    const numbers = members.map((row) => row.name.match(/^Key #([0-9]+)$/)?.[1]);
+    const labels = {
+      channel_id: total.labels.channel_id,
+      account_keys: [...group.ids].sort().join(","),
+    };
+    const name = numbers.every((n) => n !== undefined)
+      ? "Key #" + numbers.sort((a, b) => Number(a) - Number(b)).join(",")
+      : (group.balances[0]?.key ?? i18n.t("Unknown key"));
+    rows.push({
+      channel: total.channel,
+      name,
+      labels,
+      tokens: accountAmount(
+        members.map((member) => member.tokens),
+        total.tokens,
+      ),
+      cost: accountAmount(
+        members.map((member) => member.cost),
+        total.cost,
+      ),
+      balance: accountAmount(group.balances, total.balance),
+    });
+  }
+  for (const [id, row] of keys) if (!assigned.has(id)) rows.push(row);
+  rows.sort((a, b) => (b.tokens?.usage ?? -1) - (a.tokens?.usage ?? -1));
+  return [total, ...rows];
+}
+
+export function channelKeyReportFrame(
+  refId: string,
+  summaries: { tokens?: KeySummary; cost?: KeySummary; balance?: KeySummary },
+  coverage: MetricCoverage[],
+  notices: NonNullable<DataFrame["meta"]>["notices"],
+): DataFrame | undefined {
+  const channels = new Map<string, ChannelRows>();
+  for (const kind of ["tokens", "cost", "balance"] as const) {
+    for (const row of summaries[kind]?.rows ?? []) {
+      const { channel_id: id, key_identity: keyId } = row.labels;
+      let channel = channels.get(id);
+      if (!channel) {
+        channel = {
+          total: { name: i18n.t("Total"), channel: row.channel, labels: { channel_id: id } },
+          keys: new Map(),
+          accounts: [],
+        };
+        channels.set(id, channel);
+      }
+      if (!row.labels.key && !row.labels.account) {
+        channel.total[kind] = row;
+      } else if (kind === "balance") {
+        channel.accounts.push(row);
+      } else {
+        // Never match masked previews or key numbers after key rotation.
+        const identity = keyId || `unmatched-${kind}-${channel.keys.size}`;
+        const key: ReportRow = channel.keys.get(identity) ?? {
+          name: row.key.match(/^Key #[0-9]+\b/)?.[0] ?? i18n.t("Unknown key"),
+          channel: row.channel,
+          labels: { channel_id: id, key_identity: identity },
+        };
+        if (keyId && row.labels.shared_account) key.sharedAccount = row.labels.shared_account;
+        key[kind] = row;
+        channel.keys.set(identity, key);
+      }
+    }
+  }
+  if (!channels.size) return undefined;
+  const rows = [...channels.entries()]
+    .sort(([a], [b]) => Number(a) - Number(b))
+    .flatMap(([, channel]) => rowsForChannel(channel));
+  const fields: Field[] = [];
+  if (channels.size > 1) {
+    fields.push({
+      name: "Channel",
+      type: FieldType.string,
+      config: { displayNameFromDS: i18n.t("Channel"), custom: { minWidth: 110 } },
+      values: rows.map((r) => r.channel),
+    });
+  }
+  fields.push({
+    name: "Key",
+    type: FieldType.string,
+    config: {
+      displayNameFromDS: i18n.t("Key / account"),
+      custom: { minWidth: 205, wrapText: true },
+    },
+    values: rows.map((r, index) =>
+      channels.size === 1 && index === 0 ? `${r.channel} · ${r.name}` : r.name,
+    ),
+  });
+  const partial = summaries.cost?.hasUnconfirmedAmount;
+  const columns = [
+    ["tokens", "Tokens", i18n.t("Tokens"), "Token share", i18n.t("Token share"), "blue"],
+    [
+      "cost",
+      "Official cost",
+      partial ? i18n.t("Confirmed official cost") : i18n.t("Official cost"),
+      "Cost share",
+      partial ? i18n.t("Confirmed share") : i18n.t("Cost share"),
+      "green",
+    ],
+    [
+      "balance",
+      "Balance decrease",
+      i18n.t("Balance decrease"),
+      "Balance share",
+      i18n.t("Decrease share"),
+      "purple",
+    ],
+  ] as const;
+  for (const [kind, name, displayNameFromDS, share, shareLabel, color] of columns) {
+    const tokens = kind === "tokens";
+    const width = { tokens: 85, cost: 152, balance: 126 }[kind];
+    fields.push(
+      {
+        name,
+        type: FieldType.number,
+        config: {
+          displayNameFromDS,
+          unit: tokens ? "sishort" : "currency:financial:¥",
+          ...(tokens ? {} : tableAmountFormat),
+          noValue: "—",
+          custom: { width },
+        },
+        values: rows.map((row) => row[kind]?.usage ?? null),
+      },
+      {
+        name: share,
+        type: FieldType.number,
+        config: {
+          displayNameFromDS: shareLabel,
+          unit: "percent",
+          decimals: 1,
+          noValue: "—",
+          min: 0,
+          max: 100,
+          color: { mode: "fixed", fixedColor: color },
+          custom: {
+            width: 116,
+            cellOptions: { type: "gauge", mode: "basic", valueDisplayMode: "text" },
+          },
+        },
+        values: rows.map((row) => row[kind]?.share ?? null),
+      },
+    );
+  }
+  const notes = rows.map((row) =>
+    [...new Set([row.tokens?.note, row.cost?.note, row.balance?.note].filter(Boolean))].join(" · "),
+  );
+  if (notes.some(Boolean)) {
+    fields.push({
+      name: "Note",
+      type: FieldType.string,
+      config: { displayNameFromDS: i18n.t("Note"), custom: { minWidth: 182, wrapText: true } },
+      values: notes,
+    });
+  }
+  return {
+    name: "channel_key_usage",
+    refId,
+    fields,
+    length: rows.length,
+    meta: { notices, custom: { coverage, identities: rows.map((row) => row.labels) } },
+  };
+}

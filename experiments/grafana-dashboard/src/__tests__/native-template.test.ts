@@ -29,6 +29,7 @@ import {
   withCacheHitPercentiles,
   withMonitoringTotals,
   withNetThroughputPanels,
+  withChannelKeyReport,
   type DashboardConfig,
 } from "../dashboard-config";
 import { HostDashboard } from "../host-dashboard";
@@ -857,8 +858,8 @@ describe("native editor template adapter", () => {
         "monitor_process_heap_bytes",
       ]),
     );
-    expect(document.panels.filter((panel) => panel.type === "table")).toHaveLength(6);
-    expect(document.panels).toHaveLength(44);
+    expect(document.panels.filter((panel) => panel.type === "table")).toHaveLength(4);
+    expect(document.panels).toHaveLength(42);
     const throughputPanels = [
       { id: 16, title: "Output throughput", metrics: ["monitor_output_tps"] },
       { id: 17, title: "Input throughput", metrics: ["monitor_input_tps"] },
@@ -958,9 +959,9 @@ describe("native editor template adapter", () => {
 
   it("appends nine native reports without rewriting the saved panels or local DeepSeek filters", () => {
     const document = createDashboard("Dashboard", true, true);
-    document.panels = document.panels.slice(0, 33);
+    document.panels = document.panels.filter((panel) => panel.id <= 31);
     for (const panel of document.panels.filter((item) => item.id >= 31))
-      panel.targets[0].filters = { channels: [2] };
+      for (const target of panel.targets) target.filters = { channels: [2] };
     document.panels[0].title = "Custom live panel";
     const saved = structuredClone(document);
     const lastY = Math.max(...document.panels.map((panel) => panel.gridPos.y + panel.gridPos.h));
@@ -970,9 +971,9 @@ describe("native editor template adapter", () => {
       { save: vi.fn(), load: vi.fn() },
     );
     const roundTrip = model.serialize();
-    expect(roundTrip.panels.slice(0, 33)).toMatchObject(saved.panels);
-    expect(saved.panels).toHaveLength(33);
-    expect(roundTrip.panels.slice(33).map((panel) => panel.type)).toEqual([
+    expect(roundTrip.panels.slice(0, saved.panels.length)).toMatchObject(saved.panels);
+    expect(saved.panels).toHaveLength(31);
+    expect(roundTrip.panels.slice(saved.panels.length).map((panel) => panel.type)).toEqual([
       "stat",
       "stat",
       "table",
@@ -983,7 +984,9 @@ describe("native editor template adapter", () => {
       "stat",
       "timeseries",
     ]);
-    expect(roundTrip.panels.slice(33).every((panel) => panel.gridPos.y >= lastY)).toBe(true);
+    expect(
+      roundTrip.panels.slice(saved.panels.length).every((panel) => panel.gridPos.y >= lastY),
+    ).toBe(true);
     expect(
       roundTrip.panels
         .filter((panel) => panel.targets[0].groupBy === "user")
@@ -999,13 +1002,63 @@ describe("native editor template adapter", () => {
     ]);
     expect(
       roundTrip.panels
-        .slice(33)
+        .slice(saved.panels.length)
         .every(
           (panel) =>
             panel.fieldConfig.defaults.min === undefined &&
             panel.fieldConfig.defaults.unit === undefined,
         ),
     ).toBe(true);
+  });
+
+  it("merges the saved Key tables without overlapping the neighboring reports or losing their channel filter", () => {
+    const dashboard = createDashboard("Dashboard", true, true);
+    const original = dashboard.panels.find((item) => item.id === 31)!;
+    const keys = channelKeyMetricNames.map((metric, i) => ({
+      ...original,
+      id: 31 + i,
+      gridPos: [
+        { x: 0, y: 88, w: 4, h: 8 },
+        { x: 4, y: 88, w: 5, h: 8 },
+        { x: 0, y: 96, w: 4, h: 8 },
+      ][i],
+      targets: [{ metric, instant: true, refId: "A", filters: { channels: [2] } }],
+    }));
+    const byId = (id: number, x: number, y: number, w: number) => ({
+      ...dashboard.panels.find((p) => p.id === id)!,
+      gridPos: { x, y, w, h: 8 },
+    });
+    const reports = [byId(36, 9, 88, 3), byId(37, 4, 96, 4), byId(39, 8, 96, 4)];
+    const network = byId(25, 12, 88, 12);
+    const saved = { ...dashboard, panels: [...keys, network, ...reports, byId(38, 0, 104, 12)] };
+    const merged = withChannelKeyReport(saved);
+    expect(merged.panels).toHaveLength(saved.panels.length - 2);
+    const panel = merged.panels.find((p) => p.id === 31)!;
+    expect(panel.options).toMatchObject({ frozenColumns: { left: 1 } });
+    expect(panel.gridPos).toEqual({ x: 0, y: 88, w: 12, h: 8 });
+    expect(panel.targets.map((t) => t.filters)).toEqual([
+      { channels: [2] },
+      { channels: [2] },
+      { channels: [2] },
+    ]);
+    expect(merged.panels.find((p) => p.id === 25)).toEqual(network);
+    for (const neighbor of reports)
+      expect(merged.panels.find((p) => p.id === neighbor.id)?.targets).toEqual(neighbor.targets);
+    for (const { id, gridPos: p } of merged.panels) {
+      expect(
+        merged.panels.some(
+          ({ id: other, gridPos: q }) =>
+            id !== other &&
+            p.x < q.x + q.w &&
+            q.x < p.x + p.w &&
+            p.y < q.y + q.h &&
+            q.y < p.y + p.h,
+        ),
+      ).toBe(false);
+    }
+    expect(withChannelKeyReport(merged)).toBe(merged);
+    keys[1].targets[0].filters.channels = [7];
+    expect(withChannelKeyReport(saved)).toBe(saved);
   });
 
   it("adds compact channel key summary tables only with channel read permission and preserves All selection", () => {
@@ -1017,25 +1070,11 @@ describe("native editor template adapter", () => {
     const panels = createDashboard("Dashboard", true).panels.filter((panel) =>
       channelKeyMetricNames.some((metric) => metric === panel.targets[0].metric),
     );
-    expect(
-      panels.map((panel) => ({
-        type: panel.type,
-        metric: panel.targets[0].metric,
-        grid: panel.gridPos,
-      })),
-    ).toEqual([
-      { type: "table", metric: "channel_key_tokens", grid: { x: 0, y: 100, w: 12, h: 8 } },
-      {
-        type: "table",
-        metric: "channel_key_official_cost",
-        grid: { x: 12, y: 100, w: 12, h: 8 },
-      },
-      {
-        type: "table",
-        metric: "channel_account_balance_decrease",
-        grid: { x: 0, y: 108, w: 24, h: 8 },
-      },
-    ]);
+    expect(panels).toHaveLength(1);
+    expect(panels[0]).toMatchObject({ type: "table", gridPos: { x: 0, y: 100, w: 24, h: 8 } });
+    expect(panels[0].targets.map((t) => t.metric)).toEqual(channelKeyMetricNames);
+    expect(panels[0].targets.every((t) => t.instant)).toBe(true);
+    expect(new Set(panels[0].targets.map((t) => t.refId)).size).toBe(3);
     for (const panel of panels) {
       expect(panel.targets[0].groupBy).toBeUndefined();
       expect(panel.targets[0].filters).toBeUndefined();

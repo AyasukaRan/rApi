@@ -36,7 +36,12 @@ import {
   SceneVariableSet,
   VizPanel,
 } from "@grafana/scenes";
-import { createDashboard, type MetricName, type MetricTarget } from "../dashboard-config";
+import {
+  channelKeyMetricNames,
+  createDashboard,
+  type MetricName,
+  type MetricTarget,
+} from "../dashboard-config";
 import type { MetricBatch } from "../metrics";
 import { HostDashboard } from "../host-dashboard";
 import { getPanelQueryRunner } from "../adapters/serialization";
@@ -414,7 +419,7 @@ describe("retained Grafana runRequest", () => {
         expect(frame.meta?.custom?.identities).toEqual(batch.series.map((series) => series.labels));
         if (metric.endsWith("_cny")) {
           const field = frame.fields.find((field: Field) => field.name === "Usage");
-          expect(field?.config).toMatchObject({ unit: "currency:financial:¥", decimals: 8 });
+          expect(field?.config).toMatchObject({ unit: "currency:financial:¥", decimals: 2 });
         }
         if (reason === "consumed_report_cost_partial")
           expect(frame.meta?.notices).toContainEqual(
@@ -521,6 +526,287 @@ describe("retained Grafana runRequest", () => {
       transport.mockRestore();
     }
   });
+  it("merges overlapping balance observations without duplicating Key amounts or showing previews", async () => {
+    const [tokens, cost, balance] = channelKeyMetricNames;
+    const input = keyPanelRequest(tokens);
+    input.targets = channelKeyMetricNames.map((metric, i) => ({
+      refId: ["A", "B", "C"][i],
+      metric,
+      instant: true,
+    }));
+    const base = { channel: "DeepSeek", channel_id: "2" };
+    const key = (n: number) => ({
+      ...base,
+      key: "Key #" + n + " · sk-***mask",
+      key_identity: "k" + n,
+      shared_account: "1",
+    });
+    const batch: MetricBatch = {
+      from: 0,
+      to: 60000,
+      coverage: input.targets.map(({ refId, metric }) => ({
+        refId,
+        metric,
+        channel_id: 2,
+        channel: "DeepSeek",
+        source: "channel_history",
+        status: "ok",
+        unit: metric === tokens ? "short" : "currency:financial:¥",
+        effective_interval_ms: 60000,
+      })),
+      series: [
+        { refId: "A", metric: tokens, labels: key(10), points: [{ ts: 0, value: 9 }] },
+        { refId: "A", metric: tokens, labels: key(5), points: [{ ts: 0, value: 11 }] },
+        { refId: "A", metric: tokens, labels: key(6), points: [{ ts: 0, value: 20 }] },
+        { refId: "B", metric: cost, labels: key(6), points: [{ ts: 0, value: 3.457 }] },
+        { refId: "B", metric: cost, labels: key(5), points: [{ ts: 0, value: 1.001 }] },
+        { refId: "B", metric: cost, labels: key(10), points: [{ ts: 0, value: 0 }] },
+        {
+          refId: "C",
+          metric: balance,
+          labels: {
+            ...base,
+            account: "Key #5,6,10",
+            account_keys: "k10,k6,k5",
+            account_identity: "shared",
+          },
+          points: [{ ts: 0, value: 7 }],
+        },
+        {
+          refId: "C",
+          metric: balance,
+          labels: {
+            ...base,
+            account: "Key #5,6",
+            account_keys: "k5,k6",
+            account_identity: "temporary",
+          },
+          points: [{ ts: 0, value: 2 }],
+        },
+      ],
+    };
+    const pending: MetricBatch = {
+      ...batch,
+      series: [],
+      coverage: batch.coverage.map((c) => ({
+        ...c,
+        status: "unavailable",
+        reason: "channel_key_aggregation_pending",
+      })),
+    };
+    const transport = vi
+      .spyOn(SharedMetrics.prototype, "observe")
+      .mockReturnValueOnce(of({ streaming: true, batch: pending }))
+      .mockReturnValueOnce(of({ streaming: false, batch }))
+      .mockReturnValueOnce(
+        of({
+          streaming: false,
+          batch: {
+            ...batch,
+            series: batch.series.filter((s) => s.metric !== balance),
+            coverage: batch.coverage.map((c) =>
+              c.metric === balance
+                ? {
+                    ...c,
+                    status: "unavailable" as const,
+                    reason: "channel_balance_observations_missing",
+                  }
+                : c,
+            ),
+          },
+        }),
+      );
+    try {
+      const source = new NewApiDataSource();
+      const initial = (await firstValueFrom(source.query(input))).data[0];
+      expect(initial.length).toBe(1);
+      expect(initial.fields.find((field: Field) => field.name === "Tokens")?.values).toEqual([
+        null,
+      ]);
+      expect(initial.fields.find((field: Field) => field.name === "Note")?.values).toEqual([
+        i18n.t("Key consumption is being prepared."),
+      ]);
+      const table = (await firstValueFrom(source.query(input))).data[0];
+      expect(table.length).toBe(2);
+      const values = (name: string) =>
+        table.fields.find((field: Field) => field.name === name)?.values;
+      expect(values("Key")).toEqual(["DeepSeek · " + i18n.t("Total"), "Key #5,6,10"]);
+      expect(values("Tokens")).toEqual([40, 40]);
+      expect(values("Official cost")[1]).toBeCloseTo(4.458, 8);
+      expect(values("Balance decrease")).toEqual([9, 9]);
+      expect(values("Balance share")).toEqual([100, 100]);
+      expect(values("Note")).toBeUndefined();
+      expect(JSON.stringify(table)).not.toContain("sk-");
+      const short = (await firstValueFrom(source.query(input))).data[0];
+      const shortValues = (name: string) =>
+        short.fields.find((field: Field) => field.name === name)?.values;
+      expect(shortValues("Key")).toEqual(values("Key"));
+      expect(shortValues("Tokens")).toEqual(values("Tokens"));
+      expect(shortValues("Official cost")).toEqual(values("Official cost"));
+      expect(shortValues("Balance decrease")).toEqual([null, null]);
+      expect(shortValues("Balance share")).toEqual([null, null]);
+    } finally {
+      transport.mockRestore();
+    }
+  });
+
+  it.each([
+    ["consumed_revenue_cny", 2],
+    ["consumed_mean_billed_cny", 4],
+  ] as const)(
+    "shortens %s display precision without changing the numeric data",
+    async (metric, decimals) => {
+      const batch: MetricBatch = {
+        from: 0,
+        to: 60000,
+        coverage: [
+          {
+            refId: "A",
+            metric,
+            source: "logs",
+            status: "ok",
+            unit: "currency:financial:¥",
+            effective_interval_ms: 60000,
+          },
+        ],
+        series: [{ refId: "A", metric, labels: {}, points: [{ ts: 0, value: 0.012389 }] }],
+      };
+      const transport = vi
+        .spyOn(SharedMetrics.prototype, "observe")
+        .mockReturnValue(of({ streaming: false, batch }));
+      try {
+        const response = await firstValueFrom(
+          new NewApiDataSource().query(keyPanelRequest(metric, "timeseries", false)),
+        );
+        const field = response.data[0].fields[1];
+        expect(field.config.decimals).toBe(decimals);
+        expect(field.values).toEqual([0.012389]);
+      } finally {
+        transport.mockRestore();
+      }
+    },
+  );
+
+  it("joins channel Key usage by identity while counting a shared balance only once", async () => {
+    await i18n.init({ lng: "en", resources: { en: { translation: {} } } });
+    const [tokens, official, balance] = channelKeyMetricNames;
+    const input = keyPanelRequest(tokens);
+    input.targets = channelKeyMetricNames.map((metric, i) => ({
+      refId: ["T", "C", "B"][i],
+      metric,
+      instant: true,
+      filters: { channels: [2, 7] },
+    }));
+    const labels = { channel_id: "2", channel: "DeepSeek" };
+    // In-range readings override a previous daily grouping.
+    const first = {
+      ...labels,
+      key: "Key #1 · sk-********masked",
+      key_identity: "a",
+      shared_account: "2",
+    };
+    const second = {
+      ...labels,
+      key: "Key #2 · sk-********1234",
+      key_identity: "b",
+      shared_account: "2",
+    };
+    const third = { ...labels, key: "Key #3", key_identity: "c" };
+    const elsewhere = { ...first, channel: "Other", channel_id: "7" };
+    const batch: MetricBatch = {
+      from: 0,
+      to: 60_000,
+      coverage: input.targets.flatMap(({ refId, metric }) =>
+        [2, 7].map((channel_id) => ({
+          refId,
+          metric,
+          channel_id,
+          channel: channel_id === 2 ? "DeepSeek" : "Other",
+          source: "channel_history" as const,
+          status: "partial" as const,
+          effective_interval_ms: 60_000,
+          unit: metric === tokens ? "short" : "currency:financial:¥",
+        })),
+      ),
+      series: [
+        { refId: "T", metric: tokens, labels: first, points: [{ ts: 0, value: 45 }] },
+        { refId: "T", metric: tokens, labels: second, points: [{ ts: 0, value: 40 }] },
+        { refId: "T", metric: tokens, labels: third, points: [{ ts: 0, value: 15 }] },
+        {
+          refId: "C",
+          metric: official,
+          labels: third,
+          points: [{ ts: 0, value: null, unconfirmed_count: 1 }],
+        },
+        { refId: "C", metric: official, labels: second, points: [{ ts: 0, value: 1.87654 }] },
+        {
+          refId: "C",
+          metric: official,
+          labels: first,
+          points: [{ ts: 0, value: null, partial_value: 0.12346, unconfirmed_count: 2 }],
+        },
+        {
+          refId: "B",
+          metric: balance,
+          labels: { ...labels, account: "Key #2", account_identity: "solo", account_keys: "b" },
+          points: [{ ts: 0, value: 2 }],
+        },
+        {
+          refId: "B",
+          metric: balance,
+          labels: {
+            ...labels,
+            account: "Key #1,3",
+            account_identity: "pair",
+            account_keys: "c,a",
+          },
+          points: [{ ts: 0, value: 6 }],
+        },
+        { refId: "T", metric: tokens, labels: elsewhere, points: [{ ts: 0, value: 500 }] },
+        {
+          refId: "B",
+          metric: balance,
+          labels: { ...labels, channel_id: "7", account: "Key #1", account_identity: "old" },
+          points: [{ ts: 0, value: 5 }],
+        },
+      ],
+    };
+    const transport = vi
+      .spyOn(SharedMetrics.prototype, "observe")
+      .mockReturnValue(of({ streaming: false, batch }));
+    try {
+      const result = await firstValueFrom(new NewApiDataSource().query(input));
+      expect(result.data).toHaveLength(1);
+      const table = result.data[0];
+      const field = (name: string): Field => table.fields.find((f: Field) => f.name === name);
+      expect(field("Key").values).toEqual([
+        "Total",
+        "Key #1,3",
+        "Key #2",
+        "Total",
+        "Key #1",
+        "Key #1",
+      ]);
+      expect(field("Tokens").values).toEqual([100, 60, 40, 500, 500, null]);
+      expect(field("Token share").values).toEqual([100, 60, 40, 100, 100, null]);
+      expect(field("Official cost").values).toEqual([2, 0.12346, 1.87654, null, null, null]);
+      expect(field("Cost share").values[1]).toBeCloseTo(6.173);
+      expect(field("Cost share").values[3]).toBeNull();
+      expect(field("Balance decrease").values).toEqual([8, 6, 2, 5, null, 5]);
+      expect(field("Balance share").values).toEqual([100, 75, 25, 100, null, 100]);
+      expect(field("Note").values[0]).toContain("3");
+      expect(field("Note").values[1]).toContain("3");
+      expect(field("Note").values[2]).toBe("");
+      expect(JSON.stringify(table)).not.toContain("sk-");
+      expect(field("Official cost").config.decimals).toBe(2);
+      expect(field("Balance decrease").config.decimals).toBe(2);
+      expect(field("Cost share").config.decimals).toBe(1);
+      expect(table.meta?.custom?.coverage).toEqual(batch.coverage);
+    } finally {
+      transport.mockRestore();
+    }
+  });
+
   it.each([
     "channel_key_tokens",
     "channel_key_official_cost",
@@ -659,10 +945,10 @@ describe("retained Grafana runRequest", () => {
           expect(display(1_000_000).suffix?.trim()).toBe("M");
           expect(display(1_000_000_000).suffix?.trim()).toBe("G");
         } else {
-          expect(display(0.00004)).toMatchObject({ prefix: "¥", text: "0.00004000" });
+          expect(display(1.2356)).toMatchObject({ prefix: "¥", text: "1.24" });
           // Flash off-peak cached input: RMB 0.02 per million tokens.
-          expect(display(0.00000002)).toMatchObject({ prefix: "¥", text: "0.00000002" });
-          expect(display(0)).toMatchObject({ prefix: "¥", text: "0.00000000" });
+          expect(display(0.00000002).text).toBe("<¥0.01");
+          expect(display(0)).toMatchObject({ prefix: "¥", text: "0.00" });
           expect(display(null).text).toBe("—");
         }
         expect(column("Share").config).toMatchObject({
@@ -803,7 +1089,7 @@ describe("retained Grafana runRequest", () => {
       ]);
       expect(batch.series[1].points[0].value).toBeNull();
       const display = getDisplayProcessor({ field: usage, theme: createTheme() });
-      expect(display(usage.values[3])).toMatchObject({ prefix: "¥", text: "0.00000000" });
+      expect(display(usage.values[3])).toMatchObject({ prefix: "¥", text: "0.00" });
       expect(display(usage.values[4]).text).toBe("—");
     } finally {
       transport.mockRestore();

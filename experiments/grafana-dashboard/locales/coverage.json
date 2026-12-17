@@ -305,6 +305,7 @@
     "host/src/adapters/ui-public.ts",
     "host/src/analytics-scope.ts",
     "host/src/bootstrap.ts",
+    "host/src/channel-key-report.ts",
     "host/src/dashboard-api.ts",
     "host/src/dashboard-config.ts",
     "host/src/entry.ts",
