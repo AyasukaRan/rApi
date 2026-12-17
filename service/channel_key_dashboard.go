@@ -53,7 +53,7 @@ type channelKeyDashboardHour struct {
 	builtAt     time.Time
 	source      model.ChannelKeyDashboardSource
 	count       int64
-	after       int
+	cursor      model.ChannelKeyDashboardCursor
 	channelType int
 	labels      map[string]string
 	amounts     map[string]channelKeyDashboardAmount
@@ -232,7 +232,7 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 		}
 		last := 0
 		if previous != nil {
-			last = previous.after
+			last = previous.source.LastID
 		}
 		source, err := model.ReadChannelKeyDashboardSource(ctx, key.logs, key.channel, key.hour, last)
 		if err != nil {
@@ -251,10 +251,10 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 		// shortcut: finance revisions also advance during normal projection.
 		// Concurrent append plus an in-place correction may remain stale until
 		// this builtAt-based 10-minute rebuild; checked never extends that bound.
-		if previous != nil && source.PrefixCount == previous.count && (source.Revision == previous.source.Revision || source.LastID > previous.after) &&
+		if previous != nil && source.PrefixCount == previous.count && (source.Revision == previous.source.Revision || source.LastID > last) &&
 			previous.channelType == channel.Type && (!detailed || previous.detailed) && time.Since(previous.builtAt) < 10*time.Minute {
 			work.builtAt = previous.builtAt
-			work.count, work.after = previous.count, previous.after
+			work.count, work.cursor.AfterID = previous.count, last
 			work.flowInvalid = previous.flowInvalid
 			work.flowLimited = previous.flowLimited
 			for id, amount := range previous.amounts {
@@ -275,7 +275,7 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 		// Start at this hour's first matching ID. Scanning the entire historical
 		// primary key prefix can exhaust every slice before the first page.
 		if source.FirstID > 0 {
-			work.after = max(work.after, source.FirstID-1)
+			work.cursor.AfterID = max(work.cursor.AfterID, source.FirstID-1)
 		}
 		channelKeyDashboardCache.Lock()
 		entry.working = work
@@ -285,7 +285,7 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 	// high-QPS hours are never truncated at a fixed total number of requests.
 	exhausted := false
 	for range 16 {
-		rows, err := model.ListChannelKeyDashboardPage(ctx, key.logs, key.channel, key.hour, work.after, work.source.LastID)
+		rows, err := model.ListChannelKeyDashboardPage(ctx, key.logs, key.channel, key.hour, work.cursor, work.source.LastID)
 		if err != nil {
 			return false, err
 		}
@@ -314,7 +314,7 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 				}
 			}
 			work.count++
-			work.after = row.Id
+			work.cursor.CreatedAt, work.cursor.ID = row.CreatedAt, row.Id
 		}
 		if len(work.flow) > 20000 || len(work.flowSeconds) > 50000 {
 			work.flowLimited, work.flow, work.flowSeconds = true, nil, nil
@@ -326,7 +326,7 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 			exhausted = true
 			break
 		}
-		if work.after >= work.source.LastID {
+		if work.count >= work.source.Count {
 			break
 		}
 		if ctx.Err() != nil {
@@ -345,10 +345,10 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 	if !withinCapacity {
 		return false, errors.New("channel key dashboard capacity exceeded")
 	}
-	if !exhausted && work.after < work.source.LastID {
+	if !exhausted && work.count < work.source.Count {
 		return false, nil
 	}
-	latest, err := model.ReadChannelKeyDashboardSource(ctx, key.logs, key.channel, key.hour, work.after)
+	latest, err := model.ReadChannelKeyDashboardSource(ctx, key.logs, key.channel, key.hour, work.source.LastID)
 	if err != nil {
 		return false, err
 	}

@@ -18,6 +18,7 @@ import rolling_release as release
 import frontend_operations as frontend
 import satellite_release as satellite
 import build_receipt as build
+import registry_versions as registry
 
 
 DRAIN_FAILURE_LOGS = (
@@ -156,6 +157,39 @@ class FakeRollout(release.Rollout):
 
 
 class BuildReceiptTests(unittest.TestCase):
+    def test_numbered_version_survives_redispatch_and_cannot_cross_revisions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'build'
+            commit = 'a' * 40
+            version = build.rapi_version(root, commit, 14)
+            self.assertEqual(version, 'v1.0.13')
+            root.mkdir()
+            (root / 'source-manifest.json').write_text(json.dumps({'commit': commit, 'version': version}))
+            self.assertEqual(build.rapi_version(root, commit, 15), version)
+            with self.assertRaisesRegex(RuntimeError, 'recorded_version_mismatch'):
+                build.rapi_version(root, 'b' * 40, 15)
+            self.assertTrue(release.valid_image_version('ran-' + commit[:9], commit))
+            for invalid in ('v1.0.01', 'v1.0.1-snapshot', 'ran-bbbbbbbbb', None):
+                self.assertFalse(release.valid_image_version(invalid, commit))
+
+    def test_historical_tags_never_replace_different_content(self):
+        first, second = registry.HISTORICAL_DIGESTS[:2]
+        with patch.object(registry, 'HISTORICAL_DIGESTS', (first, second)), \
+                patch.object(registry, 'remote_digest', side_effect=[first, None, second, second]) as lookup, \
+                patch.object(registry.subprocess, 'run') as create, contextlib.redirect_stdout(io.StringIO()):
+            registry.backfill()
+            create.assert_called_once()
+            self.assertEqual(create.call_args.args[0][-2:], [registry.REGISTRY + ':v1.0.1', registry.REGISTRY + '@' + second])
+            with self.assertRaisesRegex(RuntimeError, 'Refusing to replace'):
+                registry.backfill()
+            self.assertEqual(lookup.call_count, 4)
+            create.assert_called_once()
+
+    def test_registry_outage_is_not_a_missing_tag(self):
+        with patch.object(registry.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, '', 'timeout')):
+            with self.assertRaisesRegex(RuntimeError, 'Cannot verify registry tag'):
+                registry.missing_version('v1.0.13', registry.HISTORICAL_DIGESTS[0])
+
     def test_frontend_version_tracks_both_frontend_trees_but_not_backend_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

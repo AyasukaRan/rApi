@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tarfile
 
-from rolling_release import check, command, digest, inspect, json_bytes, private_write, read_json
+from rolling_release import check, command, digest, inspect, json_bytes, private_write, read_json, valid_image_version
 
 
 class EntryAssets(HTMLParser):
@@ -25,7 +25,20 @@ class EntryAssets(HTMLParser):
             self.paths.append(attrs['href'])
 
 
-def prepare(root, commit):
+def rapi_version(release, commit, run_number):
+    # Build #1 is v1.0.0. A workflow rerun keeps its number. A separate
+    # dispatch for a previously built commit reuses the verified version.
+    check(run_number > 0 and re.fullmatch(r'[a-f0-9]{40}', commit), 'invalid_version_source')
+    if not release.exists():
+        return f'v1.0.{run_number - 1}'
+    manifest = read_json(release / 'source-manifest.json')
+    version = manifest.get('version', '')
+    check(manifest.get('commit') == commit and valid_image_version(version, commit) and version.startswith('v'),
+          'recorded_version_mismatch')
+    return version
+
+
+def prepare(root, commit, version=None):
     check(re.fullmatch('[a-f0-9]{40}', commit) and command('git', 'rev-parse', 'HEAD') == commit,
           'checkout_commit_mismatch')
     root.mkdir(parents=True, exist_ok=True)
@@ -47,6 +60,9 @@ def prepare(root, commit):
         'frontend_tree': hashlib.sha256(json_bytes(frontend_trees)).hexdigest(),
         'module_trees': {mod: command('git', 'rev-parse', commit + ':' + mod) for mod in ('relaykit', 'tokenkit', 'pluginkit')},
     }
+    if version is not None:
+        check(valid_image_version(version, commit), 'invalid_build_version')
+        manifest['version'] = version
     path = root / 'source-manifest.json'
     private_write(path, json_bytes(manifest))
     print(digest(path))
@@ -56,7 +72,8 @@ def finish(root, dist, runtime_base, runtime_base_id, built_image):
     manifest_path = root / 'source-manifest.json'
     manifest = read_json(manifest_path)
     commit = manifest['commit']
-    version = 'ran-' + commit[:9]
+    version = manifest.get('version', 'ran-' + commit[:9])
+    check(valid_image_version(version, commit), 'invalid_build_version')
     image = 'new-api:' + version
     details = inspect(built_image or image, image=True)
     manifest_hash = digest(manifest_path)
@@ -71,7 +88,8 @@ def finish(root, dist, runtime_base, runtime_base_id, built_image):
           'binary_version_mismatch')
     if not runtime_base_id:
         runtime_base_id = inspect(runtime_base, image=True)['Id']
-    check(re.fullmatch('new-api:ran-[0-9a-f]{9}', runtime_base) and
+    check((re.fullmatch('new-api:ran-[0-9a-f]{9}', runtime_base) or
+           (runtime_base.startswith('new-api:v') and valid_image_version(runtime_base.split(':', 1)[1], commit))) and
           re.fullmatch('sha256:[0-9a-f]{64}', runtime_base_id), 'invalid_home_runtime_base')
     source = root / 'candidate'
     check(all(digest(source / name) == expected for name, expected in manifest['files'].items()),
@@ -108,9 +126,14 @@ def finish(root, dist, runtime_base, runtime_base_id, built_image):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
+    version = commands.add_parser('version')
+    version.add_argument('root', type=Path)
+    version.add_argument('commit')
+    version.add_argument('run_number', type=int)
     start = commands.add_parser('prepare')
     start.add_argument('root', type=Path)
     start.add_argument('commit')
+    start.add_argument('--version')
     end = commands.add_parser('finish')
     end.add_argument('root', type=Path)
     end.add_argument('--dist', required=True, type=Path)
@@ -118,7 +141,9 @@ if __name__ == '__main__':
     end.add_argument('--runtime-base-id')
     end.add_argument('--built-image')
     args = parser.parse_args()
-    if args.action == 'prepare':
-        prepare(args.root, args.commit)
+    if args.action == 'version':
+        print(rapi_version(args.root, args.commit, args.run_number))
+    elif args.action == 'prepare':
+        prepare(args.root, args.commit, args.version)
     else:
         finish(args.root, args.dist, args.runtime_base, args.runtime_base_id, args.built_image)

@@ -5,9 +5,12 @@ umask 077
 commit=$(git rev-parse HEAD)
 [[ "$commit" == "$GITHUB_SHA" ]]
 version="ran-${commit:0:9}"
-image="new-api:$version"
 builds=/data/new-api-ran-builds
 release="$builds/$commit"
+if [[ "$GITHUB_REPOSITORY" == "AyasukaRan/rApi" ]]; then
+  version=$(python3 deploy/home/build_receipt.py version "$release" "$commit" "$GITHUB_RUN_NUMBER")
+fi
+image="new-api:$version"
 receipt="release-$version/release.json"
 
 if [[ ! -f "$release/$receipt" ]]; then
@@ -25,7 +28,7 @@ if [[ ! -f "$release/$receipt" ]]; then
   runtime_base=$(docker inspect --format '{{.Config.Image}}' new-api-ran-app)
   runtime_id=$(docker inspect --format '{{.Image}}' new-api-ran-app)
   [[ "$runtime_base" != "$image" && -z "$(docker image ls -q "$image")" ]]
-  manifest=$(python3 deploy/home/build_receipt.py prepare "$work" "$commit")
+  manifest=$(python3 deploy/home/build_receipt.py prepare "$work" "$commit" --version "$version")
   frontend_tree=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m.get("frontend_tree", m["web_tree"]))' "$work/source-manifest.json")
   args=(--platform linux/amd64 --resource cpu-quota=1600000 --resource memory=16g
         --build-arg http_proxy --build-arg https_proxy --build-arg no_proxy
@@ -52,4 +55,11 @@ elif [[ "$tagged_id" != "$recorded_id" ]]; then
   exit 1
 fi
 
-printf 'Image: `%s`\n\nBuild receipt on 110: `%s/%s`\n' "$image" "$release" "$receipt" >> "$GITHUB_STEP_SUMMARY"
+[[ "$(docker image inspect "$image" --format '{{.Id}}')" == "$recorded_id" ]]
+printf 'Image `%s` verified.\n' "$image" >> "$GITHUB_STEP_SUMMARY"
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+  if [[ "$GITHUB_REPOSITORY" == "AyasukaRan/rApi" ]]; then
+    printf 'image_id=%s\n' "$recorded_id" >> "$GITHUB_OUTPUT"
+  fi
+fi

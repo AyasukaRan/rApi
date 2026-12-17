@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 60
     outputs:
       image_id: ${{ steps.image.outputs.image_id }}
+      version: ${{ steps.image.outputs.version }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -34,8 +35,10 @@ jobs:
         run: |
           set -euo pipefail
           bash deploy/home/build.sh
-          image_id=$(docker image inspect "new-api:ran-${GITHUB_SHA:0:9}" --format '{{.Id}}')
-          printf 'image_id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REPOSITORY" == "AyasukaRan/new-api" ]]; then
+            image_id=$(docker image inspect "new-api:ran-${GITHUB_SHA:0:9}" --format '{{.Id}}')
+            printf 'image_id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+          fi
 
   publish:
     name: Publish home image to GHCR
@@ -47,11 +50,15 @@ jobs:
       packages: write
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
       - name: Publish verified image to GHCR
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           VERIFIED_IMAGE_ID: ${{ needs.build.outputs.image_id }}
+          VERIFIED_VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
           if [[ ! "$VERIFIED_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -67,6 +74,7 @@ jobs:
             exit 1
           fi
           if [[ "$GITHUB_REPOSITORY" == "AyasukaRan/rApi" ]]; then
+            [[ "$VERIFIED_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
             source_url=$(docker image inspect "$VERIFIED_IMAGE_ID" --format '{{index .Config.Labels "org.opencontainers.image.source"}}')
             if [[ "$source_url" != "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" ]]; then
               echo '::error::The verified image was built from a different repository.'
@@ -85,11 +93,18 @@ jobs:
           done
 
           registry="ghcr.io/${GITHUB_REPOSITORY,,}"
-          version="ran-${GITHUB_SHA:0:9}"
+          version="$VERIFIED_VERSION"
+          [[ "$(docker image inspect "$VERIFIED_IMAGE_ID" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" == "$version" ]]
+          if [[ "$GITHUB_REPOSITORY" == "AyasukaRan/rApi" ]]; then
+            python3 deploy/home/registry_versions.py check "$version" "$VERIFIED_IMAGE_ID"
+          fi
           docker tag "$VERIFIED_IMAGE_ID" "$registry:$version"
           docker push "$registry:$version"
           digest=$(docker buildx imagetools inspect "$registry:$version" --format '{{.Manifest.Digest}}')
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if [[ "$GITHUB_REPOSITORY" == "AyasukaRan/rApi" ]]; then
+            [[ "$digest" == "$VERIFIED_IMAGE_ID" ]]
+          fi
           printf 'Published `%s:%s` at `%s`.\n' "$registry" "$version" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
           # A rerun of an older commit should publish only its version tag.
@@ -99,4 +114,7 @@ jobs:
             docker buildx imagetools create --prefer-index=false --tag "$registry:ran" "$registry@$digest"
             [[ "$(docker buildx imagetools inspect "$registry:ran" --format '{{.Manifest.Digest}}')" == "$digest" ]]
             printf 'Updated `%s:ran` to the same digest.\n' "$registry" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$GITHUB_REPOSITORY" == "AyasukaRan/rApi" && "$version" == "v1.0.13" ]]; then
+            python3 deploy/home/registry_versions.py backfill
           fi

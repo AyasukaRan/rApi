@@ -55,11 +55,25 @@ func ReadChannelKeyDashboardSource(ctx context.Context, db *gorm.DB, channelID i
 	return result, err
 }
 
-func ListChannelKeyDashboardPage(ctx context.Context, db *gorm.DB, channelID int, hour int64, after, until int) ([]Log, error) {
+// The ID lower bound is fixed for an incremental refresh. A synchronized
+// record can have a higher ID but an earlier request time than its neighbors.
+type ChannelKeyDashboardCursor struct {
+	AfterID   int
+	CreatedAt int64
+	ID        int
+}
+
+func ListChannelKeyDashboardPage(ctx context.Context, db *gorm.DB, channelID int, hour int64, cursor ChannelKeyDashboardCursor, until int) ([]Log, error) {
 	var rows []Log
-	err := channelKeyDashboardLogs(db.WithContext(ctx), channelID, hour).
+	query := channelKeyDashboardLogs(db.WithContext(ctx), channelID, hour).
 		Select("id", "channel_id", "created_at", "type", "user_id", "username", "token_id", "group", "quota", "model_name", "prompt_tokens", "completion_tokens", "is_stream", "other").
-		Where("id > ? AND id <= ?", after, until).Order("id").Limit(256).Find(&rows).Error
+		Where("id > ? AND id <= ?", cursor.AfterID, until)
+	if cursor.ID > 0 {
+		// Give the (created_at, id) index a seek bound, including on engines
+		// that do not optimize a tuple comparison. Keep same-second ties.
+		query = query.Where("created_at >= ? AND (created_at > ? OR id > ?)", cursor.CreatedAt, cursor.CreatedAt, cursor.ID)
+	}
+	err := query.Order("created_at, id").Limit(256).Find(&rows).Error
 	return rows, err
 }
 

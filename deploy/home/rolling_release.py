@@ -630,6 +630,14 @@ def verify_frontend_binding(receipt, manifest, root):
     return dict(frontend, dist=str(Path(evidence_root) / Path(frontend['dist']).relative_to('/')))
 
 
+def valid_image_version(version, commit):
+    # Older immutable receipts stay usable for rollback. Numbered images
+    # are also bound to a full revision by their OCI labels and digest.
+    return bool(isinstance(version, str) and isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40}', commit) and
+                (version == 'ran-' + commit[:9] or
+                 re.fullmatch(r'v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)', version)))
+
+
 def verify_release(path):
     receipt, root = read_json(path), path.parent.parent
     manifest_path = root / 'source-manifest.json'
@@ -646,7 +654,8 @@ def verify_release(path):
             frontend_tree = verify_frontend_binding(receipt, manifest, root)['frontend_tree']
         check(receipt['frontend_operations'].get('web_version') == 'ran-web-' + frontend_tree[:9], 'frontend_web_tree_mismatch')
     check(receipt['result'] == 'passed' and manifest['commit'] == commit and len(commit) == 40, 'invalid_release')
-    check(receipt['version'] == 'ran-' + commit[:9] and receipt['image'] == 'new-api:' + receipt['version']
+    check(receipt['version'] == manifest.get('version', 'ran-' + commit[:9])
+          and valid_image_version(receipt['version'], commit) and receipt['image'] == 'new-api:' + receipt['version']
           and receipt['base_path'] == '/', 'release_identity_mismatch')
     check(digest(manifest_path) == receipt['manifest_sha256']
           and digest(path.parent / 'new-api') == receipt['binary_sha256']

@@ -30,7 +30,7 @@ Open the [local console](http://127.0.0.1:3000) to finish setup. The port is bou
 
 ### Choose an image
 
-The `ran` tag tracks the latest successful publication. To pin a build, use `ran-<first 9 characters of the commit SHA>` or pull by the digest in the build summary.
+The `ran` tag follows the latest published image. Pin a version with `ghcr.io/ayasukaran/rapi:v1.0.13` or use the digest from the build summary. Earlier images are numbered in release order from `v1.0.0`. Their original tags remain available for rollback.
 
 The root `docker-compose.yml` uses the New API image. Use the GHCR address above for rApi. Publishing an image leaves running instances in place.
 

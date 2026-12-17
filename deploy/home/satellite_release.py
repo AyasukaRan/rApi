@@ -14,7 +14,7 @@ import time
 import urllib.parse
 
 import edge_switch
-from rolling_release import WRITE_FAILURES, check, command, drain_dashboard_streams, environment, inspect, json_bytes, observability_environment, private_write, read_json
+from rolling_release import WRITE_FAILURES, check, command, drain_dashboard_streams, environment, inspect, json_bytes, observability_environment, private_write, read_json, valid_image_version
 
 PROJECT = Path('/data/new-api-us2')
 CADDY = 'new-api-us2-caddy'
@@ -550,8 +550,7 @@ def prepare(args):
     check(max_files is None or not args.bootstrap, 'trace_spool_capacity_requires_managed_release')
     _, observability_binding = observability_environment(getattr(args, 'observability_env', None))
     sync_transport = sync_transport_environment(args)
-    check(re.fullmatch(r'[0-9a-f]{40}', args.commit) and re.fullmatch(r'ran-[0-9a-f]{9}', args.version)
-          and args.version == 'ran-' + args.commit[:9], 'invalid_release_identity')
+    check(valid_image_version(args.version, args.commit), 'invalid_release_identity')
     image = inspect(args.image, image=True)
     labels = image['Config'].get('Labels', {})
     check(labels.get('org.opencontainers.image.revision') == args.commit

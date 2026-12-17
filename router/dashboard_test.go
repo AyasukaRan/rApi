@@ -1371,7 +1371,10 @@ func TestDashboardQueryDatabaseMatrix(t *testing.T) {
 				// pages advance the cursor; totals are not capped at one slice.
 				busy := make([]model.Log, 4100)
 				for i := range busy {
-					busy[i] = model.Log{ChannelId: 7001, CreatedAt: hour + 3601, Type: model.LogTypeConsume, PromptTokens: 1, Other: fmt.Sprintf(`{"input_tokens_total":1,"admin_info":{"official_usage_key_identity":%q}}`, views[0].KeyIdentity)}
+					// The largest surviving ID sorts into the first second.
+					// Each second also crosses multiple page boundaries.
+					at := hour + 3601 + int64((len(busy)+1-i)%3)
+					busy[i] = model.Log{ChannelId: 7001, CreatedAt: at, Type: model.LogTypeConsume, PromptTokens: 1, Other: fmt.Sprintf(`{"input_tokens_total":1,"admin_info":{"official_usage_key_identity":%q}}`, views[0].KeyIdentity)}
 				}
 				require.NoError(t, db.CreateInBatches(&busy, 256).Error)
 				const deleteHook = "test:key_dashboard_deleted_watermark"
@@ -1397,10 +1400,25 @@ func TestDashboardQueryDatabaseMatrix(t *testing.T) {
 				busyQuery.From = (hour + 3600) * 1000
 				busyQuery.To = (hour + 7200) * 1000
 				busyQuery.Queries = query.Queries[:1]
-				result = service.QueryChannelKeyDashboard(ctx, busyQuery)
-				for _, series := range result.Series {
-					if series.Labels["key_identity"] == views[0].KeyIdentity {
-						assert.Equal(t, float64(4099), *series.Points[0].Value)
+				for _, want := range []float64{4099, 4100} {
+					result = service.QueryChannelKeyDashboard(ctx, busyQuery)
+					var total *float64
+					for _, series := range result.Series {
+						if series.Labels["key_identity"] == views[0].KeyIdentity {
+							require.Len(t, series.Points, 1)
+							total = series.Points[0].Value
+						}
+					}
+					require.NotNil(t, total)
+					assert.Equal(t, want, *total)
+					if want == 4099 {
+						// A high-ID late arrival precedes the last time cursor.
+						arrival := busy[0]
+						arrival.Id, arrival.CreatedAt = 0, hour+3600
+						require.NoError(t, db.Create(&arrival).Error)
+						done, err = service.RefreshChannelKeyDashboardHour(ctx, 7001, hour+3600)
+						require.NoError(t, err)
+						require.True(t, done)
 					}
 				}
 				// Single-channel and dimension rules produce isolated coverage,

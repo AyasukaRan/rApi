@@ -30,7 +30,7 @@ Ouvrez la [console locale](http://127.0.0.1:3000) pour terminer la configuration
 
 ### Choisir une version
 
-Le tag `ran` pointe vers la dernière image publiée avec succès. Pour figer une version, utilisez `ran-<9 premiers caractères du SHA du commit>` ou le condensat indiqué dans le résumé de compilation.
+Le tag `ran` suit la dernière image publiée. Pour fixer une version, utilisez `ghcr.io/ayasukaran/rapi:v1.0.13` ou le condensat du résumé de compilation. Les anciennes images sont numérotées par ordre de publication à partir de `v1.0.0`. Leurs tags d’origine restent disponibles pour revenir à une version précédente.
 
 Le fichier `docker-compose.yml` à la racine utilise l’image New API. Pour rApi, utilisez l’adresse GHCR ci-dessus. La publication ne remplace pas les instances en cours.
 
