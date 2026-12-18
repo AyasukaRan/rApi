@@ -6,7 +6,9 @@ import (
 	"go/token"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -135,6 +137,25 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 	}
 }
 
+func authorizeDashboardRequest(t *testing.T, req *http.Request, name string, role int, scope string) {
+	t.Helper()
+	user := model.User{Username: name, AffCode: name, Role: role, Group: "default", Status: common.UserStatusEnabled, AuthVersion: 1}
+	require.NoError(t, model.DB.Create(&user).Error)
+	if scope == "" {
+		session, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "dashboard-test")
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+session.AccessToken)
+		return
+	}
+	suffix, err := common.GenerateRandomCharsKey(43)
+	require.NoError(t, err)
+	raw := model.AccessTokenPrefix + suffix
+	token := model.UserAccessToken{Name: name, TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+	require.NoError(t, token.SetScopes([]string{scope}))
+	require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
+	req.Header.Set("Authorization", "Bearer "+raw)
+}
+
 func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.Option{}, &model.Channel{}, &model.PerfMetric{}, &model.ChannelPerfMetric{}))
@@ -152,15 +173,7 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/data/perf-metrics/summary", nil)
 			if tc.role != 0 {
-				user := model.User{Username: tc.name, AffCode: tc.name, Role: tc.role, Group: "default", Status: common.UserStatusEnabled}
-				require.NoError(t, model.DB.Create(&user).Error)
-				suffix, err := common.GenerateRandomCharsKey(43)
-				require.NoError(t, err)
-				raw := model.AccessTokenPrefix + suffix
-				token := model.UserAccessToken{Name: tc.name, TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
-				require.NoError(t, token.SetScopes([]string{tc.scope}))
-				require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
-				req.Header.Set("Authorization", "Bearer "+raw)
+				authorizeDashboardRequest(t, req, tc.name, tc.role, tc.scope)
 			}
 			recorder := httptest.NewRecorder()
 			engine.ServeHTTP(recorder, req)
@@ -198,15 +211,7 @@ func TestSystemNodeOptionsRequiresRootAndReturnsOnlyIDs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/system-info/node-options", nil)
 			if tc.role != 0 {
-				user := model.User{Username: tc.name, AffCode: tc.name, Role: tc.role, Group: "default", Status: common.UserStatusEnabled}
-				require.NoError(t, model.DB.Create(&user).Error)
-				suffix, err := common.GenerateRandomCharsKey(43)
-				require.NoError(t, err)
-				raw := model.AccessTokenPrefix + suffix
-				token := model.UserAccessToken{Name: tc.name, TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
-				require.NoError(t, token.SetScopes([]string{tc.scope}))
-				require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
-				req.Header.Set("Authorization", "Bearer "+raw)
+				authorizeDashboardRequest(t, req, tc.name, tc.role, tc.scope)
 			}
 			recorder := httptest.NewRecorder()
 			engine.ServeHTTP(recorder, req)
@@ -225,6 +230,65 @@ func TestSystemNodeOptionsRequiresRootAndReturnsOnlyIDs(t *testing.T) {
 			assert.True(t, response.Success)
 			assert.Equal(t, []string{"nec8-ran", "ran-110", "ran-110-bridge", "ran-us2"}, response.Data)
 			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
+		})
+	}
+}
+
+func TestDeleteStaleSystemInstanceByFullName(t *testing.T) {
+	const (
+		stopped = "home/management//stopped"
+		live    = "home/management//live"
+		sibling = "home/management//other"
+	)
+	for _, tc := range []struct {
+		name, target, scope string
+		role, status        int
+		wantDeleted         bool
+	}{
+		{"guest", stopped, "", 0, http.StatusUnauthorized, false},
+		{"admin", stopped, "ops:write", common.RoleAdminUser, http.StatusForbidden, false},
+		{"read-only", stopped, "ops:read", common.RoleRootUser, http.StatusForbidden, false},
+		{"root-session", stopped, "", common.RoleRootUser, http.StatusOK, true},
+		{"root-token", stopped, "ops:write", common.RoleRootUser, http.StatusOK, true},
+		{"missing", "home/management//missing", "ops:write", common.RoleRootUser, http.StatusOK, false},
+		{"live", live, "ops:write", common.RoleRootUser, http.StatusOK, false},
+		{"legacy", "home", "ops:write", common.RoleRootUser, http.StatusOK, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupDashboardTestDB(t)
+			require.NoError(t, model.DB.AutoMigrate(&model.SystemInstance{}))
+			records := []model.SystemInstance{
+				{NodeName: "home", LastSeenAt: 1},
+				{NodeName: stopped, LastSeenAt: 1},
+				{NodeName: sibling, LastSeenAt: 1},
+				{NodeName: live, LastSeenAt: common.GetTimestamp()},
+			}
+			require.NoError(t, model.DB.Create(&records).Error)
+			engine := gin.New()
+			SetApiRouter(engine)
+			req := httptest.NewRequest(http.MethodDelete, "/api/system-info/instances/"+url.PathEscape(tc.target), nil)
+			if tc.role != 0 {
+				authorizeDashboardRequest(t, req, tc.name, tc.role, tc.scope)
+			}
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, req)
+			require.Equal(t, tc.status, recorder.Code)
+			var body struct {
+				Success bool `json:"success"`
+				Data    struct {
+					Deleted int `json:"deleted_count"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
+			assert.Equal(t, tc.wantDeleted, body.Success)
+			expected := []string{"home", stopped, sibling, live}
+			if tc.wantDeleted {
+				assert.Equal(t, 1, body.Data.Deleted)
+				expected = slices.DeleteFunc(expected, func(name string) bool { return name == tc.target })
+			}
+			var remaining []string
+			require.NoError(t, model.DB.Model(&model.SystemInstance{}).Pluck("node_name", &remaining).Error)
+			assert.ElementsMatch(t, expected, remaining)
 		})
 	}
 }

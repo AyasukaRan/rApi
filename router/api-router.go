@@ -356,7 +356,7 @@ func SetApiRouter(router *gin.Engine) {
 			systemInfoRoute.GET("/node-options", middleware.DisableCache(), controller.ListSystemNodeOptions)
 			systemInfoRoute.GET("/sync", controller.GetNodeSync)
 			systemInfoRoute.DELETE("/stale-instances", controller.DeleteStaleSystemInstances)
-			systemInfoRoute.DELETE("/instances/:node_name", controller.DeleteStaleSystemInstance)
+			systemInfoRoute.DELETE("/instances/*node_name", controller.DeleteStaleSystemInstance)
 		}
 
 		dataRoute := apiRouter.Group("/data")

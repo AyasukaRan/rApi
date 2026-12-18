@@ -94,7 +94,9 @@ func DeleteStaleSystemInstances(c *gin.Context) {
 }
 
 func DeleteStaleSystemInstance(c *gin.Context) {
-	nodeName := c.Param("node_name")
+	// Gin decodes the path before routing. Strip only the catch-all separator
+	// so the empty lane in node/component//instance remains part of the key.
+	nodeName := strings.TrimPrefix(c.Param("node_name"), "/")
 	if strings.TrimSpace(nodeName) == "" {
 		common.ApiErrorMsg(c, "node name is required")
 		return
