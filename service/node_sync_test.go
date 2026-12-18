@@ -15,11 +15,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/keyusage"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/alicebob/miniredis/v2"
+	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -813,6 +816,14 @@ func TestSatelliteInstanceHeartbeatPreservesIdentityAndNewestProcess(t *testing.
 
 func TestKeyUsageRoutingSnapshotAcrossNodes(t *testing.T) {
 	db := useNodeSync(t)
+	t.Setenv("LOG_SQL_DSN", "")
+	previousComponent := common.AppComponent
+	common.AppComponent = common.ComponentGateway
+	initErr := model.InitLogDB()
+	common.AppComponent = previousComponent
+	require.NoError(t, initErr)
+	require.NoError(t, db.AutoMigrate(&model.ChannelKeyObservation{}))
+	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&model.ChannelKeyObservation{})) })
 	t.Setenv("SATELLITE_ROLE", "")
 	t.Setenv("SATELLITE_NODE_ID", "routing-test")
 	t.Setenv("SATELLITE_TRACE_SYNC_URL", "")
@@ -881,9 +892,26 @@ func TestKeyUsageRoutingSnapshotAcrossNodes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, b, local.KeyIdentity)
 
+	ds := model.Channel{Type: constant.ChannelTypeDeepSeek, Name: "spend", Key: "flash-a\nflash-b",
+		Models: "deepseek-flash", Group: "default", Status: common.ChannelStatusEnabled,
+		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModeWeightedUsage,
+			DailyBalanceWeighting: &model.ChannelDailyBalanceWeighting{Enabled: true}}}
+	require.NoError(t, db.Create(&ds).Error)
+	first, second := ds.KeyIdentity("flash-a"), ds.KeyIdentity("flash-b")
+	ds.ChannelInfo.KeyWeights = map[string]int{first: 1, second: 3}
+	require.NoError(t, db.Model(&ds).Update("channel_info", ds.ChannelInfo).Error)
+	plan := &keyusage.SpendPlan{Period: deepSeekSpendPeriod(&ds, time.Now()), Estimate: 0.01}
+	dsCandidates := []keyusage.Candidate{{Identity: first, Weight: 1}, {Identity: second, Weight: 3}}
+	billed, err := keyusage.ReserveWithSpend(ctx, ds.Id, "home", dsCandidates, second, plan)
+	require.NoError(t, err)
+	require.NoError(t, keyusage.Finish(ctx, billed, &keyusage.Observation{OfficialCNY: 1}))
+	spend := ExchangeKeySpend(ctx, "", nil)
+	require.Len(t, spend, 1)
+	require.Equal(t, 1.0, spend[ds.Id].Totals[second].Paid)
+
 	t.Setenv("SATELLITE_ROLE", "satellite")
 	common.RDB = satellite
-	answer, err := common.Marshal(SatelliteSyncResponse{Version: 1, KeyRouting: snap})
+	answer, err := common.Marshal(SatelliteSyncResponse{Version: 1, KeyRouting: snap, OfficialSpend: spend})
 	require.NoError(t, err)
 	var sign atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -894,6 +922,8 @@ func TestKeyUsageRoutingSnapshotAcrossNodes(t *testing.T) {
 		var req SatelliteSyncRequest
 		assert.NoError(t, common.Unmarshal(plain, &req))
 		assert.True(t, req.KeyRoutingRequested)
+		assert.Equal(t, plan.Period, req.OfficialSpend[ds.Id].Period)
+		assert.Empty(t, req.OfficialSpend[ds.Id].Totals)
 		assert.Equal(t, SatelliteSyncModeKeyUsage, req.Mode)
 		assert.Empty(t, req.Events)
 		if sign.Load() {
@@ -913,6 +943,25 @@ func TestKeyUsageRoutingSnapshotAcrossNodes(t *testing.T) {
 	selection, err := keyusage.Reserve(ctx, channel.Id, "offline", candidates, "")
 	require.NoError(t, err)
 	assert.Equal(t, b, selection.KeyIdentity, "the satellite selects locally from the signed cross-node totals")
+	// The signed price snapshot overrides the larger weight on the second
+	// key, even if the local estimator cannot inspect the request.
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+	common.SetContextKey(c, constant.ContextKeyChannelKey, "flash-b")
+	info := &relaycommon.RelayInfo{OriginModelName: ds.Models, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: ds.Id, ChannelType: ds.Type}}
+	_, apiErr := PrepareChannelKeyUsage(c, info, &ds, false)
+	require.Nil(t, apiErr)
+	require.NotNil(t, info.KeyUsageReservation)
+	require.True(t, info.KeyUsageReservation.OfficialSpend)
+	assert.Equal(t, first, info.KeyUsageReservation.KeyIdentity)
+	info.KeyUsageObservation = &keyusage.Observation{OfficialCNY: 0.02}
+	FinishChannelKeyUsage(c, info)
+	remote := ExchangeKeySpend(ctx, "", nil)
+	require.Equal(t, map[string]keyusage.SpendTotal{first: {Paid: 0.02, Recent: 0.02}}, remote[ds.Id].Totals)
+	common.RDB = primary
+	reply := ExchangeKeySpend(ctx, "routing-test", remote)
+	assert.Equal(t, spend[ds.Id].Totals, reply[ds.Id].Totals)
 }
 
 func TestKeyUsageArchiveRequiresDurableAuthenticatedAcknowledgement(t *testing.T) {

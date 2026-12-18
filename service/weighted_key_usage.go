@@ -3,6 +3,7 @@ package service
 import (
 	"errors"
 	"math"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -12,6 +13,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -138,6 +140,66 @@ func EstimateKeyRoutingUsage(c *gin.Context, info *relaycommon.RelayInfo, reques
 		estimate.BaseCostUSD = &cost
 	}
 	return estimate, nil
+}
+
+// A weight day changes only when a new allocation takes effect. An evidence
+// refresh of the same day must not restart the counters. The calendar prefix
+// also bounds the window while the preceding day's evidence is still pending.
+func deepSeekSpendPeriod(channel *model.Channel, now time.Time) string {
+	config := channel.ChannelInfo.DailyBalanceWeighting
+	if channel.Type != constant.ChannelTypeDeepSeek || !channel.ChannelInfo.IsMultiKey ||
+		channel.ChannelInfo.MultiKeyMode != constant.MultiKeyModeWeightedUsage || config == nil || !config.Enabled {
+		return ""
+	}
+	period := now.UTC().Add(8 * time.Hour).Format(time.DateOnly)
+	if result := channel.ChannelInfo.DailyBalanceWeights; result != nil && result.AppliedDay != "" {
+		period += ":" + result.AppliedDay
+	}
+	return period
+}
+
+// The in-flight amount is quoted against the upstream model, before any user
+// or channel multiplier. The actual cache split is known only at completion.
+func deepSeekRoutingForecast(info *relaycommon.RelayInfo, estimate KeyRoutingEstimate, meter *billingexpr.MeteredUsage, at time.Time) float64 {
+	upstream := info.GetUpstreamModelName()
+	if upstream == "" {
+		upstream = info.GetOriginModelName()
+	}
+	quote, known := billing_setting.GetDeepSeekOfficialQuote(upstream, "CNY", at)
+	if !known {
+		return 0
+	}
+	if quote.Tier != "peak" && quote.Tier != "off_peak" && quote.Tier != "request" {
+		if meter == nil || meter.Validate() != nil || string(meter.Unit) != quote.Tier {
+			return 0
+		}
+	}
+	params := billingexpr.TokenParams{P: float64(estimate.InputTokens), C: float64(estimate.OutputTokens), Len: float64(estimate.InputTokens)}
+	raw, _, err := billingexpr.RunExprWithRequest(quote.Expression, params, billingexpr.RequestInput{MeteredUsage: meter})
+	if err != nil || !(raw >= 0 && raw <= 1e12) {
+		return 0
+	}
+	return raw / 1_000_000
+}
+
+// Use the same evidence, model, peak period and cache pricing as the dashboard.
+// Missing evidence releases only this estimate. It cannot change the basis for
+// any other key, update the customer's quota or overwrite supplier USD history.
+func observeDeepSeekSpend(ctx *gin.Context, info *relaycommon.RelayInfo, log *model.Log) {
+	observation := info.KeyUsageObservation
+	if info.KeyUsageReservation == nil || !info.KeyUsageReservation.OfficialSpend ||
+		observation == nil || observation.TokensEstimated || log == nil || info.QuotaClamp != nil {
+		return
+	}
+	if info.BillingMeteredUsage != nil {
+		if !ctx.GetBool("deepseek_tts_cost_unconfirmed") && !ctx.GetBool("deepseek_file_cost_unconfirmed") {
+			observation.OfficialCNY = deepSeekRoutingForecast(info, KeyRoutingEstimate{}, info.BillingMeteredUsage, time.Unix(log.CreatedAt, 0))
+		}
+		return
+	}
+	if cost, _, err := DeepSeekOfficialLogCost(log, "CNY"); err == nil {
+		observation.OfficialCNY = cost.InexactFloat64()
+	}
 }
 
 // observeKeyRoutingUsage accumulates measured settlement events for one attempt.

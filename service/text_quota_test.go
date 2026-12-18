@@ -25,6 +25,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
@@ -99,6 +100,16 @@ func TestDeepSeekOfficialLogCost(t *testing.T) {
 			}
 			before := *log
 			cost, quote, err := DeepSeekOfficialLogCost(log, "CNY")
+			if log.Type == model.LogTypeConsume {
+				info := &relaycommon.RelayInfo{
+					KeyUsageReservation: &keyusage.Reservation{OfficialSpend: true},
+					KeyUsageObservation: &keyusage.Observation{CostUSD: common.GetPointer(0.0)},
+				}
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				observeDeepSeekSpend(ctx, info, log)
+				assert.Equal(t, cost.InexactFloat64(), info.KeyUsageObservation.OfficialCNY)
+				assert.Zero(t, *info.KeyUsageObservation.CostUSD)
+			}
 			assert.Equal(t, before, *log, "reference pricing must not mutate persisted accounting")
 			if tc.wantError {
 				require.Error(t, err)
@@ -258,6 +269,37 @@ func TestDeepSeekUpstreamUsageEvidence(t *testing.T) {
 	require.True(t, ok)
 	assert.NotContains(t, admin, "official_usage_key_identity")
 	assert.NotContains(t, admin, "upstream_usage_verified")
+}
+
+func TestDeepSeekSpendPeriodAndForecast(t *testing.T) {
+	at := time.Date(2026, time.December, 18, 7, 0, 0, 0, time.UTC)
+	ds := &model.Channel{Type: constant.ChannelTypeDeepSeek, ChannelInfo: model.ChannelInfo{
+		IsMultiKey: true, MultiKeyMode: constant.MultiKeyModeWeightedUsage,
+		DailyBalanceWeighting: &model.ChannelDailyBalanceWeighting{Enabled: true},
+		DailyBalanceWeights:   &model.ChannelDailyWeightResult{AppliedDay: "2026-12-17"},
+	}}
+	period := deepSeekSpendPeriod(ds, at)
+	require.NotEmpty(t, period)
+	ds.ChannelInfo.DailyBalanceWeights.CheckedAt = at.Add(time.Hour).Unix()
+	assert.Equal(t, period, deepSeekSpendPeriod(ds, at.Add(time.Hour)))
+	assert.NotEqual(t, period, deepSeekSpendPeriod(ds, at.Add(9*time.Hour)), "Beijing midnight bounds the allocation even if new weights are delayed")
+	ds.ChannelInfo.DailyBalanceWeights.AppliedDay = "2026-12-16"
+	assert.NotEqual(t, period, deepSeekSpendPeriod(ds, at))
+	ds.ChannelInfo.DailyBalanceWeighting.Enabled = false
+	assert.Empty(t, deepSeekSpendPeriod(ds, at))
+	ds.ChannelInfo.DailyBalanceWeighting.Enabled = true
+	ds.Type = constant.ChannelTypeOpenAI
+	assert.Empty(t, deepSeekSpendPeriod(ds, at))
+
+	info := &relaycommon.RelayInfo{OriginModelName: "alias", ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "deepseek-flash"}}
+	estimate := KeyRoutingEstimate{InputTokens: 3000, OutputTokens: 500, BaseCostUSD: common.GetPointer(999.0)}
+	assert.InDelta(t, 0.010, deepSeekRoutingForecast(info, estimate, nil, at), 1e-12)
+	assert.InDelta(t, 0.005, deepSeekRoutingForecast(info, estimate, nil, at.Add(4*time.Hour)), 1e-12)
+	info.UpstreamModelName = "deepseek-ocr"
+	meter := &billingexpr.MeteredUsage{Unit: billingexpr.BillingUnitPage, Count: 3}
+	assert.InDelta(t, 0.0045, deepSeekRoutingForecast(info, estimate, meter, at), 1e-12)
+	meter.Count = -1
+	assert.Zero(t, deepSeekRoutingForecast(info, estimate, meter, at))
 }
 
 func TestKeyRoutingEstimateDoesNotChangeBilling(t *testing.T) {
@@ -3257,6 +3299,7 @@ func runObservedTerminalAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		quota           int
 	}{
 		{name: "text_openai_chat", source: dto.BillingUsageSourceOAIChat, observed: true, quota: 20},
+		{name: "deepseek_spend", source: dto.BillingUsageSourceOAIChat, observed: true, quota: 20},
 		{name: "text_openai_responses", source: dto.BillingUsageSourceOAIResponses, observed: true, quota: 20},
 		{name: "text_claude", source: dto.BillingUsageSourceClaudeMessages, observed: true, quota: 20},
 		{name: "claude_exclusive_cache", source: dto.BillingUsageSourceClaudeMessages, observed: true, quota: 120},
@@ -3318,6 +3361,12 @@ func runObservedTerminalAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			ctx.Set("token_id", token.Id)
 			info := &relaycommon.RelayInfo{RequestId: id, UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, OriginModelName: "observed-token-model", RelayFormat: types.RelayFormatOpenAI, StartTime: time.Now(), ForcePreConsume: true, UsingGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, PriceData: hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, AudioRatio: 1, AudioCompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
 			info.SetEstimatePromptTokens(10)
+			if tc.name == "deepseek_spend" {
+				info.ChannelType = constant.ChannelTypeDeepSeek
+				info.OriginModelName = "deepseek-flash"
+				info.UpstreamCostRatio = common.GetPointer(0.0)
+				info.KeyUsageReservation = &keyusage.Reservation{ID: id, ChannelID: channel.Id, KeyIdentity: channel.KeyIdentity(channel.Key), OfficialSpend: true}
+			}
 			if tc.name != "lazy_free_parent" {
 				require.Nil(t, PreConsumeBilling(ctx, 10, info))
 				require.True(t, info.Billing.(*BillingSession).durable)
@@ -3522,6 +3571,19 @@ func runObservedTerminalAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			require.Len(t, logs, wantLogs)
 			if wantLogs == 1 {
 				assert.Equal(t, tc.quota, logs[0].Quota)
+			}
+			if tc.name == "deepseek_spend" {
+				require.NotNil(t, info.KeyUsageObservation)
+				require.NotNil(t, info.KeyUsageObservation.CostUSD)
+				assert.Zero(t, *info.KeyUsageObservation.CostUSD)
+				if _, priced := billing_setting.GetDeepSeekOfficialQuote("deepseek-flash", "CNY", time.Unix(logs[0].CreatedAt, 0)); priced {
+					official, _, priceErr := DeepSeekOfficialLogCost(&logs[0], "CNY")
+					require.NoError(t, priceErr)
+					assert.Positive(t, info.KeyUsageObservation.OfficialCNY)
+					assert.Equal(t, official.InexactFloat64(), info.KeyUsageObservation.OfficialCNY)
+				} else {
+					assert.Zero(t, info.KeyUsageObservation.OfficialCNY)
+				}
 			}
 			var receipts int64
 			require.NoError(t, logDB.Model(&model.SatelliteLogReceipt{}).Where("source_node = ? AND kind = ? AND source_id = ?", "request-settlement", "request_settle", id).Count(&receipts).Error)

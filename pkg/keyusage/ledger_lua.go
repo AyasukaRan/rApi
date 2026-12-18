@@ -19,6 +19,7 @@ local function result(value)
   return cjson.encode(value)
 end
 
+` + spendLua + `
 local function read_event(id)
   local raw = redis.call('HGET', KEYS[2], id)
   if raw then return cjson.decode(raw) end
@@ -101,6 +102,10 @@ for _, id in ipairs(expired) do
   local before = read_event(id)
   if before and before.status == 'pending' then
     local after = cjson.decode(cjson.encode(before))
+    if before.spend then
+      change_spend(before, -before.spend.estimate, 0)
+      after.spend.estimate = 0
+    end
     release(after)
     after.revision = (before.revision or 0) + 1
     if redis.call('ZSCORE', KEYS[3], id) then change_total(before, after) end
@@ -164,6 +169,8 @@ local function event_page(from, ending, cursor, limit)
   end
   return items, next_cursor, first + #rows / 2 >= count
 end
+
+if op == 'spend_exchange' then return exchange_spend() end
 
 if op == 'routing_local' then
   local totals = {}
@@ -269,6 +276,45 @@ if op == 'archive_ack' then
   return result({acknowledgements=acknowledgements})
 end
 
+local function choose_by_usage(cursor)
+  local totals, token_sum, cost_sum, weight_sum = {}, 0, 0, 0
+  local comparable_cost = true
+  for index, candidate in ipairs(args.candidates) do
+    local total = read_total(candidate.identity)
+    local base = read_total(candidate.identity, KEYS[6])
+    local tokens = total.i + total.o + total.pi + total.po + base.i + base.o
+    local cost = total.c + total.pc + base.c
+    totals[index] = {tokens=tokens, cost=cost}
+    token_sum, cost_sum, weight_sum = token_sum + tokens, cost_sum + cost, weight_sum + candidate.weight
+    if type(candidate.cost_usd) ~= 'number' or total.u > 0 or base.u > 0 or total.pk < total.p then comparable_cost = false end
+  end
+  local token_square, cost_square = 0, 0
+  for index, candidate in ipairs(args.candidates) do
+    local share = candidate.weight / weight_sum
+    token_square = token_square + totals[index].tokens * totals[index].tokens / share
+    cost_square = cost_square + totals[index].cost * totals[index].cost / share
+  end
+  local best, best_score
+  for offset = 1, #args.candidates do
+    local index = (cursor + offset - 1) % #args.candidates + 1
+    local candidate, total = args.candidates[index], totals[index]
+    if args.preferred == '' or args.preferred == candidate.identity then
+      local share = candidate.weight / weight_sum
+      local tokens = candidate.input_tokens + candidate.output_tokens
+      local score = 0
+      if token_sum + tokens > 0 then
+        score = (token_square + (2 * total.tokens * tokens + tokens * tokens) / share) / ((token_sum + tokens) * (token_sum + tokens)) - 1
+      end
+      if comparable_cost and cost_sum + candidate.cost_usd > 0 then
+        local cost_score = (cost_square + (2 * total.cost * candidate.cost_usd + candidate.cost_usd * candidate.cost_usd) / share) / ((cost_sum + candidate.cost_usd) * (cost_sum + candidate.cost_usd)) - 1
+        score = (score + cost_score) / 2
+      end
+      if best == nil or score < best_score then best, best_score = index, score end
+    end
+  end
+  return best
+end
+
 if op == 'reserve' then
   local existing = read_event(args.id)
   if existing then
@@ -291,41 +337,12 @@ if op == 'reserve' then
     local cap = tonumber(string.match(mem, 'maxmemory:(%d+)'))
     if used and cap and cap > 0 and used >= cap * 0.8 then return result({error='limit'}) end
   end
-  local totals, token_sum, cost_sum, weight_sum = {}, 0, 0, 0
-  local comparable_cost = true
-  for index, candidate in ipairs(args.candidates) do
-    local total = read_total(candidate.identity)
-    local base = read_total(candidate.identity, KEYS[6])
-    local tokens = total.i + total.o + total.pi + total.po + base.i + base.o
-    local cost = total.c + total.pc + base.c
-    totals[index] = {tokens=tokens, cost=cost}
-    token_sum, cost_sum, weight_sum = token_sum + tokens, cost_sum + cost, weight_sum + candidate.weight
-    if type(candidate.cost_usd) ~= 'number' or total.u > 0 or base.u > 0 or total.pk < total.p then comparable_cost = false end
-  end
-  local token_square, cost_square = 0, 0
-  for index, candidate in ipairs(args.candidates) do
-    local share = candidate.weight / weight_sum
-    token_square = token_square + totals[index].tokens * totals[index].tokens / share
-    cost_square = cost_square + totals[index].cost * totals[index].cost / share
-  end
   local cursor = tonumber(redis.call('HGET', KEYS[5], '@cursor') or '0')
-  local best, best_score
-  for offset = 1, #args.candidates do
-    local index = (cursor + offset - 1) % #args.candidates + 1
-    local candidate, total = args.candidates[index], totals[index]
-    if args.preferred == '' or args.preferred == candidate.identity then
-      local share = candidate.weight / weight_sum
-      local tokens = candidate.input_tokens + candidate.output_tokens
-      local score = 0
-      if token_sum + tokens > 0 then
-        score = (token_square + (2 * total.tokens * tokens + tokens * tokens) / share) / ((token_sum + tokens) * (token_sum + tokens)) - 1
-      end
-      if comparable_cost and cost_sum + candidate.cost_usd > 0 then
-        local cost_score = (cost_square + (2 * total.cost * candidate.cost_usd + candidate.cost_usd * candidate.cost_usd) / share) / ((cost_sum + candidate.cost_usd) * (cost_sum + candidate.cost_usd)) - 1
-        score = (score + cost_score) / 2
-      end
-      if best == nil or score < best_score then best, best_score = index, score end
-    end
+  local best
+  if type(args.spend) == 'table' then
+    best = choose_by_spend(args.spend, cursor)
+  else
+    best = choose_by_usage(cursor)
   end
   if best == nil then return result({error='conflict'}) end
   local candidate = args.candidates[best]
@@ -333,6 +350,10 @@ if op == 'reserve' then
     input_tokens=candidate.input_tokens, output_tokens=candidate.output_tokens,
     cost_usd=candidate.cost_usd, cost_actual=false, tokens_estimated=true, status='pending', revision=1}
   if not change_total(nil, event) then return result({error='limit'}) end
+  if type(args.spend) == 'table' then
+    event.spend = args.spend
+    change_spend(event, args.spend.estimate, 0)
+  end
   save_event(event)
   redis.call('ZADD', KEYS[1], now, event.id)
   redis.call('ZADD', KEYS[3], now, event.id)
@@ -375,8 +396,16 @@ if before.status ~= after.status or before.input_tokens ~= after.input_tokens or
   after.revision = (before.revision or 0) + 1
 end
 if redis.call('ZSCORE', KEYS[3], before.id) and not change_total(before, after) then return result({error='limit'}) end
+if op == 'finish' then
+  if before.spend then
+    local paid = type(args.observation) == 'table' and args.observation.official_cny or 0
+    change_spend(before, -before.spend.estimate, paid)
+    if after.status == 'finished' then after.spend = nil
+    else after.spend.estimate = 0 end
+  end
+  redis.call('ZREM', KEYS[4], before.id)
+end
 save_event(after)
-if op == 'finish' then redis.call('ZREM', KEYS[4], before.id) end
 touch()
 return result({ok=true})
 `

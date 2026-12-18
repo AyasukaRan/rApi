@@ -995,6 +995,7 @@
     "Balance increased, possibly from a top-up; previous weights retained.": "Balance increased, possibly from a top-up; previous weights retained.",
     "Balance interval must not exceed 7 days": "Balance interval must not exceed 7 days",
     "Balance is shown in quota units": "Balance is shown in quota units",
+    "Balance keys by spend at DeepSeek’s official prices. Each new daily allocation starts fresh and uses the last 15 minutes of spend to smooth spikes. Session affinity, permissions and health take priority.": "Balance keys by spend at DeepSeek’s official prices. Each new daily allocation starts fresh and uses the last 15 minutes of spend to smooth spikes. Session affinity, permissions and health take priority.",
     "Balance monitoring": "Balance monitoring",
     "Balance queried successfully": "Balance queried successfully",
     "Balance queries": "Balance queries",

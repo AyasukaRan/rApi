@@ -995,6 +995,7 @@
     "Balance increased, possibly from a top-up; previous weights retained.": "残高が増加しており、チャージの可能性があるため、前の重みを維持しています。",
     "Balance interval must not exceed 7 days": "残高の更新間隔は7日以内にしてください",
     "Balance is shown in quota units": "残高はクォータ単位で表示されます",
+    "Balance keys by spend at DeepSeek’s official prices. Each new daily allocation starts fresh and uses the last 15 minutes of spend to smooth spikes. Session affinity, permissions and health take priority.": "DeepSeek の公式料金で算出した各キーの利用額に応じてリクエストを振り分けます。日次の重みが適用されると集計をリセットし、直近 15 分間の利用額を基に急な変動を抑えます。セッションの固定、権限、稼働状態が優先されます。",
     "Balance monitoring": "残高モニタリング",
     "Balance queried successfully": "残高の取得に成功しました",
     "Balance queries": "残高照会",

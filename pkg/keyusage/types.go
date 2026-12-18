@@ -26,15 +26,25 @@ type Candidate struct {
 	CostUSD      *float64 `json:"cost_usd"`
 }
 
+// SpendPlan opts a reservation into official-price allocation. Both the
+// forecast and the final observation are CNY, independent of wallet quota,
+// customer discounts, reported upstream costs and the rolling token report.
+type SpendPlan struct {
+	Period   string  `json:"period"`
+	Estimate float64 `json:"estimate"`
+}
+
 // Reservation freezes the chosen credential. StartedAt is Unix time in seconds.
 type Reservation struct {
-	ChannelID   int    `json:"channel_id"`
-	ID          string `json:"id"`
-	KeyIdentity string `json:"key_identity"`
-	StartedAt   int64  `json:"started_at"`
+	OfficialSpend bool   `json:"-"`
+	ChannelID     int    `json:"channel_id"`
+	ID            string `json:"id"`
+	KeyIdentity   string `json:"key_identity"`
+	StartedAt     int64  `json:"started_at"`
 }
 
 type Observation struct {
+	OfficialCNY     float64  `json:"official_cny,omitempty"`
 	InputTokens     int64    `json:"input_tokens"`
 	OutputTokens    int64    `json:"output_tokens"`
 	CostUSD         *float64 `json:"cost_usd"`

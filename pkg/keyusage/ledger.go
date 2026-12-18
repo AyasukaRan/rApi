@@ -44,6 +44,7 @@ func historyStore() HistoryStore {
 }
 
 type ledgerReply struct {
+	Spend            *SpendSnapshot          `json:"spend"`
 	Again            bool                    `json:"again"`
 	Error            string                  `json:"error"`
 	Event            *Event                  `json:"event"`
@@ -63,6 +64,15 @@ type ledgerReply struct {
 // Replaying a retained ID returns its original reservation without charging it
 // twice. Request attempts use fresh server-generated IDs, never historical IDs.
 func Reserve(ctx context.Context, channelID int, id string, candidates []Candidate, preferred string) (*Reservation, error) {
+	return ReserveWithSpend(ctx, channelID, id, candidates, preferred, nil)
+}
+
+// ReserveWithSpend uses a separate monetary budget only when supplied. The
+// original usage and cost ledger still records exactly the same measurements.
+func ReserveWithSpend(ctx context.Context, channelID int, id string, candidates []Candidate, preferred string, plan *SpendPlan) (*Reservation, error) {
+	if plan != nil && (!validID(plan.Period) || !validSpend(plan.Estimate)) {
+		return nil, errors.New("invalid official key spend forecast")
+	}
 	if !validID(id) || len(candidates) == 0 || len(candidates) > maxCandidates {
 		return nil, errors.New("invalid key usage reservation")
 	}
@@ -80,21 +90,21 @@ func Reserve(ctx context.Context, channelID int, id string, candidates []Candida
 	if !foundPreferred {
 		return nil, ErrConflict
 	}
-	reply, err := run(ctx, channelID, "reserve", map[string]any{"id": id, "candidates": candidates, "preferred": preferred})
+	reply, err := run(ctx, channelID, "reserve", map[string]any{"id": id, "candidates": candidates, "preferred": preferred, "spend": plan})
 	if err != nil {
 		return nil, err
 	}
 	if reply.Event == nil {
 		return nil, fmt.Errorf("%w: invalid reservation response", ErrUnavailable)
 	}
-	return &Reservation{ChannelID: channelID, ID: reply.Event.ID, KeyIdentity: reply.Event.KeyIdentity, StartedAt: reply.Event.StartedAt / 1000}, nil
+	return &Reservation{OfficialSpend: plan != nil, ChannelID: channelID, ID: reply.Event.ID, KeyIdentity: reply.Event.KeyIdentity, StartedAt: reply.Event.StartedAt / 1000}, nil
 }
 
 // Finish replaces an estimate with observed usage once. Nil releases in-flight
 // usage while retaining the attempt for a later supplier invoice. Actual cost
 // already supplied by CorrectCost is never downgraded to an estimate.
 func Finish(ctx context.Context, res *Reservation, observation *Observation) error {
-	if !validReservation(res) || observation != nil && (!validUsage(observation.InputTokens, observation.OutputTokens, observation.CostUSD) || observation.CostActual && observation.CostUSD == nil) {
+	if !validReservation(res) || observation != nil && (!validSpend(observation.OfficialCNY) || !validUsage(observation.InputTokens, observation.OutputTokens, observation.CostUSD) || observation.CostActual && observation.CostUSD == nil) {
 		return errors.New("invalid key usage observation")
 	}
 	_, err := run(ctx, res.ChannelID, "finish", map[string]any{"id": res.ID, "identity": res.KeyIdentity, "started_at": res.StartedAt, "observation": observation})
@@ -433,7 +443,8 @@ func validReservation(res *Reservation) bool {
 
 func redisKeys(channelID int) []string {
 	prefix := "new-api:key_usage:v1:{" + strconv.Itoa(channelID) + "}:"
-	return []string{prefix + "events", prefix + "records", prefix + "window", prefix + "leases", prefix + "totals", prefix + "routing", prefix + "revisions"}
+	return []string{prefix + "events", prefix + "records", prefix + "window", prefix + "leases", prefix + "totals", prefix + "routing", prefix + "revisions",
+		prefix + "spend", prefix + "spend_peers"}
 }
 
 func run(ctx context.Context, channelID int, operation string, arguments any) (ledgerReply, error) {

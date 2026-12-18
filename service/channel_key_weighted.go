@@ -45,16 +45,8 @@ func PrepareChannelKeyUsage(c *gin.Context, info *relaycommon.RelayInfo, channel
 	if !weighted && (!common.RedisEnabled || common.RDB == nil) {
 		return channel, nil
 	}
-	// Passive reporting does not need to tokenize the request again. Only
-	// weighted admission needs a forecast before selecting a credential.
-	estimate := KeyRoutingEstimate{InputTokens: int64(max(info.GetEstimatePromptTokens(), 1))}
-	if weighted {
-		var err error
-		estimate, err = EstimateKeyRoutingUsage(c, info, info.Request)
-		if err != nil {
-			return channel, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgRelayWeightedKeyUsageEstimateFailed)), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
-		}
-	}
+	estimate := KeyRoutingEstimate{InputTokens: int64(min(max(info.GetEstimatePromptTokens(), 1), common.MaxQuota))}
+	var spend *keyusage.SpendPlan
 	usingKey := common.GetContextKeyString(c, constant.ContextKeyChannelKey)
 	group := GetSelectedRequestGroup(c)
 	selections := make(map[string]model.RelayKeySelection)
@@ -66,6 +58,22 @@ func PrepareChannelKeyUsage(c *gin.Context, info *relaycommon.RelayInfo, channel
 			return channel, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgRelayWeightedKeyUsageChannelUnavailable)), types.ErrorCodeGetChannelFailed, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
 		}
 		channel = current
+		now := time.Now()
+		period := deepSeekSpendPeriod(channel, now)
+		if measured, err := EstimateKeyRoutingUsage(c, info, info.Request); err == nil {
+			estimate = measured
+		} else if period == "" {
+			return channel, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgRelayWeightedKeyUsageEstimateFailed)), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		if period != "" {
+			// The forecast only covers the in-flight reservation. An unavailable
+			// tokenizer or quote must not block an otherwise valid DS request.
+			meter := info.BillingMeteredUsage
+			if meter == nil && info.TieredBillingSnapshot != nil {
+				meter = info.TieredBillingSnapshot.EstimatedMeteredUsage
+			}
+			spend = &keyusage.SpendPlan{Period: period, Estimate: deepSeekRoutingForecast(info, estimate, meter, now)}
+		}
 		// An established socket or file remains bound to the same credential.
 		pinned = pinned || c.GetString("relay_file_key_identity") != ""
 		value, _ := c.Get("weighted_key_tier")
@@ -112,7 +120,7 @@ func PrepareChannelKeyUsage(c *gin.Context, info *relaycommon.RelayInfo, channel
 		return channel, types.NewErrorWithStatusCode(err, types.ErrorCodeGetChannelFailed, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
-	reservation, err := keyusage.Reserve(ctx, channel.Id, common.NewRequestId(), candidates, preferred)
+	reservation, err := keyusage.ReserveWithSpend(ctx, channel.Id, common.NewRequestId(), candidates, preferred, spend)
 	cancel()
 	selectedIdentity := ""
 	if err != nil {

@@ -252,8 +252,13 @@ test('saved DeepSeek keys can opt into daily weighting while retaining editable 
     name: 'Adjust key weights daily',
   })
   expect(toggle).not.toBeChecked()
+  expect(screen.getByText(/rolling 24 hours/)).toBeVisible()
   await user.click(toggle)
   expect(toggle).toBeChecked()
+  expect(screen.queryByText(/rolling 24 hours/)).not.toBeInTheDocument()
+  expect(
+    screen.getByText(/DeepSeek’s official prices.*15 minutes/)
+  ).toBeVisible()
   expect(
     row('a').getByRole('spinbutton', { name: 'Fallback key weight' })
   ).toHaveValue(1)
@@ -267,6 +272,7 @@ test('saved DeepSeek keys can opt into daily weighting while retaining editable 
   )
   expect(toggle).toHaveAttribute('aria-disabled', 'true')
   rerender(<Harness saved channelType={1} initialMode='weighted_usage' />)
+  expect(screen.getByText(/rolling 24 hours/)).toBeVisible()
   expect(
     screen.queryByRole('switch', { name: 'Adjust key weights daily' })
   ).not.toBeInTheDocument()

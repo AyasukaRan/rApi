@@ -1120,5 +1120,6 @@ func (s *BillingSession) settleConsumption(ctx *gin.Context, params model.Record
 		return err
 	}
 	ctx.Set("daily_quota_recorded", s.relayInfo.DailyQuotaTracked)
+	observeDeepSeekSpend(ctx, s.relayInfo, log)
 	return nil
 }

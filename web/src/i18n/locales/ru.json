@@ -995,6 +995,7 @@
     "Balance increased, possibly from a top-up; previous weights retained.": "Баланс вырос, возможно пополнение; прежние веса сохранены.",
     "Balance interval must not exceed 7 days": "Интервал обновления баланса не должен превышать 7 дней",
     "Balance is shown in quota units": "Баланс показан в единицах квоты",
+    "Balance keys by spend at DeepSeek’s official prices. Each new daily allocation starts fresh and uses the last 15 minutes of spend to smooth spikes. Session affinity, permissions and health take priority.": "Запросы распределяются по расходам каждого ключа по официальным тарифам DeepSeek. При смене дневных весов расчёт начинается заново. Расходы за последние 15 минут помогают сгладить пики. Приоритет имеют привязка сессии, права доступа и состояние ключей.",
     "Balance monitoring": "Мониторинг баланса",
     "Balance queried successfully": "Баланс успешно запрошен",
     "Balance queries": "Запросы баланса",

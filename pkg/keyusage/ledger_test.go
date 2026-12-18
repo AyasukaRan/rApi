@@ -675,3 +675,121 @@ func TestLateSettlementUsesHistoryOnlyAfterRedisNotFound(t *testing.T) {
 	assert.Equal(t, 1, finishCalls)
 	assert.Equal(t, 1, correctionCalls)
 }
+
+func TestOfficialSpendControlsRoutingAndSurvivesArchive(t *testing.T) {
+	f := useLedger(t, false)
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	ctx := t.Context()
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	plan := &SpendPlan{Period: "2026-12-18:2026-12-17", Estimate: 0.4}
+	candidates := []Candidate{{Identity: a, Weight: 1, InputTokens: 200}, {Identity: b, Weight: 2, InputTokens: 200}}
+	// Lots of cache hits on A, fewer but more expensive completions on B.
+	// The generic costs include both unknown and explicitly zero prices.
+	for _, item := range []struct {
+		id, key string
+		usage   Observation
+	}{
+		{"cached", a, Observation{InputTokens: 1000000, OfficialCNY: 0.04}},
+		{"output", b, Observation{OutputTokens: 100000, OfficialCNY: 0.8, CostUSD: common.GetPointer(0.0)}},
+		{"unknown", a, Observation{InputTokens: 1500000, TokensEstimated: true}},
+	} {
+		r, err := ReserveWithSpend(ctx, f.channel, item.id, candidates, item.key, plan)
+		require.NoError(t, err)
+		require.Equal(t, item.key, r.KeyIdentity)
+		require.NoError(t, Finish(ctx, r, &item.usage))
+		require.NoError(t, Finish(ctx, r, &item.usage))
+	}
+	now, err := common.RDB.Time(ctx).Result()
+	require.NoError(t, err)
+	require.NoError(t, ReplaceRoutingTotals(ctx, f.channel, now.UnixMilli(), map[string]RoutingTotal{
+		a: {Tokens: 900000000, Attempts: 50000, Unknown: 1},
+	}))
+	page, err := ReadArchivePage(ctx, f.channel, Cursor{}, 10)
+	require.NoError(t, err)
+	require.Len(t, page.Items, 3)
+	_, err = AckArchive(ctx, f.channel, page.Items)
+	require.NoError(t, err)
+	first, err := ReserveWithSpend(ctx, f.channel, "first", candidates, "", plan)
+	require.NoError(t, err)
+	assert.Equal(t, a, first.KeyIdentity, "official amounts must win over rolling tokens and missing USD")
+	repeated, err := ReserveWithSpend(ctx, f.channel, "first", candidates, "", plan)
+	require.NoError(t, err)
+	assert.Equal(t, first, repeated)
+	next, err := ReserveWithSpend(ctx, f.channel, "next", candidates, "", plan)
+	require.NoError(t, err)
+	assert.Equal(t, b, next.KeyIdentity, "concurrent requests must see the outstanding forecast")
+	require.NoError(t, Finish(ctx, first, nil))
+	require.NoError(t, Finish(ctx, first, nil))
+	require.NoError(t, Finish(ctx, next, &Observation{OfficialCNY: 0.1}))
+	snapshot, err := ExchangeSpend(ctx, f.channel, plan.Period, "", nil)
+	require.NoError(t, err)
+	require.NotNil(t, snapshot)
+	assert.Equal(t, SpendTotal{Paid: 0.04, Recent: 0.04}, snapshot.Totals[a])
+	assert.Equal(t, SpendTotal{Paid: 0.9, Recent: 0.9}, snapshot.Totals[b])
+}
+
+func TestOfficialSpendExpiresForecastAndBoundsOldDebt(t *testing.T) {
+	f := useLedger(t, true)
+	ctx := t.Context()
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	plan := &SpendPlan{Period: "2026-12-18", Estimate: 0.25}
+	candidates := []Candidate{{Identity: a, Weight: 2}, {Identity: b, Weight: 1}}
+	first, err := ReserveWithSpend(ctx, f.channel, "burst", candidates, "", plan)
+	require.NoError(t, err)
+	assert.Equal(t, a, first.KeyIdentity)
+	require.NoError(t, Finish(ctx, first, &Observation{OfficialCNY: 500}))
+	late, err := ReserveWithSpend(ctx, f.channel, "slow", candidates, "", plan)
+	require.NoError(t, err)
+	assert.Equal(t, b, late.KeyIdentity)
+	f.server.SetTime(f.now.Add(16 * time.Minute))
+	snapshot, err := ExchangeSpend(ctx, f.channel, plan.Period, "", nil)
+	require.NoError(t, err)
+	require.NotNil(t, snapshot)
+	assert.Equal(t, SpendTotal{Paid: 500}, snapshot.Totals[a])
+	assert.Zero(t, snapshot.Totals[b].Pending)
+	require.NoError(t, Finish(ctx, late, &Observation{OfficialCNY: 0.5}))
+	sameDay, err := ReserveWithSpend(ctx, f.channel, "after-burst", candidates, "", plan)
+	require.NoError(t, err)
+	assert.Equal(t, a, sameDay.KeyIdentity, "a completed burst must not starve a key for the rest of the day")
+	plan.Period = "2026-12-19"
+	fresh, err := ReserveWithSpend(ctx, f.channel, "tomorrow", candidates, "", plan)
+	require.NoError(t, err)
+	require.Equal(t, a, fresh.KeyIdentity)
+	require.NoError(t, Finish(ctx, sameDay, &Observation{OfficialCNY: 800}))
+	snapshot, err = ExchangeSpend(ctx, f.channel, plan.Period, "", nil)
+	require.NoError(t, err)
+	require.NotNil(t, snapshot)
+	assert.Equal(t, map[string]SpendTotal{a: {Pending: 0.25}}, snapshot.Totals)
+}
+
+func TestOfficialSpendReplacesPeersWithoutEchoOrFeedback(t *testing.T) {
+	f := useLedger(t, true)
+	ctx := t.Context()
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	plan := &SpendPlan{Period: "2026-12-18", Estimate: 0.25}
+	candidates := []Candidate{{Identity: a, Weight: 2}, {Identity: b, Weight: 1}}
+	peer := &SpendSnapshot{Period: plan.Period, AsOf: f.now.UnixMilli(), Totals: map[string]SpendTotal{a: {Paid: 10, Recent: 5}}}
+	answer, err := ExchangeSpend(ctx, f.channel, plan.Period, "satellite", peer)
+	require.NoError(t, err)
+	require.NotNil(t, answer)
+	assert.Empty(t, answer.Totals)
+	peer.AsOf--
+	peer.Totals = nil
+	_, err = ExchangeSpend(ctx, f.channel, plan.Period, "satellite", peer)
+	require.NoError(t, err)
+	r, err := ReserveWithSpend(ctx, f.channel, "joined", candidates, "", plan)
+	require.NoError(t, err)
+	assert.Equal(t, b, r.KeyIdentity)
+	require.NoError(t, Finish(ctx, r, &Observation{OfficialCNY: 1}))
+	view, err := ExchangeSpend(ctx, f.channel, plan.Period, "another", peer)
+	require.NoError(t, err)
+	require.NotNil(t, view)
+	assert.Equal(t, map[string]SpendTotal{a: {Paid: 10, Recent: 5}, b: {Paid: 1, Recent: 1}}, view.Totals)
+	local, err := ExchangeSpend(ctx, f.channel, plan.Period, "", nil)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]SpendTotal{b: {Paid: 1, Recent: 1}}, local.Totals)
+	f.server.SetTime(f.now.Add(3 * time.Minute))
+	offline, err := ReserveWithSpend(ctx, f.channel, "offline", candidates, "", plan)
+	require.NoError(t, err)
+	assert.Equal(t, a, offline.KeyIdentity, "stale peer data cannot block local routing")
+}

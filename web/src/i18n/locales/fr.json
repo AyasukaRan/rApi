@@ -995,6 +995,7 @@
     "Balance increased, possibly from a top-up; previous weights retained.": "Solde en hausse, recharge possible ; poids précédents conservés.",
     "Balance interval must not exceed 7 days": "L’intervalle ne doit pas dépasser 7 jours",
     "Balance is shown in quota units": "Le solde est affiché en unités de quota",
+    "Balance keys by spend at DeepSeek’s official prices. Each new daily allocation starts fresh and uses the last 15 minutes of spend to smooth spikes. Session affinity, permissions and health take priority.": "Répartissez les requêtes selon les dépenses de chaque clé aux tarifs officiels de DeepSeek. Les nouveaux poids quotidiens relancent le calcul. Les dépenses des 15 dernières minutes permettent de lisser les pics. L’affinité de session, les autorisations et la disponibilité des clés sont prioritaires.",
     "Balance monitoring": "Suivi des soldes",
     "Balance queried successfully": "Solde interrogé avec succès",
     "Balance queries": "Consultation du solde",

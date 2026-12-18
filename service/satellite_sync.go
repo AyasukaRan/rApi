@@ -38,6 +38,7 @@ type SatelliteSyncRequest struct {
 	Accounting                  []model.SatelliteAccountingDelta `json:"accounting,omitempty"`
 	Events                      []model.SatelliteLogEvent        `json:"events,omitempty"`
 	KeyRoutingRequested         bool                             `json:"key_routing_requested,omitempty"`
+	OfficialSpend               map[int]keyusage.SpendSnapshot   `json:"official_spend,omitempty"`
 	DailyQuota                  []model.DailyQuotaOperation      `json:"daily_quota,omitempty"`
 	DailyQuotaReadyDay          int64                            `json:"daily_quota_ready_day,omitempty"`
 	DailyQuotaVersion           int64                            `json:"daily_quota_version,omitempty"`
@@ -52,6 +53,7 @@ type SatelliteSyncResponse struct {
 	DailyQuota               []model.DailyQuotaResult       `json:"daily_quota,omitempty"`
 	TraceEncoding            string                         `json:"trace_encoding,omitempty"`
 	KeyRouting               *keyusage.RoutingSnapshot      `json:"key_routing,omitempty"`
+	OfficialSpend            map[int]keyusage.SpendSnapshot `json:"official_spend,omitempty"`
 	DailyQuotaLocalAdmission bool                           `json:"daily_quota_local_admission,omitempty"`
 	DailyQuotaSnapshot       *model.DailyQuotaSnapshot      `json:"daily_quota_snapshot,omitempty"`
 }
@@ -213,6 +215,7 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 		if len(request.Events) == 0 && keyUsageArchiveEnabled() && common.RedisEnabled &&
 			time.Now().Unix() >= nextKeyRoutingRefresh.Load() {
 			request.KeyRoutingRequested = true
+			request.OfficialSpend = ExchangeKeySpend(ctx, "", nil)
 		}
 		retained := request.Events[:0]
 		for _, event := range request.Events {
@@ -276,6 +279,7 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 				}
 			}
 		}
+		ExchangeKeySpend(ctx, "primary", result.OfficialSpend)
 		nextKeyRoutingRefresh.Store(time.Now().Add(20 * time.Second).Unix())
 		return 0, nil
 	}

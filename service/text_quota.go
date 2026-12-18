@@ -844,6 +844,15 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			logger.LogError(ctx, "request financial settlement remains pending: "+err.Error())
 		}
 	} else {
+		if res := relayInfo.KeyUsageReservation; res != nil && res.OfficialSpend {
+			// Legacy logging can attach the request body. Value the small usage
+			// metadata before that happens, after customer settlement above.
+			observeDeepSeekSpend(ctx, relayInfo, &model.Log{
+				Type: model.LogTypeConsume, CreatedAt: common.GetTimestamp(), ModelName: logParams.ModelName,
+				PromptTokens: logParams.PromptTokens, CompletionTokens: logParams.CompletionTokens,
+				IsStream: logParams.IsStream, Other: logParams.Other.JSONString(),
+			})
+		}
 		model.RecordConsumeLog(ctx, relayInfo.UserId, logParams)
 	}
 	perfmetrics.RecordChannelUsage(relayInfo, int64(summary.PromptTokens), int64(summary.CompletionTokens), int64(summary.Quota))

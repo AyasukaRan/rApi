@@ -995,6 +995,7 @@
     "Balance increased, possibly from a top-up; previous weights retained.": "Số dư tăng, có thể do nạp tiền; giữ nguyên trọng số trước đó.",
     "Balance interval must not exceed 7 days": "Khoảng cập nhật số dư không được vượt quá 7 ngày",
     "Balance is shown in quota units": "Số dư được hiển thị theo đơn vị hạn mức",
+    "Balance keys by spend at DeepSeek’s official prices. Each new daily allocation starts fresh and uses the last 15 minutes of spend to smooth spikes. Session affinity, permissions and health take priority.": "Phân bổ yêu cầu theo chi phí của từng khóa tính theo giá chính thức của DeepSeek. Khi trọng số mới có hiệu lực mỗi ngày, hệ thống tính lại từ đầu và dùng chi phí trong 15 phút gần nhất để giảm dao động. Ưu tiên liên kết phiên, quyền và tình trạng của khóa.",
     "Balance monitoring": "Giám sát số dư",
     "Balance queried successfully": "Truy vấn số dư thành công",
     "Balance queries": "Truy vấn số dư",

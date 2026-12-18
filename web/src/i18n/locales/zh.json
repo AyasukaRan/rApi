@@ -995,6 +995,7 @@
     "Balance increased, possibly from a top-up; previous weights retained.": "余额增加，可能有充值，沿用原权重。",
     "Balance interval must not exceed 7 days": "余额刷新间隔不能超过 7 天",
     "Balance is shown in quota units": "余额以额度单位显示",
+    "Balance keys by spend at DeepSeek’s official prices. Each new daily allocation starts fresh and uses the last 15 minutes of spend to smooth spikes. Session affinity, permissions and health take priority.": "按 DeepSeek 官方价计算每个密钥的消耗金额，并按权重分配请求。每日新权重生效后重新累计，结合最近 15 分钟的消耗平滑流量波动。会话粘性、密钥权限和健康状态优先。",
     "Balance monitoring": "余额监控",
     "Balance queried successfully": "余额查询成功",
     "Balance queries": "余额查询",

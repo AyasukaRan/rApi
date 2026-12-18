@@ -102,7 +102,8 @@ func SatelliteSync(c *gin.Context) {
 		c.Status(http.StatusBadRequest)
 		return
 	}
-	if request.KeyRoutingRequested && (request.Mode != service.SatelliteSyncModeKeyUsage || len(request.Events) != 0) {
+	if len(request.OfficialSpend) > 0 && !request.KeyRoutingRequested ||
+		request.KeyRoutingRequested && (request.Mode != service.SatelliteSyncModeKeyUsage || len(request.Events) != 0) {
 		c.Status(http.StatusBadRequest)
 		return
 	}
@@ -252,6 +253,7 @@ func SatelliteSync(c *gin.Context) {
 				c.Status(http.StatusServiceUnavailable)
 				return
 			}
+			response.OfficialSpend = service.ExchangeKeySpend(c.Request.Context(), nodeID, request.OfficialSpend)
 		}
 		for _, event := range request.Events {
 			if err := model.ImportSatelliteLogEvent(c.Request.Context(), nodeID, event); err != nil {

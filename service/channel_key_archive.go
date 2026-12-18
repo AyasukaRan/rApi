@@ -47,6 +47,44 @@ func ExportKeyRoutingSnapshot(ctx context.Context) (*keyusage.RoutingSnapshot, e
 	return snapshot, nil
 }
 
+// ExchangeKeySpend piggybacks on the signed routing snapshot only. A missing
+// or stale peer must not hold up archive acknowledgements or live admission.
+func ExchangeKeySpend(ctx context.Context, peer string, incoming map[int]keyusage.SpendSnapshot) map[int]keyusage.SpendSnapshot {
+	if !common.RedisEnabled || common.RDB == nil || !keyUsageArchiveEnabled() || peer != "" && len(incoming) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	channels, err := model.ListDailyBalanceWeightChannels(ctx)
+	if err != nil {
+		common.SysError("failed to load DeepSeek routing channels")
+		return nil
+	}
+	now := time.Now()
+	outgoing := make(map[int]keyusage.SpendSnapshot)
+	for _, channel := range channels {
+		period := deepSeekSpendPeriod(channel, now)
+		if period == "" {
+			continue
+		}
+		var offer *keyusage.SpendSnapshot
+		if peer != "" {
+			value, ok := incoming[channel.Id]
+			if !ok || value.Period != period {
+				continue
+			}
+			offer = &value
+		}
+		snapshot, err := keyusage.ExchangeSpend(ctx, channel.Id, period, peer, offer)
+		if err != nil || snapshot == nil {
+			common.SysError(common.LogText("key spend exchange failed for channel %d", channel.Id))
+			continue
+		}
+		outgoing[channel.Id] = *snapshot
+	}
+	return outgoing
+}
+
 // Activation follows deployment of compatible readers and natural retirement
 // of old writers. The existing option stream distributes the switch to satellites.
 func keyUsageArchiveEnabled() bool {

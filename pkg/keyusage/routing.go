@@ -49,3 +49,45 @@ func ReplaceRoutingTotals(ctx context.Context, channelID int, asOf int64, totals
 	_, err := run(ctx, channelID, "routing_replace", map[string]any{"as_of": asOf, "totals": totals})
 	return err
 }
+
+// SpendSnapshot is a replacement, never a delta. Local counters survive
+// archive acknowledgement. A node must never receive its own counters back.
+type SpendSnapshot struct {
+	Period string                `json:"period"`
+	AsOf   int64                 `json:"as_of"`
+	Totals map[string]SpendTotal `json:"totals,omitempty"`
+}
+
+type SpendTotal struct {
+	Paid    float64 `json:"paid"`
+	Recent  float64 `json:"recent"`
+	Pending float64 `json:"pending"`
+}
+
+func validSpend(v float64) bool {
+	return v >= 0 && v <= 1_000_000
+}
+
+// ExchangeSpend with no peer exports this node alone. With an authenticated
+// peer it replaces that peer's view and exports everyone except that peer.
+// Redis checks freshness against its own clock, as it does for reservations.
+func ExchangeSpend(ctx context.Context, channelID int, period, peer string, incoming *SpendSnapshot) (*SpendSnapshot, error) {
+	if !validID(period) || len(peer) > 160 || (peer == "") != (incoming == nil) {
+		return nil, errors.New("invalid spend exchange")
+	}
+	if incoming != nil {
+		if incoming.Period != period || incoming.AsOf <= 0 || len(incoming.Totals) > maxCandidates {
+			return nil, errors.New("invalid spend snapshot")
+		}
+		for identity, total := range incoming.Totals {
+			if !validIdentity(identity) || !(total.Paid >= 0 && total.Paid <= 1e12 && total.Recent >= 0 &&
+				total.Recent <= total.Paid && total.Pending >= 0 && total.Pending <= 1e12) {
+				return nil, errors.New("invalid spend total")
+			}
+		}
+	}
+	reply, err := run(ctx, channelID, "spend_exchange", map[string]any{
+		"period": period, "peer": peer, "incoming": incoming,
+	})
+	return reply.Spend, err
+}

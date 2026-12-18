@@ -112,6 +112,7 @@ export function ChannelKeyEditor(props: ChannelKeyEditorProps) {
     props.value.map((key, index) => [identities[index], key])
   )
   const failover = props.mode === 'failover'
+  const isDeepSeek = (props.channelType ?? props.channel?.type) === 43
   const supportsWeightedUsage =
     !WEIGHTED_USAGE_UNSUPPORTED_CHANNEL_TYPES.includes(
       props.channelType ?? props.channel?.type ?? 0
@@ -212,13 +213,17 @@ export function ChannelKeyEditor(props: ChannelKeyEditorProps) {
       </div>
       {props.mode === 'weighted_usage' && (
         <FieldDescription>
-          {t(
-            'Balance each key’s share using tokens and upstream cost equally over a rolling 24 hours. Session affinity, key permissions and health take precedence.'
-          )}
+          {isDeepSeek && props.dailyBalanceWeightingEnabled
+            ? t(
+                'Balance keys by spend at DeepSeek’s official prices. Each new daily allocation starts fresh and uses the last 15 minutes of spend to smooth spikes. Session affinity, permissions and health take priority.'
+              )
+            : t(
+                'Balance each key’s share using tokens and upstream cost equally over a rolling 24 hours. Session affinity, key permissions and health take precedence.'
+              )}
         </FieldDescription>
       )}
       {props.mode === 'weighted_usage' &&
-        (props.channelType ?? props.channel?.type) === 43 &&
+        isDeepSeek &&
         props.onDailyBalanceWeightingChange && (
           <div className='space-y-2'>
             <Field orientation='horizontal'>
