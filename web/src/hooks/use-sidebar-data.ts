@@ -30,7 +30,6 @@ import {
   MessagesSquare,
   PlugZap,
   Radio,
-  Rocket,
   ServerCog,
   Settings,
   ShieldCheck,
@@ -173,12 +172,6 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Subscriptions'),
             url: '/subscriptions',
             icon: CreditCard,
-          },
-          {
-            title: t('Release operations'),
-            url: '/operations',
-            icon: Rocket,
-            requiredRole: ROLE.SUPER_ADMIN,
           },
           {
             title: t('System Info'),
