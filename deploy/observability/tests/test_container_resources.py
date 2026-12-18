@@ -42,12 +42,13 @@ class ContainerResourceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             collector.select_containers([old, preview, foreign], [gateway])
 
-    def test_active_home_scope_after_management_and_la_retirement(self):
+    def test_active_home_scope_after_management_la_and_split_retirement(self):
         root = Path(__file__).parents[1]
         rules = json.loads((root / 'container-resources-110.json').read_text())['services']
         inventory = json.loads((Path(__file__).parent / 'home_inventory_20261211.json').read_text())
         retired = {'new-api-operations-management', 'new-api-la-metrics-prometheus',
-                   'new-api-us2-receiver-sync', 'new-api-us2-receiver-trace'}
+                   'new-api-us2-receiver-sync', 'new-api-us2-receiver-trace',
+                   'new-api-receiver120-edge-1', 'new-api-receiver120-sync-1', 'new-api-receiver120-trace-1'}
         for item in inventory:
             if item['Name'].removeprefix('/') in retired:
                 item['State']['Running'] = False

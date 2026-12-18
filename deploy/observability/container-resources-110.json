@@ -119,30 +119,6 @@
       }
     },
     {
-      "service": "receiver120_edge",
-      "name_pattern": "new\\-api\\-receiver120\\-edge\\-1",
-      "labels": {
-        "com.docker.compose.project": "new-api-receiver120",
-        "com.docker.compose.service": "edge"
-      }
-    },
-    {
-      "service": "receiver120_trace",
-      "name_pattern": "new\\-api\\-receiver120\\-trace\\-1",
-      "labels": {
-        "com.docker.compose.project": "new-api-receiver120",
-        "com.docker.compose.service": "trace"
-      }
-    },
-    {
-      "service": "receiver120_sync",
-      "name_pattern": "new\\-api\\-receiver120\\-sync\\-1",
-      "labels": {
-        "com.docker.compose.project": "new-api-receiver120",
-        "com.docker.compose.service": "sync"
-      }
-    },
-    {
       "service": "cloudflare_ingress",
       "name_pattern": "cloudflared\\-llmapi\\-110",
       "labels": {
