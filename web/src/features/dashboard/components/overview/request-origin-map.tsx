@@ -25,26 +25,16 @@ import {
   Play,
   Plus,
   RefreshCw,
-  RotateCcw,
+  Orbit,
+  Scan,
 } from 'lucide-react'
-import {
-  memo,
-  useEffect,
-  useEffectEvent,
-  useId,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type PointerEvent as ReactPointerEvent,
-  type CSSProperties,
-} from 'react'
+import { useId, useMemo, useState, type CSSProperties } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
-import { Progress } from '@/components/ui/progress'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import {
   Tooltip,
   TooltipContent,
@@ -52,9 +42,10 @@ import {
 } from '@/components/ui/tooltip'
 import { useMediaQuery } from '@/hooks/use-media-query'
 import { toIntlLocale } from '@/i18n/languages'
-import { formatCompactNumber, formatNumber } from '@/lib/format'
+import { formatCompactNumber, formatNumber, formatPercent } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
+import { useOriginGlobe } from '../../hooks/use-origin-globe'
 import { useRequestOriginTopology } from '../../hooks/use-request-origin-topology'
 import {
   useRequestOrigins,
@@ -62,13 +53,17 @@ import {
   type RequestOriginSyncPulse,
 } from '../../hooks/use-request-origins'
 import {
+  focusGlobe,
+  globeRoute,
+  globeProjection,
+  MIN_ZOOM,
+  MAX_ZOOM,
+} from '../../lib/request-origin-globe'
+import {
   calculateRequestOriginLayout,
-  clampRequestOriginViewport,
   createRequestOriginPulseRoute,
   placeRequestOriginLabels,
-  projectRequestOrigin,
-  zoomRequestOriginViewport,
-  type RequestOriginViewport,
+  requestOriginWaypoints,
 } from '../../lib/request-origin-layout'
 import {
   requestOriginCityName,
@@ -80,10 +75,11 @@ import type {
   RequestOriginDestination,
   RequestOriginLocation,
   RequestOriginPoint,
+  RequestOriginRoute,
   RequestOriginsParams,
 } from '../../lib/request-origins-api'
-import { WORLD_LAND_PATH } from '../../lib/world-land-path'
 import { PanelWrapper } from '../ui/panel-wrapper'
+import { RequestOriginEarth } from './request-origin-earth'
 import {
   RequestOriginSyncLayer,
   RequestOriginSyncSummary,
@@ -116,9 +112,7 @@ function locationName(
   ].join(', ')
 }
 
-const WorldLand = memo(function WorldLand() {
-  return <path d={WORLD_LAND_PATH} className='origin-map-land' />
-})
+type MapLayer = 'all' | 'requests' | 'sync'
 
 function OriginMapCanvas(props: {
   points: RequestOriginPoint[]
@@ -127,7 +121,10 @@ function OriginMapCanvas(props: {
   syncPulses: RequestOriginSyncPulse[]
   syncPrimaryNodeId: string
   selected?: string
-  onSelect: (id: string) => void
+  onSelect: (id?: string) => void
+  layer: MapLayer
+  routes?: RequestOriginRoute[]
+  paused: boolean
   reducedMotion: boolean
   hasInternationalActivity: boolean
   topology: RequestOriginTopology
@@ -140,36 +137,6 @@ function OriginMapCanvas(props: {
     [locale]
   )
   const gridId = useId()
-  const arrowId = useId()
-  const canvas = useRef<SVGSVGElement>(null)
-  const [canvasSize, setCanvasSize] = useState({ width: 1000, height: 500 })
-  const [manualView, setManualView] = useState<RequestOriginViewport>()
-  const [dragging, setDragging] = useState(false)
-  const drag = useRef<{
-    pointerId: number
-    x: number
-    y: number
-    viewport: RequestOriginViewport
-    scale: number
-  }>(undefined)
-  useLayoutEffect(() => {
-    const element = canvas.current
-    if (!element) return
-    const measure = () => {
-      const { width, height } = element.getBoundingClientRect()
-      if (!width || !height) return
-      setCanvasSize((previous) =>
-        previous.width === width && previous.height === height
-          ? previous
-          : { width, height }
-      )
-    }
-    measure()
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(measure)
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [])
   const layout = useMemo(
     () =>
       calculateRequestOriginLayout(
@@ -190,182 +157,264 @@ function OriginMapCanvas(props: {
       props.topology.nodes,
     ]
   )
-  const points = props.points.slice(0, 500)
-  const destinations = new Map(
-    props.destinations.map((destination) => [
-      destination.destination_id,
-      destination,
-    ])
+  const syncOnly = props.layer === 'sync'
+  const points = useMemo(
+    () => (syncOnly ? [] : props.points.slice(0, 500)),
+    [syncOnly, props.points]
   )
-  const topologyByHost = new Map(
-    props.topology.nodes.flatMap((node) =>
-      node.hosts.map((host) => [host.trim().toLowerCase(), node] as const)
-    )
+  const destinations = useMemo(
+    () => new Map(props.destinations.map((d) => [d.destination_id, d])),
+    [props.destinations]
   )
-  const standaloneNodes = props.topology.nodes.filter(
-    (node) =>
-      node.location &&
-      !props.destinations.some(
-        (destination) =>
-          destination.location &&
-          node.hosts.some(
-            (host) =>
-              host.trim().toLowerCase() ===
-              destination.host.trim().toLowerCase()
-          )
-      )
-  )
-  const [left, top] = layout.viewBox.split(' ').map(Number)
-  const aspect = canvasSize.width / canvasSize.height
-  const autoWidth = Math.max(layout.width, layout.height * aspect)
-  const autoHeight = Math.max(layout.height, layout.width / aspect)
-  const viewport = manualView ?? {
-    x: left - (autoWidth - layout.width) / 2,
-    y: top - (autoHeight - layout.height) / 2,
-    width: autoWidth,
-    height: autoHeight,
-  }
-  const scale = Math.max(
-    viewport.width / canvasSize.width,
-    viewport.height / canvasSize.height
-  )
-  const handleWheel = useEffectEvent((event: WheelEvent) => {
-    const element = canvas.current
-    if (!element || event.deltaY === 0) return
-    const bounds = element.getBoundingClientRect()
-    if (!bounds.width || !bounds.height) return
-    event.preventDefault()
-    if (drag.current) return
-    let delta = event.deltaY
-    if (event.deltaMode === 1) delta *= 16
-    if (event.deltaMode === 2) delta *= bounds.height
-    setManualView((previous) => {
-      const current = previous ?? viewport
-      const unitsPerPixel = Math.max(
-        current.width / bounds.width,
-        current.height / bounds.height
-      )
-      const offsetX = (bounds.width - current.width / unitsPerPixel) / 2
-      const offsetY = (bounds.height - current.height / unitsPerPixel) / 2
-      return zoomRequestOriginViewport(
-        current,
-        Math.exp(Math.max(-240, Math.min(240, delta)) * 0.002),
-        {
-          x:
-            ((event.clientX - bounds.left - offsetX) * unitsPerPixel) /
-            current.width,
-          y:
-            ((event.clientY - bounds.top - offsetY) * unitsPerPixel) /
-            current.height,
-        }
-      )
-    })
-  })
-  useEffect(() => {
-    const element = canvas.current
-    if (!element) return
-    // Wheel zoom must prevent page scrolling while the pointer is over the map.
-    element.addEventListener('wheel', handleWheel, { passive: false })
-    return () => element.removeEventListener('wheel', handleWheel)
-  }, [])
-  const endPan = (event: ReactPointerEvent<SVGSVGElement>) => {
-    if (drag.current?.pointerId !== event.pointerId) return
-    drag.current = undefined
-    setDragging(false)
-    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId)
-    }
-  }
-  const labelCandidates = [
-    ...points.map((point) => ({
-      id: `source:${point.location_id}`,
-      ...projectRequestOrigin(point),
-      name:
-        requestOriginCityName(point, language) ||
-        requestOriginRegionName(point, language) ||
-        countryName(point, countryNames),
-      count: point.count,
-      title: `${locationName(point, countryNames, language)} · ${point.city || point.region} · ${formatNumber(point.count, locale)}`,
-      priority:
-        point.location_id === props.selected
-          ? Number.MAX_SAFE_INTEGER
-          : Math.min(point.count, 1e11),
-      kind: 'source',
-    })),
-    ...props.destinations.flatMap((destination) => {
-      if (!destination.location || destination.status !== 'located') return []
-      let locationSource = t('Host IP location')
-      if (destination.location_source === 'dns') {
-        locationSource = t('Current DNS location (approximate)')
-      }
-      if (destination.location_source === 'override') {
-        locationSource = t('Configured location IP')
-      }
+  const selected = points.find((p) => p.location_id === props.selected)
+  const selectedPaths = useMemo(() => {
+    if (!selected) return []
+    const paths = []
+    for (const route of props.routes ?? []) {
       if (
-        topologyByHost.get(destination.host.trim().toLowerCase())
-          ?.locationMode === 'manual'
+        route.source_location_id !== selected.location_id ||
+        route.count <= 0
       ) {
-        locationSource = t('Configured coordinates')
+        continue
       }
-      return [
-        {
-          id: `destination:${destination.destination_id}`,
-          ...projectRequestOrigin(destination.location),
-          name: destination.display_name || destination.host,
-          count: destination.count,
-          title: `${destination.display_name || destination.host} · ${destination.host} · ${locationName(destination.location, countryNames, language)} · ${locationSource} · ${formatNumber(destination.count, locale)}`,
-          priority: 2e12 + Math.min(destination.count, 1e11),
-          kind: 'ingress',
-        },
-      ]
-    }),
-    ...standaloneNodes.flatMap((node) =>
-      node.location
-        ? [
-            {
-              id: `node:${node.id}`,
-              ...projectRequestOrigin(node.location),
-              name: node.name,
-              count: undefined,
-              title: `${node.name} · ${node.nodeId || node.hosts.join(', ')} · ${locationName(node.location, countryNames, language)}`,
-              priority: { processor: 3e12, ingress: 2e12, relay: 1e12 }[
-                node.kind
-              ],
-              kind: node.kind,
-            },
-          ]
-        : []
-    ),
-  ].map((candidate) => {
-    const characters = [...candidate.name]
-    let name = candidate.name
-    if (characters.length > 32) name = `${characters.slice(0, 31).join('')}…`
-    let text = name
-    if (candidate.count !== undefined) {
-      text += ` · ${formatCompactNumber(candidate.count, locale, { notation: 'si' })}`
+      const destination = destinations.get(route.destination_id)
+      if (!destination) continue
+      const waypoints = requestOriginWaypoints(
+        selected,
+        destination,
+        props.topology,
+        route.node_id
+      )
+      if (waypoints) {
+        paths.push({
+          key: JSON.stringify([
+            route.source_location_id,
+            route.destination_id,
+            route.node_id,
+          ]),
+          waypoints,
+          destinationId: destination.destination_id,
+        })
+      }
     }
-    const width = [...text].reduce(
-      (sum, character) => sum + (character.charCodeAt(0) > 255 ? 12 : 7.5),
-      16
-    )
-    return { ...candidate, text, width }
+    return paths
+  }, [selected, props.routes, destinations, props.topology])
+  const auto = useMemo(() => {
+    const first = points[0]
+    if (first && layout.mode === 'world' && !props.hasInternationalActivity) {
+      const projection = globeProjection(layout.camera, {
+        width: 1000,
+        height: 500,
+      })
+      if (!points.some((p) => projection.project(p).visible)) {
+        return {
+          ...layout.camera,
+          longitude: first.longitude,
+          latitude: first.latitude,
+          horizon: 0,
+        }
+      }
+    }
+    return layout.camera
+  }, [points, props.hasInternationalActivity, layout])
+  const focus = useMemo(() => {
+    if (!selected) return undefined
+    const locations = new Set(selectedPaths.flatMap((path) => path.waypoints))
+    locations.add(selected)
+    return focusGlobe([...locations])
+  }, [selected, selectedPaths])
+  const nav = useOriginGlobe({
+    automatic: auto,
+    focus,
+    selected: selected?.location_id,
+    layer: props.layer,
+    paused: props.paused,
+    reducedMotion: props.reducedMotion,
+    clearSelection: () => props.onSelect(undefined),
   })
-  const labelById = new Map(labelCandidates.map((label) => [label.id, label]))
-  const labels = placeRequestOriginLabels(labelCandidates, viewport, canvasSize)
+  const { globe } = nav
+  const canvasSize = { width: globe.width, height: globe.height }
+  const viewport = { ...canvasSize, x: 0, y: 0 }
+  // Reuse translated marker text while dragging or rotating the globe.
+  const markers = useMemo(() => {
+    const syncIds = new Set(
+      props.topology.edges.flatMap((edge) =>
+        edge.kind === 'forward' ? [] : [edge.source, edge.target]
+      )
+    )
+    const topologyByHost = new Map(
+      props.topology.nodes.flatMap((node) =>
+        node.hosts.map((host) => [host.trim().toLowerCase(), node] as const)
+      )
+    )
+    const selectedHosts = new Set(
+      selectedPaths.map((path) => path.destinationId)
+    )
+    const selectedPositions = new Set(
+      selectedPaths.flatMap((path) => path.waypoints.slice(1))
+    )
+    const visibleDestinations = syncOnly
+      ? []
+      : props.destinations.filter(
+          (d) => !selected || selectedHosts.has(d.destination_id)
+        )
+    const visibleHosts = new Set(
+      visibleDestinations
+        .filter((d) => d.location)
+        .map((d) => d.host.trim().toLowerCase())
+    )
+    const visiblePoints = selected ? [selected] : points
+    const candidates = [
+      ...visiblePoints.map((point, index) => {
+        const location = locationName(point, countryNames, language)
+        return {
+          id: `source:${point.location_id}`,
+          location: point,
+          name:
+            requestOriginCityName(point, language) ||
+            requestOriginRegionName(point, language) ||
+            countryName(point, countryNames),
+          count: point.count,
+          title: `${location} · ${point.city || point.region} · ${formatNumber(point.count, locale)}`,
+          aria: `${location} · ${t('{{count}} request records', { count: point.count })}`,
+          priority: (index < 2 ? 4e12 : 0) + Math.min(point.count, 1e11),
+          kind: 'source' as const,
+        }
+      }),
+      ...visibleDestinations.flatMap((destination) => {
+        if (!destination.location || destination.status !== 'located') return []
+        let locationSource = t('Host IP location')
+        if (destination.location_source === 'dns') {
+          locationSource = t('Current DNS location (approximate)')
+        }
+        if (destination.location_source === 'override') {
+          locationSource = t('Configured location IP')
+        }
+        if (
+          topologyByHost.get(destination.host.trim().toLowerCase())
+            ?.locationMode === 'manual'
+        ) {
+          locationSource = t('Configured coordinates')
+        }
+        const name = destination.display_name || destination.host
+        return [
+          {
+            id: `destination:${destination.destination_id}`,
+            destinationId: destination.destination_id,
+            location: destination.location,
+            name,
+            count: destination.count,
+            title: `${name} · ${destination.host} · ${locationName(destination.location, countryNames, language)} · ${destination.location.city || destination.location.region} · ${locationSource} · ${t('{{count}} request records', { count: destination.count })}`,
+            priority: 2e12 + Math.min(destination.count, 1e11),
+            kind: 'destination' as const,
+          },
+        ]
+      }),
+      ...props.topology.nodes.flatMap((node) => {
+        if (
+          !node.location ||
+          (syncOnly && !syncIds.has(node.id)) ||
+          (selected && !selectedPositions.has(node.location)) ||
+          node.hosts.some((host) => visibleHosts.has(host.trim().toLowerCase()))
+        ) {
+          return []
+        }
+        return [
+          {
+            id: `node:${node.id}`,
+            nodeId: node.id,
+            location: node.location,
+            name: node.name,
+            count: undefined,
+            title: `${node.name} · ${node.nodeId || node.hosts.join(', ')} · ${locationName(node.location, countryNames, language)}`,
+            priority: { processor: 3e12, ingress: 2e12, relay: 1e12 }[
+              node.kind
+            ],
+            kind: node.kind,
+          },
+        ]
+      }),
+    ]
+    return candidates.map((candidate) => {
+      const characters = [...candidate.name]
+      const text =
+        characters.length > 32
+          ? `${characters.slice(0, 31).join('')}…`
+          : candidate.name
+      const compact =
+        candidate.count === undefined
+          ? ''
+          : ` · ${formatCompactNumber(candidate.count, locale, { notation: 'si' })}`
+      const width = [...text].reduce(
+        (sum, character) => sum + (character.charCodeAt(0) > 255 ? 12 : 7.5),
+        16
+      )
+      return { ...candidate, text, width, compact }
+    })
+  }, [
+    props.topology,
+    props.destinations,
+    selectedPaths,
+    syncOnly,
+    selected,
+    points,
+    countryNames,
+    language,
+    locale,
+    t,
+  ])
+  const visible = markers.flatMap((marker) => {
+    const { x, y, visible } = globe.project(marker.location)
+    if (
+      !visible ||
+      x < -12 ||
+      y < -12 ||
+      x > globe.width + 12 ||
+      y > globe.height + 12
+    ) {
+      return []
+    }
+    return [{ ...marker, x, y }]
+  })
+  const labelById = new Map(visible.map((label) => [label.id, label]))
+  const labels = placeRequestOriginLabels(visible, viewport, canvasSize)
+  const flights = useMemo(() => {
+    if (syncOnly) return []
+    const density = new Map<string, number>()
+    const active = props.pulses.flatMap((point) => {
+      if (selected && point.location_id !== selected.location_id) return []
+      const destination = point.destination
+        ? (destinations.get(point.destination.destination_id) ??
+          point.destination)
+        : undefined
+      const route = JSON.stringify([
+        point.location_id,
+        destination?.destination_id,
+        point.node_id,
+      ])
+      density.set(route, (density.get(route) ?? 0) + 1)
+      return [{ point, destination, route }]
+    })
+    return active.map(({ point, destination, route }) => ({
+      point,
+      destination,
+      count: density.get(route) ?? 1,
+    }))
+  }, [syncOnly, props.pulses, selected, destinations])
+  const select = (id: string) =>
+    props.onSelect(id === props.selected ? undefined : id)
   return (
     <>
+      <RequestOriginEarth globe={globe} />
       <svg
-        ref={canvas}
-        viewBox={
-          manualView
-            ? `${manualView.x} ${manualView.y} ${manualView.width} ${manualView.height}`
-            : layout.viewBox
-        }
+        {...nav.events}
+        viewBox={`0 0 ${globe.width} ${globe.height}`}
         data-origin-map-mode={layout.mode}
-        data-origin-map-view={manualView ? 'manual' : 'auto'}
+        data-origin-map-view={nav.manual ? 'manual' : 'auto'}
+        data-origin-map-camera={`${globe.camera.longitude} ${globe.camera.latitude} ${globe.camera.zoom}`}
         className={cn(
-          'origin-world-map h-full w-full outline-none',
-          dragging && 'origin-map-dragging'
+          'origin-world-map absolute inset-0 size-full',
+          nav.dragging && 'origin-map-dragging'
         )}
         role='group'
         tabIndex={0}
@@ -374,240 +423,96 @@ function OriginMapCanvas(props: {
             ? t('Request origin China map')
             : t('Request origin world map')
         }
-        onPointerDown={(event) => {
-          if (event.button !== 0 || !event.isPrimary) return
-          if (
-            event.target instanceof Element &&
-            event.target.closest('[role="button"]')
-          ) {
-            return
-          }
-          drag.current = {
-            pointerId: event.pointerId,
-            x: event.clientX,
-            y: event.clientY,
-            viewport,
-            scale,
-          }
-          event.currentTarget.setPointerCapture?.(event.pointerId)
-        }}
-        onPointerMove={(event) => {
-          const start = drag.current
-          if (!start || start.pointerId !== event.pointerId) return
-          const dx = event.clientX - start.x
-          const dy = event.clientY - start.y
-          if (Math.hypot(dx, dy) < 3) return
-          setDragging(true)
-          setManualView(
-            clampRequestOriginViewport({
-              ...start.viewport,
-              x: start.viewport.x - dx * start.scale,
-              y: start.viewport.y - dy * start.scale,
-            })
-          )
-        }}
-        onPointerUp={endPan}
-        onPointerCancel={endPan}
-        onLostPointerCapture={endPan}
-        onKeyDown={(event) => {
-          if (
-            event.target !== event.currentTarget ||
-            event.altKey ||
-            event.ctrlKey ||
-            event.metaKey
-          ) {
-            return
-          }
-          if (event.key === '+' || event.key === '=' || event.key === '-') {
-            event.preventDefault()
-            setManualView((previous) =>
-              zoomRequestOriginViewport(
-                previous ?? viewport,
-                event.key === '-' ? 1.25 : 0.8
-              )
-            )
-            return
-          }
-          if (event.key === 'Home' || event.key === '0') {
-            event.preventDefault()
-            setManualView(undefined)
-            return
-          }
-          const directions: Record<string, [number, number]> = {
-            ArrowLeft: [-1, 0],
-            ArrowRight: [1, 0],
-            ArrowUp: [0, -1],
-            ArrowDown: [0, 1],
-          }
-          const direction = directions[event.key]
-          if (!direction) return
-          event.preventDefault()
-          setManualView((previous) => {
-            const current = previous ?? viewport
-            return clampRequestOriginViewport({
-              ...current,
-              x: current.x + direction[0] * current.width * 0.15,
-              y: current.y + direction[1] * current.height * 0.15,
-            })
-          })
-        }}
       >
-        <defs>
-          <marker
-            id={arrowId}
-            markerWidth={6 * scale}
-            markerHeight={6 * scale}
-            refX='5'
-            refY='3'
-            orient='auto'
-            markerUnits='userSpaceOnUse'
-            viewBox='0 0 6 6'
-          >
-            <path d='M0 0 L6 3 L0 6 Z' className='origin-map-flight-arrow' />
-          </marker>
-          <pattern
-            id={gridId}
-            width='83.333'
-            height='83.333'
-            patternUnits='userSpaceOnUse'
-          >
+        {selectedPaths.map(({ key, waypoints }) => {
+          const path = globeRoute(globe, waypoints)
+          return path ? (
             <path
-              d='M83.333 0H0V83.333'
-              fill='none'
-              className='origin-map-grid'
+              key={key}
+              data-origin-selected-route=''
+              className='origin-map-selected-route'
+              d={path}
+              aria-hidden='true'
             />
-          </pattern>
-        </defs>
-        <rect
-          width='1000'
-          height='500'
-          fill={`url(#${gridId})`}
-          aria-hidden='true'
-        />
-        <g aria-hidden='true'>
-          <WorldLand />
-        </g>
-        {points.map((point) => {
-          const { x, y } = projectRequestOrigin(point)
-          const radius = 5 * scale
-          const selected = point.location_id === props.selected
-          const label = `${locationName(point, countryNames, language)} · ${t('{{count}} request records', { count: point.count })}`
+          ) : null
+        })}
+        {visible.map((marker) => {
+          const { x, y } = marker
+          const transform = `translate(${x} ${y})`
+          if (marker.kind !== 'source') {
+            const destination = marker.kind === 'destination'
+            return (
+              <g
+                key={marker.id}
+                data-origin-destination={
+                  destination ? marker.destinationId : undefined
+                }
+                data-topology-node={destination ? undefined : marker.nodeId}
+                transform={transform}
+                className={
+                  destination
+                    ? 'origin-map-gateway'
+                    : 'origin-map-topology-node'
+                }
+                aria-label={marker.name}
+              >
+                <title>{marker.title}</title>
+                {destination || marker.kind === 'processor' ? (
+                  <>
+                    <circle r='6' className='origin-map-gateway-ring' />
+                    <circle r='3.5' className='origin-map-dot' />
+                  </>
+                ) : (
+                  <path d='M0 -5 L5 0 L0 5 L-5 0 Z' />
+                )}
+              </g>
+            )
+          }
+          const point = marker.location
+          const active = point.location_id === props.selected
           return (
             <g
-              key={point.location_id}
+              key={marker.id}
               data-origin-location={point.location_id}
-              transform={`translate(${x} ${y})`}
+              transform={transform}
               role='button'
               tabIndex={0}
-              aria-label={label}
-              aria-pressed={selected}
+              aria-label={marker.aria}
+              aria-pressed={active}
               className='origin-map-marker outline-none'
-              onClick={() => props.onSelect(point.location_id)}
+              onClick={() => select(point.location_id)}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
                   event.preventDefault()
-                  props.onSelect(point.location_id)
+                  select(point.location_id)
                 }
               }}
             >
-              <title>
-                {locationName(point, countryNames, language)} ·{' '}
-                {point.city || point.region} ·{' '}
-                {formatNumber(point.count, locale)}
-              </title>
+              <title>{marker.title}</title>
+              <circle r='12' fill='transparent' />
               <circle
-                r={Math.max(12 * scale, radius + 5 * scale)}
-                fill='transparent'
-              />
-              <circle
-                r={radius + 5 * scale}
+                r='7'
                 className={cn(
                   'origin-map-halo',
-                  selected && 'origin-map-halo-selected'
+                  active && 'origin-map-halo-selected'
                 )}
               />
-              <circle r={radius} className='origin-map-dot' />
-              <circle r={radius + 9 * scale} className='origin-map-focus' />
+              <circle r='3.5' className='origin-map-dot' />
+              <circle r='10' className='origin-map-focus' />
             </g>
           )
         })}
-        {props.destinations.map((destination) => {
-          if (!destination.location || destination.status !== 'located') {
-            return null
-          }
-          const position = projectRequestOrigin(destination.location)
-          const name = destination.display_name || destination.host
-          let source = t('Host IP location')
-          if (destination.location_source === 'dns') {
-            source = t('Current DNS location (approximate)')
-          }
-          if (destination.location_source === 'override') {
-            source = t('Configured location IP')
-          }
-          if (
-            topologyByHost.get(destination.host.trim().toLowerCase())
-              ?.locationMode === 'manual'
-          ) {
-            source = t('Configured coordinates')
-          }
-          return (
-            <g
-              key={destination.destination_id}
-              data-origin-destination={destination.destination_id}
-              transform={`translate(${position.x} ${position.y})`}
-              className='origin-map-gateway'
-              aria-label={name}
-            >
-              <title>
-                {name} · {destination.host} ·{' '}
-                {locationName(destination.location, countryNames, language)} ·{' '}
-                {destination.location.city || destination.location.region} ·{' '}
-                {source} ·{' '}
-                {t('{{count}} request records', { count: destination.count })}
-              </title>
-              <circle r={15 * scale} className='origin-map-gateway-ring' />
-              <circle r={9 * scale} className='origin-map-gateway-ring' />
-              <circle r={5 * scale} className='origin-map-dot' />
-            </g>
-          )
-        })}
-        {standaloneNodes.map((node) => {
-          if (!node.location) return null
-          const position = projectRequestOrigin(node.location)
-          return (
-            <g
-              key={node.id}
-              data-topology-node={node.id}
-              transform={`translate(${position.x} ${position.y}) scale(${scale})`}
-              className='origin-map-topology-node'
-            >
-              <title>
-                {node.name} · {node.nodeId || node.hosts.join(', ')} ·{' '}
-                {locationName(node.location, countryNames, language)}
-              </title>
-              <circle r='14' className='origin-map-topology-halo' />
-              {node.kind === 'processor' ? (
-                <rect x='-5' y='-5' width='10' height='10' rx='2' />
-              ) : (
-                <path d='M0 -6 L6 0 L0 6 L-6 0 Z' />
-              )}
-            </g>
-          )
-        })}
-        {props.pulses.map((point) => {
+        {flights.map(({ point, destination, count }) => {
           if (point.expires_at <= Date.now()) return null
-          const { x, y } = projectRequestOrigin(point)
-          const destination = point.destination
-            ? (destinations.get(point.destination.destination_id) ??
-              point.destination)
-            : undefined
+          const { x, y, visible } = globe.project(point)
           const laneRank = Math.ceil(point.lane / 2)
           const laneDirection = point.lane % 2 === 1 ? 1 : -1
-          // First lanes are 6 screen pixels apart at the curve midpoint;
-          // tighter outer spacing limits the spread of busy routes.
-          const bendOffset = Math.sqrt(laneRank) * laneDirection * 12 * scale
+          const bendOffset = Math.sqrt(laneRank) * laneDirection * 3
+          // Separate concurrent pulses visually without changing delivery or expiry.
+          const phase = (point.lane * 317) % 977
           const flight = destination
             ? createRequestOriginPulseRoute(
+                globe,
                 point,
                 destination,
                 props.topology,
@@ -615,25 +520,27 @@ function OriginMapCanvas(props: {
                 point.node_id
               )
             : null
-          if (props.reducedMotion && !flight) return null
+          if ((!visible || props.reducedMotion) && !flight) return null
           return (
             <g
               key={point.pulse_id}
               aria-hidden='true'
               data-origin-pulse={point.pulse_id}
               data-origin-lane={point.lane}
+              opacity={Math.min(1, 2 / Math.sqrt(count))}
               className={cn(
                 'origin-map-activity',
                 props.reducedMotion && 'origin-map-activity-reduced'
               )}
               style={
                 {
-                  '--origin-flight-duration': `${point.expires_at - point.started_at}ms`,
+                  '--origin-flight-duration': `${point.expires_at - point.started_at - phase}ms`,
+                  '--origin-flight-delay': `${phase}ms`,
                 } as CSSProperties
               }
             >
-              {!props.reducedMotion && (
-                <g transform={`translate(${x} ${y}) scale(${scale})`}>
+              {visible && !props.reducedMotion && (
+                <g transform={`translate(${x} ${y})`}>
                   <circle r='4' className='origin-map-pulse' />
                 </g>
               )}
@@ -642,8 +549,8 @@ function OriginMapCanvas(props: {
                   <path
                     d={flight.path}
                     data-origin-live-route={point.pulse_id}
-                    markerEnd={`url(#${arrowId})`}
-                    strokeWidth={1.4 * scale}
+                    strokeOpacity={Math.min(1, 3 / count)}
+                    strokeWidth='1.25'
                     className='origin-map-flight-route'
                   />
                   {!props.reducedMotion && (
@@ -651,24 +558,26 @@ function OriginMapCanvas(props: {
                       <path
                         d={flight.path}
                         pathLength='1'
-                        strokeWidth={2.2 * scale}
+                        strokeWidth='2'
                         className='origin-map-flight-trail'
                       />
                       <circle
-                        r={5 * scale}
+                        r='4'
                         style={{ offsetPath: `path("${flight.path}")` }}
                         className='origin-map-flight-head origin-map-flight-glow'
                       />
                       <circle
-                        r={2.6 * scale}
+                        r='1.9'
                         style={{ offsetPath: `path("${flight.path}")` }}
                         className='origin-map-flight-head'
                       />
-                      <g
-                        transform={`translate(${flight.arrival.x} ${flight.arrival.y}) scale(${scale})`}
-                      >
-                        <circle r='5' className='origin-map-arrival' />
-                      </g>
+                      {flight.arrival.visible && (
+                        <g
+                          transform={`translate(${flight.arrival.x} ${flight.arrival.y})`}
+                        >
+                          <circle r='5' className='origin-map-arrival' />
+                        </g>
+                      )}
                     </>
                   )}
                 </>
@@ -676,13 +585,15 @@ function OriginMapCanvas(props: {
             </g>
           )
         })}
-        <RequestOriginSyncLayer
-          topology={props.topology}
-          primaryNodeId={props.syncPrimaryNodeId}
-          pulses={props.syncPulses}
-          scale={scale}
-          reducedMotion={props.reducedMotion}
-        />
+        {!selected && props.layer !== 'requests' && (
+          <RequestOriginSyncLayer
+            topology={props.topology}
+            primaryNodeId={props.syncPrimaryNodeId}
+            pulses={props.syncPulses}
+            globe={globe}
+            reducedMotion={props.reducedMotion}
+          />
+        )}
         <g className='origin-map-labels'>
           {labels.map((placement, index) => {
             const label = labelById.get(placement.id)
@@ -692,20 +603,22 @@ function OriginMapCanvas(props: {
                 key={placement.id}
                 data-origin-label={placement.id}
                 data-label-box={`${placement.left},${placement.top},${placement.width},${placement.height}`}
-                transform={`translate(${placement.x} ${placement.y}) scale(${scale})`}
+                transform={`translate(${placement.x} ${placement.y})`}
+                onClick={
+                  label.kind === 'source'
+                    ? () => select(placement.id.slice(7))
+                    : undefined
+                }
+                onPointerDown={(event) => event.stopPropagation()}
                 className={cn(
                   'origin-map-label',
                   label.kind === 'source' && 'origin-map-source-label'
                 )}
               >
-                <title>{label.title}</title>
-                <line
-                  x1={(label.x - placement.x) / scale}
-                  y1={(label.y - placement.y) / scale}
-                  x2='0'
-                  y2='0'
-                  className='origin-map-label-leader'
-                />
+                <title>
+                  {label.title}
+                  {label.compact}
+                </title>
                 <rect
                   x={-placement.width / 2}
                   y={-placement.height / 2}
@@ -739,6 +652,39 @@ function OriginMapCanvas(props: {
           })}
         </g>
       </svg>
+      <div className='origin-globe-key text-muted-foreground pointer-events-none absolute bottom-3.5 left-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]'>
+        {syncOnly ? (
+          (['config', 'logs', 'traces'] as const).map((kind) => (
+            <span
+              key={kind}
+              className={cn(
+                'inline-flex items-center gap-1.5',
+                `origin-map-sync-${kind}`
+              )}
+            >
+              <span className='origin-map-sync-swatch inline-block h-px w-3' />
+              {
+                {
+                  config: t('Configuration sync'),
+                  logs: t('Model Logs'),
+                  traces: t('Request Trace'),
+                }[kind]
+              }
+            </span>
+          ))
+        ) : (
+          <>
+            <span className='inline-flex items-center gap-1.5'>
+              <span className='origin-globe-source size-1.5 rounded-full' />
+              {t('Source')}
+            </span>
+            <span className='inline-flex items-center gap-1.5'>
+              <span className='size-2 rounded-full border border-current' />
+              {t('Node')}
+            </span>
+          </>
+        )}
+      </div>
       <div
         className='bg-card/95 absolute right-2 bottom-2 flex items-center gap-0.5 rounded-lg border p-0.5 shadow-sm'
         role='group'
@@ -749,14 +695,27 @@ function OriginMapCanvas(props: {
             render={
               <Button
                 variant='ghost'
+                size='icon-sm'
+                aria-label={t('Rotate globe')}
+                aria-pressed={nav.spinning}
+                disabled={props.reducedMotion || props.paused}
+                onClick={nav.toggleSpin}
+              />
+            }
+          >
+            <Orbit className='size-4' />
+          </TooltipTrigger>
+          <TooltipContent>{t('Rotate globe')}</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant='ghost'
                 size='icon'
                 aria-label={t('Zoom in')}
-                disabled={viewport.width <= 40}
-                onClick={() =>
-                  setManualView((previous) =>
-                    zoomRequestOriginViewport(previous ?? viewport, 0.8)
-                  )
-                }
+                disabled={globe.camera.zoom >= MAX_ZOOM}
+                onClick={() => nav.zoom(1.28)}
               />
             }
           >
@@ -771,12 +730,8 @@ function OriginMapCanvas(props: {
                 variant='ghost'
                 size='icon'
                 aria-label={t('Zoom out')}
-                disabled={viewport.width >= 1000 && viewport.height >= 500}
-                onClick={() =>
-                  setManualView((previous) =>
-                    zoomRequestOriginViewport(previous ?? viewport, 1.25)
-                  )
-                }
+                disabled={globe.camera.zoom <= MIN_ZOOM}
+                onClick={() => nav.zoom(1 / 1.28)}
               />
             }
           >
@@ -791,12 +746,12 @@ function OriginMapCanvas(props: {
                 variant='ghost'
                 size='icon'
                 aria-label={t('Reset view')}
-                disabled={!manualView}
-                onClick={() => setManualView(undefined)}
+                disabled={!nav.manual && !nav.spinning && !selected}
+                onClick={nav.reset}
               />
             }
           >
-            <RotateCcw className='size-3.5' />
+            <Scan className='size-3.5' />
           </TooltipTrigger>
           <TooltipContent>{t('Reset view')}</TooltipContent>
         </Tooltip>
@@ -816,7 +771,9 @@ export function RequestOriginMap(props: {
     () => new Intl.DisplayNames([locale ?? 'en'], { type: 'region' }),
     [locale]
   )
+  const listTitle = useId()
   const [paused, setPaused] = useState(false)
+  const [layer, setLayer] = useState<MapLayer>('all')
   const [selectedId, setSelectedId] = useState<string>()
   const {
     topology,
@@ -843,6 +800,7 @@ export function RequestOriginMap(props: {
     hours: props.hours ?? 24,
     paused,
   })
+  const activeLayer = isAdmin && live ? layer : 'all'
   const ingressNodes = useMemo(() => {
     const nodes = new Map<string, RequestOriginTopology['nodes'][number]>()
     for (const node of topology.nodes) {
@@ -925,6 +883,27 @@ export function RequestOriginMap(props: {
       contentClassName='p-0 sm:p-0'
       headerActions={
         <div className='flex flex-wrap items-center gap-2'>
+          {isAdmin && live && (
+            <ToggleGroup
+              size='sm'
+              aria-label={t('Map layers')}
+              value={[activeLayer]}
+              onValueChange={([value]) => {
+                if (
+                  value === 'all' ||
+                  value === 'requests' ||
+                  value === 'sync'
+                ) {
+                  setSelectedId(undefined)
+                  setLayer(value)
+                }
+              }}
+            >
+              <ToggleGroupItem value='all'>{t('All')}</ToggleGroupItem>
+              <ToggleGroupItem value='requests'>{t('Request')}</ToggleGroupItem>
+              <ToggleGroupItem value='sync'>{t('Sync')}</ToggleGroupItem>
+            </ToggleGroup>
+          )}
           {isAdmin && topologyQuery.data && (
             <RequestOriginTopologyEditor
               topology={topology}
@@ -959,6 +938,18 @@ export function RequestOriginMap(props: {
                 )}{' '}
                 {t('Routes show request direction only.')}
               </p>
+              <p>
+                {t(
+                  'Select a city to see recorded routes. Moving dots show live transfers.'
+                )}
+              </p>
+              {isAdmin && (
+                <p>
+                  {t(
+                    'Trace transfers show only the sending and receiving nodes.'
+                  )}
+                </p>
+              )}
               {data?.truncated && (
                 <p>
                   {t(
@@ -1058,7 +1049,7 @@ export function RequestOriginMap(props: {
         />
       ) : (
         <>
-          <div className='grid min-w-0 grid-cols-1 xl:grid-cols-[minmax(0,7fr)_minmax(17rem,3fr)]'>
+          <div className='origin-globe-panel min-w-0'>
             <div className='relative min-w-0 px-3 pt-3 pb-2 sm:px-5'>
               <div className='relative z-10 mb-2 flex flex-wrap gap-x-6 gap-y-2 text-xs'>
                 <span className='text-muted-foreground'>
@@ -1099,9 +1090,12 @@ export function RequestOriginMap(props: {
                   />
                 )}
               </div>
-              <div className='relative mx-auto aspect-[2/1] max-h-[680px] w-full'>
+              <div className='origin-globe-stage relative mx-auto w-full'>
                 <OriginMapCanvas
                   points={points}
+                  layer={activeLayer}
+                  routes={data?.routes}
+                  paused={paused}
                   destinations={mapDestinations}
                   pulses={pulses}
                   syncPulses={syncPulses}
@@ -1129,7 +1123,10 @@ export function RequestOriginMap(props: {
                 )}
               </div>
               {selected && (
-                <div className='flex min-h-8 items-center gap-2 px-1 text-xs'>
+                <div
+                  className='flex min-h-8 items-center gap-2 px-1 text-xs'
+                  aria-live='polite'
+                >
                   <MapPin
                     className='text-primary size-3.5 shrink-0'
                     aria-hidden='true'
@@ -1151,68 +1148,63 @@ export function RequestOriginMap(props: {
                 </div>
               )}
             </div>
-            <div className='border-t px-4 py-4 sm:px-5 xl:border-t-0 xl:border-l'>
-              <h4 className='mb-3 text-xs font-semibold'>
+            <div className='min-w-0 px-2 pb-2 sm:px-4'>
+              <h4 className='sr-only' id={listTitle}>
                 {t('Top locations')}
               </h4>
               {points.length > 0 ? (
-                <ol className='grid grid-cols-1 gap-1 sm:grid-cols-2 sm:gap-x-4 xl:grid-cols-1'>
-                  {points.slice(0, 7).map((point, index) => (
-                    <li key={point.location_id}>
-                      <Button
-                        variant='ghost'
-                        className={cn(
-                          'h-auto w-full justify-start gap-2 rounded-lg px-2 py-2 text-left',
-                          selected?.location_id === point.location_id &&
-                            'bg-accent'
-                        )}
-                        onClick={() => setSelectedId(point.location_id)}
-                        title={[
-                          locationName(point, countryNames, language),
-                          point.city || point.region,
-                          formatNumber(point.count, locale),
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
-                        aria-pressed={
-                          selected?.location_id === point.location_id
-                        }
-                      >
-                        <span className='text-muted-foreground w-3 shrink-0 text-[10px] tabular-nums'>
-                          {index + 1}
-                        </span>
-                        <span className='min-w-0 flex-1'>
-                          <span className='flex items-center gap-2'>
-                            <span className='min-w-0 flex-1 truncate text-xs font-medium'>
-                              {requestOriginCityName(point, language) ||
-                                requestOriginRegionName(point, language) ||
-                                countryName(point, countryNames)}
-                            </span>
-                            <span className='shrink-0 text-xs tabular-nums'>
-                              {formatCompactNumber(point.count, locale, {
-                                notation: 'si',
-                              })}
-                            </span>
+                <ol
+                  aria-labelledby={listTitle}
+                  className='origin-globe-locations'
+                >
+                  {points.slice(0, 7).map((point) => {
+                    const isSelected =
+                      selected?.location_id === point.location_id
+                    return (
+                      <li key={point.location_id} className='min-w-0'>
+                        <Button
+                          type='button'
+                          variant='ghost'
+                          className={cn(
+                            'grid h-auto w-full min-w-0 grid-cols-1 justify-items-start gap-1 rounded-lg px-2 py-2 text-left sm:px-3',
+                            isSelected && 'bg-accent'
+                          )}
+                          onClick={() => {
+                            if (activeLayer === 'sync') setLayer('requests')
+                            setSelectedId(
+                              isSelected ? undefined : point.location_id
+                            )
+                          }}
+                          title={[
+                            locationName(point, countryNames, language),
+                            point.city || point.region,
+                            formatNumber(point.count, locale),
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                          aria-pressed={isSelected}
+                        >
+                          <span className='text-muted-foreground max-w-full truncate text-xs font-normal'>
+                            {requestOriginCityName(point, language) ||
+                              requestOriginRegionName(point, language) ||
+                              countryName(point, countryNames)}
                           </span>
-                          <span className='text-muted-foreground mt-0.5 block truncate text-[11px] font-normal'>
-                            {countryName(point, countryNames)}
-                          </span>
-                          <Progress
-                            value={
-                              (point.count / Math.max(1, data?.located ?? 0)) *
-                              100
-                            }
-                            aria-label={locationName(
-                              point,
-                              countryNames,
-                              language
+                          <span className='flex w-full flex-wrap items-baseline gap-x-2 text-base font-medium tabular-nums'>
+                            {formatCompactNumber(point.count, locale, {
+                              notation: 'si',
+                            })}
+                            {data && data.located > 0 && (
+                              <span className='text-muted-foreground text-[11px] font-normal'>
+                                {formatPercent(
+                                  (100 * point.count) / data.located
+                                )}
+                              </span>
                             )}
-                            className='mt-1.5 opacity-65'
-                          />
-                        </span>
-                      </Button>
-                    </li>
-                  ))}
+                          </span>
+                        </Button>
+                      </li>
+                    )
+                  })}
                 </ol>
               ) : (
                 <p className='text-muted-foreground py-3 text-xs'>
@@ -1257,6 +1249,14 @@ export function RequestOriginMap(props: {
             </p>
           )}
           <div className='text-muted-foreground flex flex-wrap justify-end gap-3 px-4 py-2 text-[10px] sm:px-5'>
+            <a
+              href='https://www.naturalearthdata.com/about/terms-of-use/'
+              target='_blank'
+              rel='noreferrer'
+              className='shrink-0 underline-offset-2 hover:underline'
+            >
+              Natural Earth 4.1.0
+            </a>
             <a
               href='https://db-ip.com'
               target='_blank'

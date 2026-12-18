@@ -16,8 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { ArrowRight, CircleAlert } from 'lucide-react'
-import { useId, type CSSProperties } from 'react'
+import { CircleAlert } from 'lucide-react'
+import type { CSSProperties } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -40,9 +40,11 @@ import { cn } from '@/lib/utils'
 
 import type { RequestOriginSyncPulse } from '../../hooks/use-request-origins'
 import {
-  createRequestOriginRoute,
-  findRequestOriginTopologyPath,
-} from '../../lib/request-origin-layout'
+  globeRoute,
+  type GlobeProjection,
+  type Coordinates,
+} from '../../lib/request-origin-globe'
+import { findRequestOriginTopologyPath } from '../../lib/request-origin-layout'
 import type { RequestOriginTopology } from '../../lib/request-origin-topology'
 import type {
   RequestOriginSyncKind,
@@ -55,10 +57,9 @@ export function RequestOriginSyncLayer(props: {
   topology: RequestOriginTopology
   primaryNodeId: string
   pulses: RequestOriginSyncPulse[]
-  scale: number
+  globe: GlobeProjection
   reducedMotion: boolean
 }) {
-  const arrowId = useId()
   const primary = props.topology.nodes.filter(
     (node) => node.nodeId === props.primaryNodeId
   )
@@ -72,23 +73,6 @@ export function RequestOriginSyncLayer(props: {
 
   return (
     <g aria-hidden='true'>
-      <defs>
-        {syncKinds.map((kind) => (
-          <marker
-            key={kind}
-            id={`${arrowId}-${kind}`}
-            viewBox='0 0 8 8'
-            refX='7'
-            refY='4'
-            markerWidth='5'
-            markerHeight='5'
-            orient='auto'
-            className={`origin-map-sync-${kind}`}
-          >
-            <path d='M0 0 L8 4 L0 8 Z' className='origin-map-flight-arrow' />
-          </marker>
-        ))}
-      </defs>
       {props.pulses.map((pulse) => {
         if (pulse.expires_at <= Date.now()) return null
         const peers = props.topology.nodes.filter(
@@ -105,27 +89,15 @@ export function RequestOriginSyncLayer(props: {
           config ? 'config_sync' : 'usage_sync'
         )
         if (!route) return null
-        let path = ''
-        for (let index = 1; index < route.length; index++) {
-          const from = route[index - 1]
-          const to = route[index]
-          if (
-            from.locationMode === 'logical' ||
-            to.locationMode === 'logical' ||
-            !from.location ||
-            !to.location
-          ) {
-            return null
-          }
-          const segment = createRequestOriginRoute(
-            from.location,
-            to.location,
-            config ? 'above' : 'below',
-            pulse.kind === 'traces' ? 24 * props.scale : 0
-          )
-          if (!segment) continue
-          path += path ? segment.slice(segment.indexOf(' Q ')) : segment
+        // Trace upload has its own transport. The usage link only proves
+        // the communicating processors, not the intermediate trace hops.
+        const nodes = pulse.kind === 'traces' ? [source, target] : route
+        const points: Coordinates[] = []
+        for (const node of nodes) {
+          if (node.locationMode === 'logical' || !node.location) return null
+          points.push(node.location)
         }
+        const path = globeRoute(props.globe, points, pulse.kind)
         if (!path) return null
         return (
           <g
@@ -148,8 +120,7 @@ export function RequestOriginSyncLayer(props: {
           >
             <path
               d={path}
-              markerEnd={`url(#${arrowId}-${pulse.kind})`}
-              strokeWidth={1.4 * props.scale}
+              strokeWidth='1.15'
               className='origin-map-flight-route'
             />
             {!props.reducedMotion && (
@@ -157,11 +128,11 @@ export function RequestOriginSyncLayer(props: {
                 <path
                   d={path}
                   pathLength='1'
-                  strokeWidth={2.2 * props.scale}
+                  strokeWidth='1.9'
                   className='origin-map-flight-trail'
                 />
                 <circle
-                  r={2.6 * props.scale}
+                  r='1.9'
                   style={{ offsetPath: `path("${path}")` }}
                   className='origin-map-flight-head'
                 />
@@ -331,10 +302,7 @@ export function RequestOriginSyncSummary(props: {
                   <TooltipContent className='block max-w-sm space-y-2 p-3'>
                     <p className='flex items-center gap-2 font-medium'>
                       <span className='break-all'>{source}</span>
-                      <ArrowRight
-                        className='size-3 shrink-0'
-                        aria-hidden='true'
-                      />
+                      <span aria-hidden='true'>/</span>
                       <span className='break-all'>{target}</span>
                     </p>
                     <p>

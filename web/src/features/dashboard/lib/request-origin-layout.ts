@@ -16,6 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import {
+  CHINA_VIEW,
+  PACIFIC_VIEW,
+  globeRoute,
+  type GlobeProjection,
+} from './request-origin-globe'
 import type {
   RequestOriginTopology,
   RequestOriginTopologyEdge,
@@ -176,18 +182,46 @@ export function placeRequestOriginLabels(
   const labels: RequestOriginLabelPlacement[] = []
   const padding = 8
   const height = 22
-  for (const candidate of [...candidates].sort(
-    (a, b) => b.priority - a.priority
-  )) {
-    const x = (candidate.x - viewport.x) / scale + offsetX
-    const y = (candidate.y - viewport.y) / scale + offsetY
-    if (x < 0 || x > canvas.width || y < 0 || y > canvas.height) continue
+  const limit = Math.max(4, Math.min(18, Math.floor(canvas.width / 90)))
+  const anchors = candidates
+    .map((candidate) => ({
+      ...candidate,
+      x: (candidate.x - viewport.x) / scale + offsetX,
+      y: (candidate.y - viewport.y) / scale + offsetY,
+    }))
+    .filter(
+      ({ x, y }) => x >= 0 && x <= canvas.width && y >= 0 && y <= canvas.height
+    )
+    .sort((a, b) => b.priority - a.priority)
+  const labeled: RequestOriginPosition[] = []
+  for (const candidate of anchors) {
+    if (labels.length === limit) break
+    const { x, y } = candidate
+    const city = candidate.id.startsWith('source:')
+    // Let secondary names reappear as zoom separates nearby markers.
+    if (
+      city &&
+      labeled.some((anchor) => Math.hypot(x - anchor.x, y - anchor.y) < 48)
+    ) {
+      continue
+    }
     const width = Math.min(candidate.width, canvas.width - 2 * padding)
+    if (width <= 0) continue
+    const above = y - 18 - height
+    const below = y + 18
+    const first = city ? above : below
+    const other = city ? below : above
     const positions = [
-      { left: x - width / 2, top: y - 18 - height },
-      { left: x - width / 2, top: y + 18 },
+      { left: x - width / 2, top: first },
+      { left: x + 18, top: first },
+      { left: x - 18 - width, top: first },
       { left: x + 18, top: y - height / 2 },
       { left: x - 18 - width, top: y - height / 2 },
+      { left: x - width / 2, top: other },
+      { left: x + 18, top: other },
+      { left: x - 18 - width, top: other },
+      { left: x - width / 2, top: first + (city ? -14 : 14) },
+      { left: x - width / 2, top: other + (city ? 14 : -14) },
     ]
     for (const position of positions) {
       const left = Math.max(
@@ -199,6 +233,15 @@ export function placeRequestOriginLabels(
         Math.min(canvas.height - padding - height, position.top)
       )
       if (
+        (top + height > canvas.height - 50 &&
+          (left < 160 || left + width > canvas.width - 155)) ||
+        anchors.some(
+          (anchor) =>
+            anchor.x > left - 7 &&
+            anchor.x < left + width + 7 &&
+            anchor.y > top - 7 &&
+            anchor.y < top + height + 7
+        ) ||
         labels.some(
           (label) =>
             left < label.left + label.width + 4 &&
@@ -209,6 +252,7 @@ export function placeRequestOriginLabels(
       ) {
         continue
       }
+      labeled.push(candidate)
       labels.push({
         id: candidate.id,
         left,
@@ -224,24 +268,6 @@ export function placeRequestOriginLabels(
   return labels
 }
 
-export interface RequestOriginLayout {
-  viewBox: string
-  mode: 'china' | 'world'
-  width: number
-  height: number
-  scale: number
-}
-
-export function projectRequestOrigin(
-  point: OriginCoordinates
-): RequestOriginPosition {
-  const longitude = ((((point.longitude - 110 + 180) % 360) + 360) % 360) - 180
-  return {
-    x: ((longitude + 180) * 1000) / 360,
-    y: ((90 - point.latitude) * 500) / 180,
-  }
-}
-
 export function isDomesticRequestOrigin(
   point: Pick<RequestOriginPoint, 'country_code'>
 ): boolean {
@@ -251,56 +277,24 @@ export function isDomesticRequestOrigin(
 export function calculateRequestOriginLayout(
   points: readonly Pick<RequestOriginPoint, 'country_code'>[],
   destinations: readonly Pick<RequestOriginPoint, 'country_code'>[] = []
-): RequestOriginLayout {
+) {
   const domestic =
     points.length > 0 &&
     points.every(isDomesticRequestOrigin) &&
     destinations.every(isDomesticRequestOrigin)
-  const width = domestic ? 220 : 1000
-  const height = domestic ? 155 : 500
-  return {
-    // China bounds include route curvature and marker halos around the edges.
-    viewBox: domestic ? '374.44 70 220 155' : '0 0 1000 500',
-    mode: domestic ? 'china' : 'world',
-    width,
-    height,
-    // Preserve marker sizes in the map's existing 2:1 SVG viewport.
-    scale: Math.max(width / 1000, height / 500),
-  }
-}
-
-export function createRequestOriginRoute(
-  point: OriginCoordinates,
-  destination: OriginCoordinates,
-  side: 'above' | 'below' = 'above',
-  bendOffset = 0
-): string | null {
-  const origin = projectRequestOrigin(point)
-  const gateway = projectRequestOrigin(destination)
-  const distance = Math.hypot(origin.x - gateway.x, origin.y - gateway.y)
-  if (distance < 0.5) return null
-
-  const controlX =
-    (origin.x + gateway.x) / 2 -
-    ((gateway.y - origin.y) / distance) * bendOffset
-  const bend = Math.min(72, distance * 0.22)
-  let controlY = Math.max(8, Math.min(origin.y, gateway.y) - bend)
-  if (side === 'below') {
-    controlY = Math.min(492, Math.max(origin.y, gateway.y) + bend)
-  }
-  controlY += ((gateway.x - origin.x) / distance) * bendOffset
-  return `M ${origin.x} ${origin.y} Q ${controlX} ${controlY} ${gateway.x} ${gateway.y}`
+  return domestic
+    ? { mode: 'china' as const, camera: CHINA_VIEW }
+    : { mode: 'world' as const, camera: PACIFIC_VIEW }
 }
 
 // Recorded processors disambiguate shared Hosts; legacy rows follow only a
 // unique forwarding chain and never infer a branch from DNS.
-export function createRequestOriginPulseRoute(
+export function requestOriginWaypoints(
   source: OriginCoordinates,
   destination: RequestOriginDestination,
   topology: RequestOriginTopology,
-  bendOffset = 0,
   processorNodeId = ''
-): { path: string; arrival: RequestOriginPosition } | null {
+): OriginCoordinates[] | null {
   const host = destination.host.trim().toLowerCase()
   const nodes = new Map(topology.nodes.map((node) => [node.id, node]))
   let node: RequestOriginTopology['nodes'][number] | undefined
@@ -359,53 +353,26 @@ export function createRequestOriginPulseRoute(
       node = target
     }
   }
-  let path = ''
-  for (let index = 1; index < waypoints.length; index++) {
-    const segment = createRequestOriginRoute(
-      waypoints[index - 1],
-      waypoints[index],
-      'above',
-      bendOffset
-    )
-    if (!segment) continue
-    path += path ? segment.slice(segment.indexOf(' Q ')) : segment
-  }
+  return waypoints
+}
+
+export function createRequestOriginPulseRoute(
+  globe: GlobeProjection,
+  source: OriginCoordinates,
+  destination: RequestOriginDestination,
+  topology: RequestOriginTopology,
+  bendOffset = 0,
+  processorNodeId = ''
+) {
+  const waypoints = requestOriginWaypoints(
+    source,
+    destination,
+    topology,
+    processorNodeId
+  )
+  if (!waypoints) return null
+  const path = globeRoute(globe, waypoints, 'request', bendOffset)
   const arrival = waypoints.at(-1)
   if (!path || !arrival) return null
-  return { path, arrival: projectRequestOrigin(arrival) }
-}
-
-export function clampRequestOriginViewport(
-  viewport: RequestOriginViewport
-): RequestOriginViewport {
-  return {
-    ...viewport,
-    x:
-      viewport.width >= 1000
-        ? (1000 - viewport.width) / 2
-        : Math.max(0, Math.min(1000 - viewport.width, viewport.x)),
-    y:
-      viewport.height >= 500
-        ? (500 - viewport.height) / 2
-        : Math.max(0, Math.min(500 - viewport.height, viewport.y)),
-  }
-}
-
-export function zoomRequestOriginViewport(
-  viewport: RequestOriginViewport,
-  factor: number,
-  anchor: RequestOriginPosition = { x: 0.5, y: 0.5 }
-): RequestOriginViewport {
-  const aspect = viewport.width / viewport.height
-  const width = Math.max(
-    40,
-    Math.min(Math.max(1000, 500 * aspect), viewport.width * factor)
-  )
-  const height = width / aspect
-  return clampRequestOriginViewport({
-    x: viewport.x + (viewport.width - width) * anchor.x,
-    y: viewport.y + (viewport.height - height) * anchor.y,
-    width,
-    height,
-  })
+  return { path, arrival: globe.project(arrival) }
 }

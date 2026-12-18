@@ -19,37 +19,70 @@ For commercial licensing, please contact support@quantumnous.com
 import { describe, expect, it } from 'vitest'
 
 import {
+  globeProjection,
+  globeRoute,
+  zoomGlobe,
+  turnGlobe,
+  focusGlobe,
+  PACIFIC_VIEW,
+  CHINA_VIEW,
+  MIN_ZOOM,
+  MAX_ZOOM,
+} from '../request-origin-globe'
+import {
   buildRequestOriginForwardPaths,
   calculateRequestOriginLayout,
-  clampRequestOriginViewport,
-  createRequestOriginRoute,
   createRequestOriginPulseRoute,
   placeRequestOriginLabels,
-  projectRequestOrigin,
-  zoomRequestOriginViewport,
 } from '../request-origin-layout'
 import type { RequestOriginTopology } from '../request-origin-topology'
 
 describe('request origin map layout', () => {
   const destination = { longitude: 110.779997, latitude: 32.570039 }
-  it('projects sources onto the Asia-centered world geometry with wrapped longitudes', () => {
-    expect(projectRequestOrigin({ longitude: -70, latitude: 90 })).toEqual({
-      x: 0,
-      y: 0,
-    })
-    expect(projectRequestOrigin({ longitude: 110, latitude: 0 })).toEqual({
-      x: 500,
-      y: 250,
-    })
-    const westCoast = projectRequestOrigin({
-      longitude: -122.3996,
-      latitude: 37.784263,
-    })
-    expect(westCoast.x).toBeCloseTo(854.4456, 4)
-    expect(westCoast.y).toBeCloseTo(145.0437, 4)
-    const gateway = projectRequestOrigin(destination)
-    expect(gateway.x).toBeCloseTo(502.1667, 4)
-    expect(gateway.y).toBeCloseTo(159.5277, 4)
+  const size = { width: 1000, height: 500 }
+  const world = globeProjection(PACIFIC_VIEW, size)
+  const projectRequestOrigin = world.project
+  it('places both Pacific coasts on the near surface and hides the opposite side', () => {
+    const east = projectRequestOrigin(destination)
+    const west = projectRequestOrigin({ longitude: -96.8, latitude: 32.8 })
+    expect(east.visible).toBe(true)
+    expect(west.visible).toBe(true)
+    expect(east.x).toBeLessThan(500)
+    expect(west.x).toBeGreaterThan(500)
+    expect(projectRequestOrigin({ longitude: 11, latitude: -25 }).visible).toBe(
+      false
+    )
+    expect(projectRequestOrigin({ longitude: 263.2, latitude: 32.8 })).toEqual(
+      west
+    )
+  })
+  it('centers a date-line route over the Pacific and handles the polar and antipodal limits', () => {
+    const ends = [
+      { longitude: 179, latitude: 62 },
+      { longitude: -179, latitude: 62 },
+    ]
+    expect(Math.abs(focusGlobe(ends).longitude)).toBeCloseTo(180)
+    for (const route of [
+      ends,
+      [
+        { longitude: 0, latitude: 90 },
+        { longitude: 0, latitude: -90 },
+      ],
+      [
+        { longitude: 180, latitude: 0 },
+        { longitude: 0, latitude: 0 },
+      ],
+    ]) {
+      const path = globeRoute(world, route)
+      expect(path).toMatch(/^M /)
+      expect(path).not.toMatch(/NaN|Infinity/)
+    }
+    expect(
+      globeRoute(world, [
+        { longitude: 11, latitude: -25 },
+        { longitude: 15, latitude: -28 },
+      ])
+    ).toBeNull()
   })
 
   it('zooms to China when every source is domestic and keeps the gateway visible', () => {
@@ -57,19 +90,19 @@ describe('request origin map layout', () => {
       ['CN', 'HK', 'MO', 'TW'].map((country_code) => ({ country_code }))
     )
     expect(layout.mode).toBe('china')
-    expect(layout.width).toBeLessThan(1000)
-    expect(layout.scale).toBeLessThan(1)
-    const [left, top, width, height] = layout.viewBox.split(' ').map(Number)
+    expect(layout.camera.zoom).toBeGreaterThan(PACIFIC_VIEW.zoom)
+    const china = globeProjection(layout.camera, size)
     for (const point of [
       { longitude: 70, latitude: 56 },
       { longitude: 138, latitude: 15 },
       destination,
     ]) {
-      const position = projectRequestOrigin(point)
-      expect(position.x).toBeGreaterThan(left)
-      expect(position.x).toBeLessThan(left + width)
-      expect(position.y).toBeGreaterThan(top)
-      expect(position.y).toBeLessThan(top + height)
+      const position = china.project(point)
+      expect(position.visible).toBe(true)
+      expect(position.x).toBeGreaterThan(0)
+      expect(position.x).toBeLessThan(size.width)
+      expect(position.y).toBeGreaterThan(0)
+      expect(position.y).toBeLessThan(size.height)
     }
   })
 
@@ -85,8 +118,7 @@ describe('request origin map layout', () => {
         countries.map((country_code) => ({ country_code }))
       )
       expect(layout.mode).toBe('world')
-      expect(layout.viewBox).toBe('0 0 1000 500')
-      expect(layout.scale).toBe(1)
+      expect(layout.camera).toEqual(PACIFIC_VIEW)
     }
   )
 
@@ -101,11 +133,11 @@ describe('request origin map layout', () => {
       { longitude: 121.434559, latitude: 31.218398 },
       { longitude: -122.3996, latitude: 37.784263 },
     ]) {
-      const route = createRequestOriginRoute(point, destination)
+      const route = globeRoute(world, [point, destination])
       expect(route).not.toBeNull()
       if (!route) throw new Error('Expected a route to Shiyan')
       const coordinates = route
-        .split(/[MQ\s]+/)
+        .split(/[ML\s]+/)
         .filter(Boolean)
         .map(Number)
       expect(coordinates.every(Number.isFinite)).toBe(true)
@@ -113,7 +145,7 @@ describe('request origin map layout', () => {
       const gateway = projectRequestOrigin(destination)
       expect(coordinates.slice(0, 2)).toEqual([source.x, source.y])
       expect(coordinates.slice(-2)).toEqual([gateway.x, gateway.y])
-      expect(coordinates[3]).toBeLessThan(Math.min(source.y, gateway.y))
+      expect(coordinates.length).toBeGreaterThan(6)
     }
   })
 
@@ -189,21 +221,23 @@ describe('request origin map layout', () => {
         },
       ],
     }
-    const flight = createRequestOriginPulseRoute(source, host, topology)
+    const flight = createRequestOriginPulseRoute(world, source, host, topology)
     const arrival = projectRequestOrigin(processor)
     expect(flight?.arrival).toEqual(arrival)
-    expect(flight?.path.match(/Q/g)).toHaveLength(2)
+    const entry = projectRequestOrigin(host.location)
+    expect(flight?.path).toContain(`${entry.x} ${entry.y} L `)
     expect(flight?.path.endsWith(`${arrival.x} ${arrival.y}`)).toBe(true)
     const parallel = [0, 12, -12].map((offset) =>
-      createRequestOriginPulseRoute(source, host, topology, offset)
+      createRequestOriginPulseRoute(world, source, host, topology, offset)
     )
     expect(new Set(parallel.map((route) => route?.path)).size).toBe(3)
     for (const route of parallel) {
       expect(route?.arrival).toEqual(arrival)
-      expect(route?.path.split(' Q ')[0]).toBe(flight?.path.split(' Q ')[0])
+      expect(route?.path.split(' L ')[0]).toBe(flight?.path.split(' L ')[0])
       expect(route?.path.endsWith(`${arrival.x} ${arrival.y}`)).toBe(true)
     }
     const unknown = createRequestOriginPulseRoute(
+      world,
       source,
       { ...host, host: 'other.example.com' },
       topology
@@ -211,6 +245,7 @@ describe('request origin map layout', () => {
     expect(unknown?.arrival).toEqual(projectRequestOrigin(host.location))
     expect(
       createRequestOriginPulseRoute(
+        world,
         source,
         host,
         { nodes: [], edges: [] },
@@ -220,11 +255,14 @@ describe('request origin map layout', () => {
     ).toEqual(projectRequestOrigin(host.location))
 
     const unmapped = { ...host, status: 'unmapped' as const }
-    expect(createRequestOriginPulseRoute(source, unmapped, topology)).toBeNull()
+    expect(
+      createRequestOriginPulseRoute(world, source, unmapped, topology)
+    ).toBeNull()
     topology.nodes[0].locationMode = 'manual'
     topology.nodes[0].location = host.location
     expect(
       createRequestOriginPulseRoute(
+        world,
         source,
         { ...unmapped, location: undefined },
         topology
@@ -251,14 +289,21 @@ describe('request origin map layout', () => {
     })
     topology.nodes[0].locationMode = 'logical'
     expect(
-      createRequestOriginPulseRoute(source, host, topology, 0, 'home')?.arrival
+      createRequestOriginPulseRoute(world, source, host, topology, 0, 'home')
+        ?.arrival
     ).toEqual(arrival)
     expect(
-      createRequestOriginPulseRoute(source, host, topology, 0, 'satellite')
-        ?.arrival
+      createRequestOriginPulseRoute(
+        world,
+        source,
+        host,
+        topology,
+        0,
+        'satellite'
+      )?.arrival
     ).toEqual(projectRequestOrigin(secondProcessor))
     expect(
-      createRequestOriginPulseRoute(source, host, topology, 0, 'unknown')
+      createRequestOriginPulseRoute(world, source, host, topology, 0, 'unknown')
     ).toBeNull()
     topology.nodes[0].locationMode = 'auto'
 
@@ -270,10 +315,10 @@ describe('request origin map layout', () => {
       label: '',
     })
     expect(
-      createRequestOriginPulseRoute(source, host, topology)?.arrival
+      createRequestOriginPulseRoute(world, source, host, topology)?.arrival
     ).toEqual(projectRequestOrigin(host.location))
     expect(
-      createRequestOriginPulseRoute(source, host, topology, 0, 'home')
+      createRequestOriginPulseRoute(world, source, host, topology, 0, 'home')
     ).toBeNull()
     topology.edges.pop()
     topology.edges.push({
@@ -284,12 +329,15 @@ describe('request origin map layout', () => {
       label: '',
     })
     expect(
-      createRequestOriginPulseRoute(source, host, topology, 0, 'home')
+      createRequestOriginPulseRoute(world, source, host, topology, 0, 'home')
     ).toBeNull()
     topology.nodes[0].locationMode = 'logical'
-    expect(createRequestOriginPulseRoute(source, host, topology)).toBeNull()
+    expect(
+      createRequestOriginPulseRoute(world, source, host, topology)
+    ).toBeNull()
     expect(
       createRequestOriginPulseRoute(
+        world,
         source,
         { ...host, location: undefined },
         { nodes: [], edges: [] }
@@ -300,20 +348,20 @@ describe('request origin map layout', () => {
   it('separates parallel vertical routes without moving their geographic endpoints', () => {
     const source = { ...destination, latitude: 40 }
     const paths = [12, -12].map((offset) =>
-      createRequestOriginRoute(source, destination, 'above', offset)
+      globeRoute(world, [source, destination], 'request', offset)
     )
-    const controls = paths.map((path) => path?.split(' Q ')[1].split(' ')[0])
+    const controls = paths.map((path) => path?.split(' L ')[1].split(' ')[0])
     expect(new Set(controls).size).toBe(2)
     for (const path of paths) {
       const origin = projectRequestOrigin(source)
       const target = projectRequestOrigin(destination)
-      expect(path?.startsWith(`M ${origin.x} ${origin.y} Q `)).toBe(true)
+      expect(path?.startsWith(`M ${origin.x} ${origin.y} L `)).toBe(true)
       expect(path?.endsWith(`${target.x} ${target.y}`)).toBe(true)
     }
   })
 
   it('omits a flight when the source is already at the gateway', () => {
-    expect(createRequestOriginRoute(destination, destination)).toBeNull()
+    expect(globeRoute(world, [destination, destination])).toBeNull()
   })
 
   it('uses a world view for a domestic source routed to a foreign Host', () => {
@@ -326,32 +374,31 @@ describe('request origin map layout', () => {
     const source = { longitude: 116.4, latitude: 39.9 }
     const us = { longitude: -118.24, latitude: 34.05 }
     const target = projectRequestOrigin(us)
-    expect(createRequestOriginRoute(source, us)).toMatch(
+    expect(globeRoute(world, [source, us])).toMatch(
       new RegExp(`${target.x} ${target.y}$`)
     )
   })
 
-  it('keeps the wheel anchor fixed while bounding zoom from city detail to the whole world', () => {
-    const viewport = { x: 300, y: 80, width: 300, height: 150 }
-    const zoomed = zoomRequestOriginViewport(viewport, 0.5, {
-      x: 0.75,
-      y: 0.25,
-    })
-    expect(zoomed.x + zoomed.width * 0.75).toBe(525)
-    expect(zoomed.y + zoomed.height * 0.25).toBe(117.5)
-    expect(zoomRequestOriginViewport(viewport, 100)).toEqual({
-      x: 0,
-      y: 0,
-      width: 1000,
-      height: 500,
-    })
-    expect(zoomRequestOriginViewport(viewport, 0.001).width).toBe(40)
+  it('keeps a geographic point under the wheel and bounds the camera zoom', () => {
+    const china = globeProjection(CHINA_VIEW, size)
+    const anchor = china.project(destination)
+    const zoomed = zoomGlobe(CHINA_VIEW, size, 1.65, anchor)
+    const after = globeProjection(zoomed, size).project(destination)
+    expect(Math.hypot(after.x - anchor.x, after.y - anchor.y)).toBeLessThan(
+      0.03
+    )
+    expect(zoomGlobe(zoomed, size, 100).zoom).toBe(MAX_ZOOM)
+    expect(zoomGlobe(zoomed, size, 0.001).zoom).toBe(MIN_ZOOM)
   })
-
-  it('keeps a dragged viewport inside the world boundaries', () => {
-    expect(
-      clampRequestOriginViewport({ x: -100, y: 480, width: 300, height: 150 })
-    ).toEqual({ x: 0, y: 350, width: 300, height: 150 })
+  it('rotates across the date line and stops before the poles invert', () => {
+    expect(turnGlobe(PACIFIC_VIEW, -25, 120)).toMatchObject({
+      longitude: 166,
+      latitude: 89,
+    })
+    expect(turnGlobe(PACIFIC_VIEW, 395, -125)).toMatchObject({
+      longitude: -134,
+      latitude: -89,
+    })
   })
 
   it('places visible city, ingress and processor labels in one collision-free screen layout', () => {
@@ -513,21 +560,16 @@ describe('request origin map layout', () => {
   })
 
   it.each([
-    {
-      viewport: { x: 300, y: 80, width: 300, height: 100 },
-      expected: { x: -250, y: 0, width: 1500, height: 500 },
-    },
-    {
-      viewport: { x: 300, y: 80, width: 200, height: 200 },
-      expected: { x: 0, y: -250, width: 1000, height: 1000 },
-    },
+    { width: 300, height: 300 },
+    { width: 1200, height: 400 },
   ])(
-    'fits the whole world in a non-2:1 viewport without cropping an axis',
-    ({ viewport, expected }) => {
-      expect(zoomRequestOriginViewport(viewport, 100)).toEqual(expected)
-      expect(
-        clampRequestOriginViewport({ ...expected, x: -999, y: 999 })
-      ).toEqual(expected)
+    'fits the whole sphere in a $width by $height view at minimum zoom',
+    (size) => {
+      const globe = globeProjection(zoomGlobe(PACIFIC_VIEW, size, 0.001), size)
+      expect(globe.cx - globe.radius).toBeGreaterThan(0)
+      expect(globe.cx + globe.radius).toBeLessThan(size.width)
+      expect(globe.cy - globe.radius).toBeGreaterThan(0)
+      expect(globe.cy + globe.radius).toBeLessThan(size.height)
     }
   )
 })

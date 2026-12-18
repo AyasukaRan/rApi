@@ -34,7 +34,12 @@ import { api } from '@/lib/api'
 import { formatTimestampToDate } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { projectRequestOrigin } from '../../../lib/request-origin-layout'
+import {
+  globeProjection,
+  PACIFIC_VIEW,
+  CHINA_VIEW,
+  MIN_ZOOM,
+} from '../../../lib/request-origin-globe'
 import type { RequestOriginTopology } from '../../../lib/request-origin-topology'
 import type {
   RequestOriginDestination,
@@ -43,6 +48,19 @@ import type {
   RequestOriginSyncSnapshot,
 } from '../../../lib/request-origins-api'
 import { RequestOriginMap } from '../request-origin-map'
+
+const projectRequestOrigin = globeProjection(PACIFIC_VIEW, {
+  width: 1000,
+  height: 500,
+}).project
+function camera(map: HTMLElement) {
+  const [longitude, latitude, zoom] = (
+    map.getAttribute('data-origin-map-camera') ?? ''
+  )
+    .split(' ')
+    .map(Number)
+  return { longitude, latitude, zoom, horizon: 0 }
+}
 
 let sharedTopology: RequestOriginTopology
 let client: QueryClient
@@ -333,7 +351,7 @@ it.each([false, true])(
     const homePosition = projectRequestOrigin(home.location)
     const usPosition = projectRequestOrigin(us.location)
     expect(config?.querySelector('path')?.getAttribute('d')).toMatch(
-      new RegExp(`^M ${homePosition.x} ${homePosition.y} Q `)
+      new RegExp(`^M ${homePosition.x} ${homePosition.y} L `)
     )
     expect(
       config
@@ -475,8 +493,10 @@ it.each(['unique', 'ambiguous', 'cycle'])(
     for (const kind of ['config', 'logs', 'traces']) {
       const pulse = container.querySelector(`[data-sync-kind="${kind}"]`)
       const path = pulse?.querySelector('path')?.getAttribute('d')
-      expect(path?.match(/Q/g)).toHaveLength(2)
-      expect(path).toContain(`${relay.x} ${relay.y} Q `)
+      const hop = `${relay.x} ${relay.y} L `
+      if (kind === 'traces') expect(path).not.toContain(hop)
+      else expect(path).toContain(hop)
+      expect(pulse?.querySelector('path')).not.toHaveAttribute('marker-end')
       expect(pulse).toHaveAttribute(
         'data-sync-source',
         kind === 'config' ? 'ran-110' : 'ran-us2'
@@ -640,6 +660,82 @@ it('shows historical Host markers without drawing request connections before liv
   ).toHaveTextContent('us.example.com')
   expect(container.querySelectorAll('ol li')).toHaveLength(1)
   expect(screen.queryByText('Shiyan, Hubei · Gateway')).not.toBeInTheDocument()
+})
+
+it('shows a rotatable dotted globe and only draws a confirmed historical route on selection', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'admin', role: 10, quota: 0 })
+  const get = mockOrigins({
+    ...snapshot,
+    points: [beijing],
+    destinations: [home, us],
+    routes: [
+      {
+        source_location_id: beijing.location_id,
+        destination_id: home.destination_id,
+        count: 7,
+        last_seen: initialTimestamp,
+      },
+    ],
+  })
+  const { container } = renderMap({
+    params: { start_timestamp: 50, end_timestamp: 200 },
+  })
+  const map = await screen.findByRole('group', {
+    name: 'Request origin world map',
+  })
+  expect(
+    container.querySelector('canvas[data-origin-globe]')
+  ).toBeInTheDocument()
+  expect(map.querySelector('[data-origin-selected-route]')).toBeNull()
+  const row = within(screen.getByRole('list')).getByRole('button', {
+    name: /Beijing/,
+  })
+  await userEvent.click(row)
+  expect(row).toHaveAttribute('aria-pressed', 'true')
+  expect(map.querySelectorAll('[data-origin-selected-route]')).toHaveLength(1)
+  expect(map.querySelector('[data-origin-destination="us"]')).toBeNull()
+  expect(
+    map.querySelector('[data-origin-destination="home"]')
+  ).toBeInTheDocument()
+  expect(
+    map.querySelector(
+      '[data-origin-live-route],marker,[marker-end],.origin-map-flight-head'
+    )
+  ).toBeNull()
+  const spin = screen.getByRole('button', { name: 'Rotate globe' })
+  await userEvent.click(spin)
+  expect(spin).toHaveAttribute('aria-pressed', 'true')
+  expect(row).toHaveAttribute('aria-pressed', 'false')
+  expect(map.querySelector('[data-origin-selected-route]')).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: 'Reset view' }))
+  expect(spin).toHaveAttribute('aria-pressed', 'false')
+  expect(map).toHaveAttribute('data-origin-map-view', 'auto')
+  expect(
+    get.mock.calls.filter(([url]) => url === '/api/data/origins')
+  ).toHaveLength(1)
+  expect(streams).toHaveLength(0)
+})
+
+it('changes layers locally and keeps a single live subscription', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'admin', role: 10, quota: 0 })
+  sharedTopology = syncTopology()
+  mockOrigins({ ...snapshot, points: [beijing] })
+  renderMap()
+  await screen.findByText('Live')
+  const map = screen.getByRole('group', { name: 'Request origin world map' })
+  await userEvent.click(screen.getByRole('button', { name: 'Sync' }))
+  expect(
+    map.querySelector('[data-origin-location], [data-origin-selected-route]')
+  ).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: 'Request' }))
+  expect(
+    map.querySelector('[data-origin-location="beijing"]')
+  ).toBeInTheDocument()
+  expect(streams).toHaveLength(1)
 })
 
 it('keeps a source-only map when the target Host was not recorded', async () => {
@@ -990,7 +1086,7 @@ it.each([{ points: [beijing] }, { points: [beijing, shanghai] }])(
       name: 'Request origin China map',
     })
     expect(map).toHaveAttribute('data-origin-map-mode', 'china')
-    expect(map).not.toHaveAttribute('viewBox', '0 0 1000 500')
+    expect(camera(map).zoom).toBeGreaterThan(PACIFIC_VIEW.zoom)
     expect(
       within(map).queryByText('Shiyan, Hubei · Gateway')
     ).not.toBeInTheDocument()
@@ -1146,7 +1242,10 @@ it('keeps nearby source names and counts readable on a narrow map and prioritize
   const map = await screen.findByRole('group', {
     name: 'Request origin China map',
   })
-  expect(within(map).getByText('Home API · 5')).toBeInTheDocument()
+  expect(within(map).getByText('Home API')).toBeInTheDocument()
+  expect(
+    map.querySelector('[data-origin-label="destination:home"] title')
+  ).toHaveTextContent('5')
   expect(
     view.container.querySelectorAll('.origin-map-location-label').length
   ).toBeGreaterThan(0)
@@ -1157,7 +1256,7 @@ it('keeps nearby source names and counts readable on a narrow map and prioritize
   )
   expect(
     view.container.querySelector('[data-origin-label="source:beijing"]')
-  ).toHaveTextContent('Beijing · 7')
+  ).toHaveTextContent(/Beijing.*7/)
 })
 
 it('keeps configured links hidden until a live request and follows its Host forward chain without sync or logical locations', async () => {
@@ -1343,8 +1442,10 @@ it('keeps configured links hidden until a live request and follows its Host forw
   })
   const flight = container.querySelector('[data-origin-live-route]')
   const processor = projectRequestOrigin({ longitude: -122.3, latitude: 37.7 })
-  expect(flight).toHaveAttribute('marker-end')
-  expect(flight?.getAttribute('d')?.match(/Q/g)).toHaveLength(2)
+  expect(flight).not.toHaveAttribute('marker-end')
+  if (!us.location) throw new Error('Located US fixture required')
+  const relay = projectRequestOrigin(us.location)
+  expect(flight?.getAttribute('d')).toContain(`${relay.x} ${relay.y} L `)
   expect(
     flight?.getAttribute('d')?.endsWith(`${processor.x} ${processor.y}`)
   ).toBe(true)
@@ -1359,9 +1460,9 @@ it('keeps manual zoom through live updates and resets to the current automatic v
   await screen.findByText('Live')
   const map = screen.getByRole('group', { name: 'Request origin China map' })
   await userEvent.click(screen.getByRole('button', { name: 'Zoom in' }))
-  const manualView = map.getAttribute('viewBox')
+  const manualView = camera(map)
   expect(map).toHaveAttribute('data-origin-map-view', 'manual')
-  expect(Number(manualView?.split(' ')[2])).toBeLessThan(310)
+  expect(manualView.zoom).toBeGreaterThan(CHINA_VIEW.zoom)
   await act(async () => {
     streams[0].enqueue(
       encoder.encode(
@@ -1369,7 +1470,7 @@ it('keeps manual zoom through live updates and resets to the current automatic v
       )
     )
   })
-  expect(map).toHaveAttribute('viewBox', manualView)
+  expect(camera(map)).toEqual(manualView)
   expect(screen.getByText('Request records').parentElement).toHaveTextContent(
     '10'
   )
@@ -1395,35 +1496,39 @@ it('zooms around the wheel pointer, pans by dragging, and supports keyboard rese
   const map = await screen.findByRole('group', {
     name: 'Request origin China map',
   })
-  const automatic = map.getAttribute('viewBox')
+  const automatic = camera(map)
+  const size = { width: 360, height: 180 }
+  const anchor = globeProjection(automatic, size).project(beijing)
   expect(
     fireEvent.wheel(map, {
       deltaY: -100,
-      clientX: 270,
-      clientY: 45,
+      clientX: anchor.x,
+      clientY: anchor.y,
       cancelable: true,
     })
   ).toBe(false)
-  const zoomed = (map.getAttribute('viewBox') ?? '').split(' ').map(Number)
-  expect(zoomed[0] + zoomed[2] * 0.75).toBeCloseTo(561.94)
-  expect(zoomed[1] + zoomed[3] * 0.25).toBeCloseTo(108.75)
+  const zoomed = camera(map)
+  expect(zoomed.zoom).toBeGreaterThan(automatic.zoom)
+  expect(zoomed.longitude).toBeGreaterThan(automatic.longitude)
+  const anchored = globeProjection(zoomed, size).project(beijing)
+  expect(Math.hypot(anchored.x - anchor.x, anchored.y - anchor.y)).toBeLessThan(
+    0.03
+  )
   const user = userEvent.setup()
   await user.pointer([
     { target: map, keys: '[MouseLeft>]', coords: { x: 180, y: 90 } },
     { target: map, coords: { x: 220, y: 105 } },
     { keys: '[/MouseLeft]' },
   ])
-  const panned = (map.getAttribute('viewBox') ?? '').split(' ').map(Number)
-  expect(panned[0]).toBeLessThan(zoomed[0])
-  expect(panned[1]).toBeLessThan(zoomed[1])
-  expect(panned.slice(2)).toEqual(zoomed.slice(2))
+  const panned = camera(map)
+  expect(panned.longitude).toBeLessThan(zoomed.longitude)
+  expect(panned.latitude).toBeGreaterThan(zoomed.latitude)
+  expect(panned.zoom).toEqual(zoomed.zoom)
   map.focus()
   await user.keyboard('{ArrowRight}')
-  expect(Number(map.getAttribute('viewBox')?.split(' ')[0])).toBeGreaterThan(
-    panned[0]
-  )
+  expect(camera(map).longitude).toBeGreaterThan(panned.longitude)
   await user.keyboard('{Home}')
-  expect(map).toHaveAttribute('viewBox', automatic)
+  expect(camera(map)).toEqual(automatic)
   expect(map).toHaveAttribute('data-origin-map-view', 'auto')
 })
 
@@ -1447,7 +1552,8 @@ it('keeps the geographic wheel anchor after a manual view is resized into a wide
     name: 'Request origin China map',
   })
   await userEvent.click(screen.getByRole('button', { name: 'Zoom in' }))
-  const before = (map.getAttribute('viewBox') ?? '').split(' ').map(Number)
+  const size = { width: 1600, height: 680 }
+  const anchor = globeProjection(camera(map), size).project(beijing)
   measure.mockReturnValue({
     width: 1600,
     height: 680,
@@ -1459,19 +1565,9 @@ it('keeps the geographic wheel anchor after a manual view is resized into a wide
     bottom: 680,
     toJSON: () => ({}),
   })
-  // The stored 2:1 view now has 120px of horizontal letterboxing on each side.
-  const anchorX = (1200 - 120) / 1360
-  const anchorY = 170 / 680
-  fireEvent.wheel(map, { deltaY: -100, clientX: 1200, clientY: 170 })
-  const after = (map.getAttribute('viewBox') ?? '').split(' ').map(Number)
-  expect(after[0] + after[2] * anchorX).toBeCloseTo(
-    before[0] + before[2] * anchorX,
-    8
-  )
-  expect(after[1] + after[3] * anchorY).toBeCloseTo(
-    before[1] + before[3] * anchorY,
-    8
-  )
+  fireEvent.wheel(map, { deltaY: -100, clientX: anchor.x, clientY: anchor.y })
+  const after = globeProjection(camera(map), size).project(beijing)
+  expect(Math.hypot(anchor.x - after.x, anchor.y - after.y)).toBeLessThan(0.03)
 })
 
 it('allows zooming out from the domestic view to the entire world', async () => {
@@ -1482,10 +1578,10 @@ it('allows zooming out from the domestic view to the entire world', async () => 
   })
   const zoomOut = screen.getByRole('button', { name: 'Zoom out' })
   for (let step = 0; step < 6; step++) await userEvent.click(zoomOut)
-  expect(map).toHaveAttribute('viewBox', '0 0 1000 500')
+  expect(camera(map).zoom).toBe(MIN_ZOOM)
   expect(zoomOut).toBeDisabled()
   await userEvent.click(screen.getByRole('button', { name: 'Reset view' }))
-  expect(map).toHaveAttribute('viewBox', '374.44 70 220 155')
+  expect(camera(map)).toEqual(CHINA_VIEW)
 })
 
 it('keeps map explanations in the details tooltip while counts remain visible', async () => {
