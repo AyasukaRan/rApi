@@ -319,6 +319,7 @@ func TestDeepSeekRectificationSafeRepresentations(t *testing.T) {
 
 func TestDeepSeekRectificationBypass(t *testing.T) {
 	const request = `{"messages":[{"role":"user","content":["Hello"]}]}`
+	const interrupted = `{"input":[{"type":"function_call","call_id":"c"},{"role":"user","content":"Stop"},{"type":"function_call_output","call_id":"c","output":"Aborted"}]}`
 	for _, tc := range []struct {
 		name                          string
 		channel                       int
@@ -327,13 +328,15 @@ func TestDeepSeekRectificationBypass(t *testing.T) {
 		passthrough, canceled, noInfo bool
 	}{
 		{name: "other provider", channel: constant.ChannelTypeOpenAI},
+		{name: "responses other provider", channel: constant.ChannelTypeOpenAI, format: types.RelayFormatOpenAIResponses, raw: interrupted},
+		{name: "responses channel passthrough", passthrough: true, format: types.RelayFormatOpenAIResponses, raw: interrupted},
+		{name: "responses canceled", canceled: true, format: types.RelayFormatOpenAIResponses, raw: interrupted},
 		{name: "missing metadata", noInfo: true},
 		{name: "channel passthrough", passthrough: true},
 		{name: "canceled request", canceled: true},
 		{name: "different format", format: types.RelayFormatClaude},
 		{name: "invalid JSON", raw: `{"messages":[{"content":["Hello"]}]`},
 		{name: "duplicate top level field", raw: `{"messages":[{"role":"user","content":["Hello"]}],"messages":[]}`},
-		{name: "over budget body", raw: `{"padding":"` + strings.Repeat("x", 2<<20) + `","messages":[{"role":"user","content":["Hello"]}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			channel := tc.channel
@@ -539,6 +542,126 @@ func TestDeepSeekRectificationFinalChatWire(t *testing.T) {
 	}
 }
 
+func TestDeepSeekRectificationInterruptedTool(t *testing.T) {
+	const call = `{"type":"function_call","name":"write_stdin","call_id":"tool_1","arguments":"{\"n\":9007199254740993}","status":"completed"}`
+	const first = `{"type":"message","role":"user","id":"msg_1","content":[{"type":"input_text","text":"Stop ☃"}]}`
+	const second = `{"role":"user","content":"Then continue","extra":9007199254740993}`
+	const result = `{"id":"item_1","type":"function_call_output","call_id":"tool_1","output":"aborted by user"}`
+	const escaped = `{"type":"function_call_output","call_id":"tool_\u0031","output":"aborted"}`
+	const interrupted = call + "," + first + "," + result
+	const repaired = call + "," + result + "," + first
+	const parallel = `{"type":"function_call","name":"other","call_id":"tool_2","arguments":"{}"}`
+	const priorOutput = `{"type":"function_call_output","name":"unrelated","output":"previous"}`
+	const nextResult = `{"type":"function_call_output","call_id":"tool_2","output":[]}`
+	const start = " \n" + `{"model":"deepseek-flash","temperature":0.0,"stream":false,"input":[ `
+	const end = ` ],"opaque":{"value":9007199254740993}}`
+	for _, tc := range []struct {
+		name, items, want string
+	}{
+		{"interrupted with one user", interrupted, repaired},
+		{"preserve whitespace and multiple users", call + ",\n " + first + ", " + second + ",\t" + result, call + ",\n " + result + ",\t" + first + ", " + second},
+		{"independent pairs", priorOutput + "," + interrupted + "," + parallel + "," + second + "," + nextResult, priorOutput + "," + repaired + "," + parallel + "," + nextResult + "," + second},
+		{"no return", call + "," + first, ""},
+		{"numeric id", strings.ReplaceAll(interrupted, `"tool_1"`, `1`), ""},
+		{"blank id", strings.ReplaceAll(interrupted, `"tool_1"`, `"  "`), ""},
+		{"missing result value", strings.ReplaceAll(interrupted, `"aborted by user"`, `null`), ""},
+		{"no message body", call + `,{"role":"user"},` + result, ""},
+		{"escaped matching id", call + "," + first + "," + escaped, call + "," + escaped + "," + first},
+		{"duplicate escaped id", interrupted + `,{"type":"function_call","call_id":"other","call_\u0069d":"tool_1"}`, ""},
+		{"duplicate result field", call + "," + first + `,{"type":"function_call_output","call_id":"tool_1","output":"aborted","output":"ok"}`, ""},
+		{"ambiguous call type", `{"type":"function_call","type":"custom_tool_call","call_id":"tool_1"},` + first + "," + result, ""},
+		{"custom call", `{"type":"custom_tool_call","call_id":"tool_1"},` + first + "," + result, ""},
+		{"duplicate id in later item", interrupted + `,{"type":"function_call","call_id":"other","call_id":"tool_1"}`, ""},
+		{"assistant boundary", call + `,{"role":"assistant","content":"meaningful"},` + result, ""},
+		{"no output field", call + "," + first + `,{"type":"function_call_output","call_id":"tool_1"}`, ""},
+		{"mismatched return", call + "," + first + "," + nextResult, ""},
+		{"duplicate call after pair", interrupted + "," + call, ""},
+		{"duplicate result before pair", result + "," + interrupted, ""},
+		{"duplicate id field", call + "," + first + `,{"type":"function_call_output","call_id":"tool_1","call_id":"different","output":"x"}`, ""},
+		{"duplicate role", call + `,{"type":"message","role":"user","role":"system","content":"x"},` + result, ""},
+		{"parallel calls", parallel + "," + interrupted + "," + nextResult, ""},
+		{"cannot cross reasoning", call + "," + first + `,{"type":"reasoning","summary":[]},` + result, ""},
+		{"cannot cross system", call + `,{"role":"system","content":"rules"},` + result, ""},
+		{"cannot cross developer", call + `,{"role":"developer","content":"rules"},` + result, ""},
+		{"wrong type with user role", call + `,{"type":"item_reference","role":"user","content":"x"},` + result, ""},
+		{"unrelated result between", call + "," + first + "," + nextResult + "," + result, ""},
+		{"invalid JSON", interrupted + ",", ""},
+		{"already paired", repaired, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek, ChannelId: 2}}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			raw := []byte(start + tc.items + end)
+			got := deepseek.RectifyRequest(c, info, raw, types.RelayFormatOpenAIResponses)
+			require.Equal(t, start+tc.items+end, string(raw))
+			events := service.RequestPolicy(c).Events()
+			if tc.want == "" {
+				assert.Equal(t, raw, got)
+				assert.Empty(t, events)
+				return
+			}
+			require.Equal(t, start+tc.want+end, string(got))
+			assert.Equal(t, got, deepseek.RectifyRequest(nil, info, got, types.RelayFormatOpenAIResponses))
+			require.Len(t, events, 1)
+			assert.Equal(t, "deepseek_tool_output_order", events[0].Rule)
+			assert.Equal(t, "rectify", events[0].Decision.Action)
+			assert.Equal(t, 2, events[0].ChannelID)
+		})
+	}
+}
+
+func TestDeepSeekRectificationLargeChatWire(t *testing.T) {
+	const prefix = `{"messages":[{"role":"tool","content":"`
+	const suffix = `"},{"role":"user","content":["continue"]}],"metadata":{"request":9007199254740993}}`
+	raw := []byte(prefix + strings.Repeat("x", 2<<20) + suffix)
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}}
+	got := deepseek.RectifyRequest(nil, info, raw, types.RelayFormatOpenAI)
+	require.True(t, bytes.HasSuffix(got, []byte(`"},{"role":"user","content":[{"type":"text","text":"continue"}]}],"metadata":{"request":9007199254740993}}`)))
+	assert.True(t, bytes.HasPrefix(got, raw[:len(raw)-len(suffix)]))
+	assert.True(t, bytes.HasSuffix(raw, []byte(suffix)))
+}
+
+func TestDeepSeekRectificationLongChatHistory(t *testing.T) {
+	// Many short turns and one very fragmented message must not suppress
+	// independent corrections in later turns, on either Chat path.
+	history := strings.Repeat(`{"role":"user","content":"next"},{"role":"assistant","content":"ok"},`, 2048)
+	fragmented := `{"role":"user","content":[` + strings.Repeat(`"a",`, 4096) + `"last"]}`
+	raw := []byte(`{"messages":[` + history + fragmented + `,{"role":"assistant","content":[{"type":"text"}]}]}`)
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}}
+	var req dto.GeneralOpenAIRequest
+	require.NoError(t, common.Unmarshal(raw, &req))
+	require.True(t, deepseek.RectifyChatMessages(nil, info, &req))
+	assert.Equal(t, []any{map[string]any{"type": "text", "text": ""}}, req.Messages[len(req.Messages)-1].Content)
+	assert.Len(t, req.Messages[len(req.Messages)-2].Content, 4097)
+	got := deepseek.RectifyRequest(nil, info, raw, types.RelayFormatOpenAI)
+	assert.True(t, bytes.HasSuffix(got, []byte(fragmented+`,{"role":"assistant","content":[{"type":"text","text":""}]}]}`)))
+}
+
+func TestDeepSeekRectificationLargeResponses(t *testing.T) {
+	// A long result before an interrupted call is a normal part of a stateless replay.
+	const call = `{"type":"function_call","call_id":"wait","arguments":"{}","name":"wait"}`
+	const user = `{"type":"message","role":"user","id":"u","content":"stop"}`
+	const output = `{"type":"function_call_output","call_id":"wait","output":"aborted by user"}`
+	prefix := `{"model":"deepseek-flash","reasoning":{"effort":"high"},"input":[{"type":"function_call_output","call_id":"done","output":"` + strings.Repeat("a", 2500000) + `"},`
+	raw := []byte(prefix + call + "," + user + "," + output + "]}")
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	policy := service.RequestPolicy(c)
+	policy.AddEvent(service.PolicyEvent{Decision: service.PolicyDecision{Action: "attempt"}})
+	got := deepseek.RectifyRequest(c, info, raw, types.RelayFormatOpenAIResponses)
+	events := policy.Events()
+	require.Len(t, events, 2)
+	require.NotNil(t, events[0].Rectification)
+	assert.Equal(t, "responses", events[0].Rectification.Path)
+	assert.Empty(t, events[0].Rectification.SkipReason)
+	assert.Equal(t, "deepseek_tool_output_order", events[1].Rule)
+	require.True(t, bytes.Equal(got, []byte(prefix+call+","+output+","+user+"]}")), "the long prefix must remain byte-identical")
+	assert.True(t, bytes.HasSuffix(raw, []byte(call+","+user+","+output+"]}")))
+	final, err := (&deepseek.Adaptor{}).FinalizeResponsesRequest(info, got)
+	require.NoError(t, err)
+	assert.True(t, bytes.HasSuffix(final, []byte(call+","+output+","+user+"]}")), "reasoning normalization must preserve the repaired pair")
+}
+
 func TestDeepSeekRectificationResponsesWire(t *testing.T) {
 	settings := model_setting.GetGlobalSettings()
 	previous := settings.PassThroughRequestEnabled
@@ -547,14 +670,23 @@ func TestDeepSeekRectificationResponsesWire(t *testing.T) {
 	const call = `{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"}`
 	const output = `{"type":"function_call_output","call_id":"c1","output":"Result"}`
 	const history = `[` + call + `,{"role":"assistant","content":""},` + output + `]`
+	const pair = `[` + call + `,` + output + `]`
+	const user = `{"role":"user","content":"switch tasks"}`
+	const interrupted = `[` + call + `,` + user + `,` + output + `]`
+	const repaired = `[` + call + `,` + output + `,` + user + `]`
 	for _, tc := range []struct {
-		name                string
+		name, history, want string
 		converted, override bool
 	}{
-		{name: "direct"}, {name: "converted", converted: true}, {name: "effective override", override: true},
+		{name: "direct", history: history, want: pair},
+		{name: "converted", history: history, want: pair, converted: true},
+		{name: "effective override", history: history, want: pair, override: true},
+		{name: "interrupted direct", history: interrupted, want: repaired},
+		{name: "interrupted converted", history: interrupted, want: repaired, converted: true},
+		{name: "interrupted effective override", history: interrupted, want: repaired, override: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw := `{"model":"deepseek-flash","reasoning":{"effort":"none"},"max_output_tokens":256,"temperature":0,"input":` + history + `}`
+			raw := `{"model":"deepseek-flash","reasoning":{"effort":"none"},"max_output_tokens":256,"temperature":0,"input":` + tc.history + `}`
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
 			c.Request.Header.Set("Content-Type", "application/json")
@@ -564,7 +696,7 @@ func TestDeepSeekRectificationResponsesWire(t *testing.T) {
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://api.deepseek.com")
 			if tc.override {
 				var value any
-				require.NoError(t, common.Unmarshal([]byte(history), &value))
+				require.NoError(t, common.Unmarshal([]byte(tc.history), &value))
 				common.SetContextKey(c, constant.ContextKeyChannelParamOverride, map[string]any{"operations": []any{map[string]any{"path": "input", "mode": "set", "value": value}}})
 			}
 			var request dto.OpenAIResponsesRequest
@@ -591,7 +723,7 @@ func TestDeepSeekRectificationResponsesWire(t *testing.T) {
 				wire, err = io.ReadAll(body)
 				require.NoError(t, err)
 			}
-			assert.JSONEq(t, `[`+call+`,`+output+`]`, gjson.GetBytes(wire, "input").Raw)
+			assert.JSONEq(t, tc.want, gjson.GetBytes(wire, "input").Raw)
 			assert.Equal(t, "256", gjson.GetBytes(wire, "max_output_tokens").Raw)
 			assert.Equal(t, "0", gjson.GetBytes(wire, "temperature").Raw)
 			assert.Equal(t, "none", gjson.GetBytes(wire, "reasoning.effort").String())

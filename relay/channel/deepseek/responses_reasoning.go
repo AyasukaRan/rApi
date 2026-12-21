@@ -1,27 +1,29 @@
 package deepseek
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
 // FinalizeResponsesRequest normalizes the effective history and thinking mode
 // after channel parameter overrides, preserving unrelated raw JSON fields.
 func (a *Adaptor) FinalizeResponsesRequest(info *relaycommon.RelayInfo, body []byte) ([]byte, error) {
+	effort := ojson.GetBytesNoCopy(body, "reasoning.effort")
+	effortName := effort.String()
 	if info.GetChannelType() == constant.ChannelTypeDeepSeek && !info.ChannelSetting.PassThroughBodyEnabled {
-		if effort := gjson.GetBytes(body, "reasoning.effort"); effort.Type == gjson.String {
-			if normalized := canonicalEffort(effort.String()); normalized != effort.String() {
+		if effort.Type == ojson.String {
+			if normalized := canonicalEffort(effortName); normalized != effortName {
 				if updated, err := sjson.SetBytes(body, "reasoning.effort", normalized); err == nil {
 					body = updated
+					effortName = normalized
 					info.SetReasoningEffort(normalized)
 				}
 			}
@@ -38,24 +40,20 @@ func (a *Adaptor) FinalizeResponsesRequest(info *relaycommon.RelayInfo, body []b
 		(upstream.Port() == "" || upstream.Port() == "443")
 	// Channel overrides may replace both model and effort, so inspect only the
 	// final wire body rather than the earlier request or routing metadata.
-	modelName := strings.ToLower(gjson.GetBytes(body, "model").String())
+	modelName := strings.ToLower(ojson.GetBytesNoCopy(body, "model").String())
 	thinkingEnabled := strings.HasPrefix(modelName, "deepseek-v4-") || modelName == "deepseek-flash" || modelName == "deepseek-pro" || modelName == "deepseek-reasoner"
-	if effort := gjson.GetBytes(body, "reasoning.effort").String(); effort != "" {
-		thinkingEnabled = effort != "none"
+	if effortName != "" {
+		thinkingEnabled = effortName != "none"
 	}
 	if !official || !thinkingEnabled {
 		return body, nil
 	}
-	input := []byte(gjson.GetBytes(body, "input").Raw)
-	tools := gjson.GetBytes(body, "tools")
-	normalized, err := normalizeResponsesReasoningReplay(input, tools.IsArray() && len(tools.Array()) > 0)
-	if err != nil {
-		return nil, err
-	}
-	if bytes.Equal(input, normalized) {
+	field := ojson.GetBytesNoCopy(body, "input")
+	if !field.IsArray() {
 		return body, nil
 	}
-	return sjson.SetRawBytes(body, "input", normalized)
+	tools := ojson.GetBytesNoCopy(body, "tools")
+	return normalizeResponsesReasoningReplay(body, field, tools.IsArray() && tools.Get("0").Exists())
 }
 
 // DeepSeek's stateless Responses API requires plaintext reasoning before an
@@ -63,28 +61,25 @@ func (a *Adaptor) FinalizeResponsesRequest(info *relaycommon.RelayInfo, body []b
 // Reproduced against the official endpoint on 2026-10-28:
 // https://github.com/yetone/magpie/commit/f4cc7459ea0d5e39409e481d5d31db6d2bace64b
 // A space is a protocol placeholder, never reconstructed model reasoning.
-func normalizeResponsesReasoningReplay(input json.RawMessage, hasTools bool) (json.RawMessage, error) {
-	root := gjson.ParseBytes(input)
-	if !root.IsArray() {
-		return input, nil
-	}
-	// Keep raw slices into one string instead of copying every history item.
-	// GJSON is permissive; retain strict JSON validation before raw splicing.
-	if !gjson.ValidBytes(input) {
+func normalizeResponsesReasoningReplay(body []byte, input ojson.Result, hasTools bool) ([]byte, error) {
+	// Keep raw slices into the immutable wire body. Validate before splicing.
+	if !ojson.Valid(input.Raw) {
 		var invalid []json.RawMessage
-		return nil, common.Unmarshal(input, &invalid)
+		return nil, common.Unmarshal(body[input.Index:input.Index+len(input.Raw)], &invalid)
 	}
-	values := root.Array()
+	values := input.Array()
 	items := make([]string, len(values))
+	kinds := make([]string, len(values))
 	for i, value := range values {
 		if !value.IsObject() {
-			return input, nil
+			return body, nil
 		}
+		// The type may follow a multi-megabyte output. Find it only once.
 		kind := value.Get("type").String()
 		if kind == "function_call" || kind == "custom_tool_call" {
 			hasTools = true
 		}
-		items[i] = value.Raw
+		items[i], kinds[i] = value.Raw, kind
 	}
 	placeholder := `{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":" "}]}`
 	out := make([]string, 0, len(items))
@@ -93,11 +88,10 @@ func normalizeResponsesReasoningReplay(input json.RawMessage, hasTools bool) (js
 		start, firstReasoning := i, -1
 		hasCall, hasMessage := false, false
 		for i < len(items) {
-			item := gjson.Parse(items[i])
-			kind, role := item.Get("type").String(), item.Get("role").String()
+			item, kind := values[i], kinds[i]
 			if kind == "function_call" || kind == "custom_tool_call" {
 				hasCall = true
-			} else if (kind == "message" || kind == "") && role == "assistant" {
+			} else if (kind == "message" || kind == "") && item.Get("role").String() == "assistant" {
 				hasMessage = true
 			} else if kind == "reasoning" {
 				if firstReasoning < 0 {
@@ -105,7 +99,7 @@ func normalizeResponsesReasoningReplay(input json.RawMessage, hasTools bool) (js
 				}
 				content := item.Get("content")
 				// Leave invalid non-array content to normal upstream validation.
-				if content.IsArray() || content.Type == gjson.Null {
+				if content.IsArray() || content.Type == ojson.Null {
 					parts := content.Array()
 					hasText := false
 					for j, part := range parts {
@@ -114,7 +108,7 @@ func normalizeResponsesReasoningReplay(input json.RawMessage, hasTools bool) (js
 						}
 						hasText = true
 						text := part.Get("text")
-						if text.Type != gjson.Null && (text.Type != gjson.String || text.String() != "") {
+						if text.Type != ojson.Null && (text.Type != ojson.String || text.String() != "") {
 							continue
 						}
 						updated, err := sjson.Set(items[i], fmt.Sprintf("content.%d.text", j), " ")
@@ -146,7 +140,7 @@ func normalizeResponsesReasoningReplay(input json.RawMessage, hasTools bool) (js
 			i++
 		}
 		if start == i {
-			kind := gjson.Get(items[i], "type").String()
+			kind := kinds[i]
 			afterTool = kind == "function_call_output" || kind == "custom_tool_call_output"
 			out = append(out, items[i])
 			i++
@@ -171,15 +165,16 @@ func normalizeResponsesReasoningReplay(input json.RawMessage, hasTools bool) (js
 		afterTool = false
 	}
 	if !changed {
-		return input, nil
+		return body, nil
 	}
 	// All elements are validated raw JSON or generated by SJSON/common.Marshal.
 	// Splice them without decoding large tool outputs or changing number precision.
-	size := 2
+	size := len(body) - len(input.Raw) + 2
 	for _, item := range out {
 		size += len(item) + 1
 	}
 	result := make([]byte, 0, size)
+	result = append(result, body[:input.Index]...)
 	result = append(result, '[')
 	for i, item := range out {
 		if i > 0 {
@@ -188,5 +183,6 @@ func normalizeResponsesReasoningReplay(input json.RawMessage, hasTools bool) (js
 		result = append(result, item...)
 	}
 	result = append(result, ']')
+	result = append(result, body[input.Index+len(input.Raw):]...)
 	return result, nil
 }

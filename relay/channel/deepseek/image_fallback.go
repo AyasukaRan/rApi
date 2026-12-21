@@ -76,7 +76,7 @@ func retryRejectedChatBody(c *gin.Context, response *http.Response) []byte {
 	}
 	if contextMatch != nil || limitMatch != nil {
 		root := gjson.ParseBytes(body)
-		if !rectificationObject(root) || root.Get("max_completion_tokens").Exists() || root.Get("max_output_tokens").Exists() {
+		if !rectificationObject(root.Raw) || root.Get("max_completion_tokens").Exists() || root.Get("max_output_tokens").Exists() {
 			return nil
 		}
 		field := root.Get("max_tokens")

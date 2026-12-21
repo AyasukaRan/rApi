@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
@@ -25,7 +26,6 @@ import (
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
@@ -43,23 +43,23 @@ func completeJSONModePrompt(body []byte, responses bool) []byte {
 	if responses {
 		format, list, partType = "text.format", "input", "input_text"
 	}
-	if gjson.GetBytes(body, format+".type").String() != "json_object" || !gjson.ValidBytes(body) {
+	if ojson.GetBytesNoCopy(body, format+".type").String() != "json_object" || !ojson.ValidBytes(body) {
 		return body
 	}
-	root := gjson.ParseBytes(body)
-	if !rectificationObject(root) || !rectificationObject(root.Get(format)) || responses && !rectificationObject(root.Get("text")) {
+	root := ojson.GetBytesNoCopy(body, "@this")
+	if !rectificationObject(root.Raw) || !rectificationObject(root.Get(format).Raw) || responses && !rectificationObject(root.Get("text").Raw) {
 		return body
 	}
 	path, text := "", ""
 	messages := root.Get(list)
 	if responses {
-		if instructions := root.Get("instructions"); instructions.Type == gjson.String {
+		if instructions := root.Get("instructions"); instructions.Type == ojson.String {
 			if containsJSONKeyword(instructions.String()) {
 				return body
 			}
 			path, text = "instructions", instructions.String()
 		}
-		if messages.Type == gjson.String {
+		if messages.Type == ojson.String {
 			if containsJSONKeyword(messages.String()) {
 				return body
 			}
@@ -75,14 +75,14 @@ func completeJSONModePrompt(body []byte, responses bool) []byte {
 		if role != "system" && role != "user" && !(responses && role == "developer") {
 			continue
 		}
-		if !rectificationObject(message) {
+		if !rectificationObject(message.Raw) {
 			return body
 		}
 		if kind := message.Get("type"); responses && kind.Exists() && kind.String() != "message" {
 			continue
 		}
 		content := message.Get("content")
-		if content.Type == gjson.String {
+		if content.Type == ojson.String {
 			if containsJSONKeyword(content.String()) {
 				return body
 			}
@@ -94,10 +94,10 @@ func completeJSONModePrompt(body []byte, responses bool) []byte {
 		}
 		for j, block := range content.Array() {
 			value := block.Get("text")
-			if block.Get("type").String() != partType || value.Type != gjson.String {
+			if block.Get("type").String() != partType || value.Type != ojson.String {
 				continue
 			}
-			if !rectificationObject(block) || containsJSONKeyword(value.String()) {
+			if !rectificationObject(block.Raw) || containsJSONKeyword(value.String()) {
 				return body
 			}
 			path, text = fmt.Sprintf("%s.%d.content.%d.text", list, i, j), value.String()
