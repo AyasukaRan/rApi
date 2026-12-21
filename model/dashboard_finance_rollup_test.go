@@ -102,7 +102,8 @@ func TestDashboardFinanceRollup(t *testing.T) {
 			assert.Equal(t, beforeUpgrade.Revision, afterUpgrade.Revision)
 			assert.Equal(t, beforeUpgrade.LastID, afterUpgrade.LastID)
 			assert.Empty(t, afterUpgrade.LedgerPayload)
-			assert.False(t, dashboardLedgerHourReady(afterUpgrade))
+			upgradedLedger, valid := decodeDashboardLedgerHour(afterUpgrade)
+			assert.False(t, valid && upgradedLedger.Complete)
 			names, err := dashboardFinanceTriggers()
 			require.NoError(t, err)
 			require.Len(t, names, 2)
@@ -265,7 +266,8 @@ func TestDashboardFinanceRollup(t *testing.T) {
 				require.ErrorIs(t, work.Err(), context.Canceled)
 				var published DashboardFinanceHour
 				require.NoError(t, db.First(&published, "hour = ?", last).Error)
-				assert.True(t, dashboardLedgerHourReady(published))
+				ledger, valid := decodeDashboardLedgerHour(published)
+				assert.True(t, valid && ledger.Complete)
 			})
 			t.Run("model-log-stat", func(t *testing.T) { testModelLogLedgerStat(t, db) })
 		})
@@ -283,7 +285,7 @@ func testModelLogLedgerStat(t *testing.T, db *gorm.DB) {
 		{Id: 60004, CreatedAt: day + 11, Type: LogTypeConsume, Quota: 500, TokenName: "模型测试", Content: "模型测试"},
 		{Id: 60005, CreatedAt: day + 12, Type: LogTypeTestConsume, Quota: 800},
 		{Id: 60006, CreatedAt: day + 13, Type: LogTypeError},
-		{Id: 60007, CreatedAt: day + 14, Type: LogTypeError},
+		{Id: 60007, CreatedAt: day + 14, Type: LogTypeError, RequestId: "failure-without-trace-store"},
 		{Id: 60008, CreatedAt: day + 3600, Type: LogTypeConsume, Quota: 50, Other: actual, TokenId: 10, TokenName: "模型测试", Content: "模型测试"},
 		{Id: 60009, CreatedAt: day + 3601, Type: LogTypeConsume, Quota: 900},
 	}
@@ -312,6 +314,22 @@ func testModelLogLedgerStat(t *testing.T, db *gorm.DB) {
 	require.NoError(t, refreshDashboardFinanceHour(t.Context(), day))
 	require.NoError(t, refreshDashboardFinanceHour(t.Context(), day+3600))
 	verify(150, 3, 20, 32, 98, 2, 0)
+
+	// This dedicated log database has no trace table. An unbilled failure
+	// must not make a spending report depend on a retry chain or trace body.
+	full := LogFilter{Source: LogSourceUsage, Category: "model", StartTimestamp: day, EndTimestamp: day + 3599}
+	checkFullHour := func(quota int, free int64, cost float64) {
+		t.Helper()
+		report, err := SumUsedQuota(t.Context(), full, nil, true)
+		require.NoError(t, err)
+		require.NotNil(t, report.Finance)
+		assert.Nil(t, report.LiveTotal)
+		assert.Equal(t, quota, report.Quota)
+		assert.Equal(t, free, report.Finance.FreeQuota)
+		assert.InDelta(t, cost, report.Finance.CostQuota, 1e-8)
+	}
+	require.NoError(t, refreshDashboardFinanceHour(t.Context(), day))
+	checkFullHour(110, 20, 25)
 	tail := []Log{
 		{Id: 60010, CreatedAt: day + 15, Type: LogTypeConsume, Quota: 12, Other: `{"free_quota":5}`},
 		{Id: 60011, CreatedAt: day + 2, Type: LogTypeConsume, Quota: 80},
@@ -319,10 +337,12 @@ func testModelLogLedgerStat(t *testing.T, db *gorm.DB) {
 	}
 	require.NoError(t, db.Create(&tail).Error)
 	verify(162, 4, 25, 32, 98, 2, 1)
+	checkFullHour(202, 25, 25)
 	// The late ID is below the cached watermark. Recomputing only its
 	// affected hour must still include both it and the unprojected tail.
 	require.NoError(t, db.Create(&Log{Id: 60002, CreatedAt: day + 18, Type: LogTypeConsume, Quota: 50, Other: actual}).Error)
 	verify(212, 5, 25, 39, 141, 3, 1)
+	checkFullHour(252, 25, 32)
 	require.NoError(t, refreshDashboardFinanceHour(t.Context(), day))
 	verify(212, 5, 25, 39, 141, 3, 1)
 	filtered := f
@@ -336,8 +356,10 @@ func testModelLogLedgerStat(t *testing.T, db *gorm.DB) {
 	assert.Zero(t, personal.Quota)
 	require.NoError(t, db.Model(&Log{}).Where("id = ?", 60003).Update("other", "{}").Error)
 	verify(212, 5, 5, 14, 86, 2, 2)
+	checkFullHour(252, 5, 7)
 	require.NoError(t, db.Delete(&Log{}, 60002).Error)
 	verify(162, 4, 5, 7, 43, 1, 2)
+	checkFullHour(202, 5, 0)
 	f.Live = false
 	stat, err := SumUsedQuota(t.Context(), f, nil, true)
 	require.NoError(t, err)

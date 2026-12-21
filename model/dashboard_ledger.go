@@ -103,10 +103,6 @@ func decodeDashboardLedgerHour(row DashboardFinanceHour) (dashboardLedgerHour, b
 	}
 	return value, true
 }
-func dashboardLedgerHourReady(row DashboardFinanceHour) bool {
-	value, ok := decodeDashboardLedgerHour(row)
-	return ok && value.Complete
-}
 func dashboardLedgerCells(hour dashboardLedgerHour) map[dashboardLedgerKey]map[int]dashboardLedgerUsage {
 	cells := make(map[dashboardLedgerKey]map[int]dashboardLedgerUsage, len(hour.Cells))
 	for _, cell := range hour.Cells {

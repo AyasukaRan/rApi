@@ -73,27 +73,12 @@ func (f LogFilter) withRetries(ctx context.Context, ownUserID int) (LogFilter, e
 	if len(failures) == 0 {
 		return f, nil
 	}
-	requests := make(map[logRetryRequest][]*Log)
 	requestIDs := make([]string, 0, len(failures))
 	for _, row := range failures {
 		requestIDs = append(requestIDs, row.RequestId)
 	}
 	slices.Sort(requestIDs)
 	requestIDs = slices.Compact(requestIDs)
-	for batch := range slices.Chunk(requestIDs, 300) {
-		var rows []*Log
-		q := LOG_DB.WithContext(ctx).Model(&Log{}).Select(logRetryColumns).Where("request_id IN ? AND type IN ? AND created_at <= ?", batch, []int{LogTypeConsume, LogTypeError}, end)
-		if ownUserID != 0 {
-			q = q.Where("user_id = ?", ownUserID)
-		}
-		if err := q.Find(&rows).Error; err != nil {
-			return f, err
-		}
-		for _, row := range rows {
-			key := logRetryRequest{row.UserId, row.RequestId}
-			requests[key] = append(requests[key], row)
-		}
-	}
 	// Request traces are fetched only for failed requests and their short explicit-session windows.
 	traceByRequest := make(map[logRetryRequest]*RequestTrace)
 	for batch := range slices.Chunk(requestIDs, 300) {
@@ -149,12 +134,12 @@ func (f LogFilter) withRetries(ctx context.Context, ownUserID int) (LogFilter, e
 		sessionTraces[session] = traces
 		for _, trace := range traces {
 			traceCounts[logRetryRequest{trace.ConversationUserId, trace.RequestId}]++
-			if _, exists := requests[logRetryRequest{trace.ConversationUserId, trace.RequestId}]; !exists {
-				requestIDs = append(requestIDs, trace.RequestId)
-			}
+			requestIDs = append(requestIDs, trace.RequestId)
 		}
 	}
-	// Only request metadata for potential successors, never all successful payloads.
+	// Resolve the union once, after discovering possible successors. Fetch
+	// every row for each ID, including ambiguous and same-second attempts.
+	requests := make(map[logRetryRequest][]*Log)
 	slices.Sort(requestIDs)
 	requestIDs = slices.Compact(requestIDs)
 	for batch := range slices.Chunk(requestIDs, 300) {
@@ -168,6 +153,7 @@ func (f LogFilter) withRetries(ctx context.Context, ownUserID int) (LogFilter, e
 		}
 		for _, row := range rows {
 			key := logRetryRequest{row.UserId, row.RequestId}
+			// Case-insensitive SQL collations can return a row in two batches.
 			if !slices.ContainsFunc(requests[key], func(existing *Log) bool { return existing.Id == row.Id }) {
 				requests[key] = append(requests[key], row)
 			}
@@ -268,11 +254,11 @@ func (f LogFilter) withRetries(ctx context.Context, ownUserID int) (LogFilter, e
 			continue
 		}
 		original := traceByRequest[key]
-		if original == nil {
+		if original == nil || !strings.HasPrefix(original.ConversationKey, "c_") {
 			continue
 		}
 		identity := logRetryBodyIdentity(original)
-		if identity == "" || !strings.HasPrefix(original.ConversationKey, "c_") {
+		if identity == "" {
 			continue
 		}
 		var candidate *RequestTrace
@@ -384,8 +370,11 @@ func compareRetryLogs(a, b *Log) int {
 }
 
 func logRetryTraceQuery(ctx context.Context) *gorm.DB {
-	// A complete inline request is at most 4KiB; large payloads use a compact manifest.
-	return LOG_DB.WithContext(ctx).Model(&RequestTrace{}).Select("trace_id, request_id, created_at, conversation_key, conversation_user_id, method, url, truncated, body_encoding, body_size, CASE WHEN body_encoding = 'chunks_v1' OR length(body) <= 4096 THEN body ELSE '' END AS body").Where("direction = ?", TraceDirectionClientRequest)
+	// Keep every row for ambiguity detection, but load bodies and chunk
+	// manifests only for explicit sessions eligible for client retries.
+	const columns = "trace_id, request_id, created_at, conversation_key, conversation_user_id, method, url, truncated, body_encoding, body_size"
+	const body = "CASE WHEN substr(conversation_key, 1, 2) = 'c_' AND (body_encoding = 'chunks_v1' OR length(body) <= 4096) THEN body ELSE '' END AS body"
+	return LOG_DB.WithContext(ctx).Model(&RequestTrace{}).Select(columns+", "+body).Where("direction = ?", TraceDirectionClientRequest)
 }
 
 func logRetryBodyIdentity(trace *RequestTrace) string {

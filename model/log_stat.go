@@ -57,7 +57,14 @@ type logLedgerWindow struct {
 	lastID                             int
 }
 
-var logLedgerTotals = hot.NewHotCache[logLedgerWindow, dashboardLedgerUsage](hot.LRU, 192).WithTTL(15 * time.Minute).Build()
+// Keep room for a month of full hours and the changing edges of live views.
+// Each entry contains a numeric aggregate, never the underlying log rows.
+var logLedgerTotals = hot.NewHotCache[logLedgerWindow, dashboardLedgerUsage](hot.LRU, 1024).WithTTL(2 * time.Hour).Build()
+
+func (row DashboardFinanceHour) logWindow(source string, start, end int64) logLedgerWindow {
+	return logLedgerWindow{db: LOG_DB, source: source, hour: row.Hour, revision: row.Revision,
+		logCount: row.LogCount, lastID: row.LastID, from: max(row.Hour, start), to: min(row.Hour+3599, end)}
+}
 
 // Return just the published prefix. Never cache the unprojected tail or
 // provider bill overlays: either may change while this revision stays valid.
@@ -71,7 +78,14 @@ func (w logLedgerWindow) published(tx *gorm.DB) (dashboardLedgerUsage, error) {
 		return dashboardLedgerUsage{}, err
 	}
 	ledger, ok := decodeDashboardLedgerHour(row)
-	if !ok || !ledger.Complete || row.Revision != w.revision || ledger.LogCount != w.logCount || ledger.LastID != w.lastID {
+	if !ok || row.Revision != w.revision {
+		return dashboardLedgerUsage{}, errDashboardConsumedPending
+	}
+	return w.cachePublishedTotal(ledger)
+}
+
+func (w logLedgerWindow) cachePublishedTotal(ledger dashboardLedgerHour) (dashboardLedgerUsage, error) {
+	if !ledger.Complete || ledger.Source != w.source || ledger.LogCount != w.logCount || ledger.LastID != w.lastID {
 		return dashboardLedgerUsage{}, errDashboardConsumedPending
 	}
 	var usage dashboardLedgerUsage
@@ -162,8 +176,7 @@ func (f LogFilter) ledgerStat(ctx context.Context) (Stat, error) {
 		}
 		source := dashboardLedgerSource()
 		for _, row := range hours {
-			key := logLedgerWindow{db: LOG_DB, source: source, hour: row.Hour, revision: row.Revision, logCount: row.LogCount, lastID: row.LastID,
-				from: max(row.Hour, f.StartTimestamp), to: min(row.Hour+3599, f.EndTimestamp)}
+			key := row.logWindow(source, f.StartTimestamp, f.EndTimestamp)
 			diff := row.SourceCount - row.LogCount
 			var part dashboardLedgerUsage
 			err = errDashboardConsumedPending

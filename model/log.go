@@ -1362,10 +1362,17 @@ func SumUsedQuota(ctx context.Context, filter LogFilter, userID *int, includeFin
 	if userID != nil {
 		owner = *userID
 	}
-	var err error
-	filter, err = filter.withRetries(ctx, owner)
-	if err != nil {
-		return stat, err
+	useLedger := includeFinance && userID == nil && filter.allModelLogs() && DashboardFinanceRollupEnabled() &&
+		filter.EndTimestamp > 0 && filter.EndTimestamp <= math.MaxInt64-3599 && filter.EndTimestamp-filter.StartTimestamp <= 31*86400
+	// Retry grouping hides only unpaid failures. It is needed for visible row
+	// counts and request filters, but never for an unfiltered ledger total.
+	// Apply settled provider bills, including paid failures, below as usual.
+	if !useLedger || filter.Live {
+		var err error
+		filter, err = filter.withRetries(ctx, owner)
+		if err != nil {
+			return stat, err
+		}
 	}
 	consumeTypes := []int{LogTypeConsume}
 	if filter.Source == LogSourceTest {
@@ -1380,8 +1387,7 @@ func SumUsedQuota(ctx context.Context, filter LogFilter, userID *int, includeFin
 		return stat, err
 	}
 	if includeFinance && filter.Source != LogSourceTest {
-		if userID == nil && filter.allModelLogs() && DashboardFinanceRollupEnabled() &&
-			filter.EndTimestamp > 0 && filter.EndTimestamp <= math.MaxInt64-3599 && filter.EndTimestamp-filter.StartTimestamp <= 31*86400 {
+		if useLedger {
 			stat, err = filter.ledgerStat(ctx)
 			if errors.Is(err, errDashboardLedgerLimit) {
 				stat, err = logFinanceStat(tx)

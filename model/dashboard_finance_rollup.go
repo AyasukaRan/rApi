@@ -262,19 +262,26 @@ func refreshDashboardFinanceHour(ctx context.Context, hour int64) (err error) {
 			return publishEmptyDashboardLedgerHour(ctx, hour)
 		}
 		state := rows[0]
-		if state.complete() && dashboardLedgerHourReady(state.DashboardFinanceHour) {
-			ledger, _ := decodeDashboardLedgerHour(state.DashboardFinanceHour)
+		ledger, ledgerOK := decodeDashboardLedgerHour(state.DashboardFinanceHour)
+		if state.complete() {
+			if !ledgerOK || !ledger.Complete {
+				return refreshDashboardLedgerOnly(ctx, state)
+			}
 			ledger.ComputedAt = time.Now().UnixMilli()
 			raw, err := common.Marshal(ledger)
 			if err != nil {
 				return err
 			}
-			return db.Model(&DashboardFinanceHour{}).Where("hour = ? AND revision = ?", hour, state.Revision).Update("ledger_payload", raw).Error
+			update := db.Model(&DashboardFinanceHour{}).Where("hour = ? AND revision = ?", hour, state.Revision).Update("ledger_payload", raw)
+			if update.Error == nil && update.RowsAffected == 1 {
+				// The historical sweep has already read and decoded this hour.
+				// Warming is optional. Reads still check the source count and
+				// fall back to the original rows for an invalid snapshot.
+				window := state.logWindow(ledger.Source, hour, hour+3599)
+				_, _ = window.cachePublishedTotal(ledger)
+			}
+			return update.Error
 		}
-		if state.complete() {
-			return refreshDashboardLedgerOnly(ctx, state)
-		}
-		ledger, ledgerOK := decodeDashboardLedgerHour(state.DashboardFinanceHour)
 		if !ledgerOK || ledger.LastID != state.LastID || ledger.LogCount != state.LogCount {
 			state.LastID, state.LogCount, state.Payload = 0, 0, nil
 			ledger = dashboardLedgerHour{}

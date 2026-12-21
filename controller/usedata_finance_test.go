@@ -364,6 +364,12 @@ func TestSub2APIBillFinanceDatabaseMatrix(t *testing.T) {
 				wantPaid.CostQuota += 2
 				wantPaid.ProfitQuota -= 2
 				assert.Equal(t, &wantPaid, stat.Finance)
+				modelFilter := filter
+				modelFilter.Category = "model"
+				report, err := model.SumUsedQuota(t.Context(), modelFilter, nil, true)
+				require.NoError(t, err)
+				assert.Equal(t, stat.Quota, report.Quota)
+				assert.Equal(t, &wantPaid, report.Finance, "the ledger still applies the cost of a paid failure")
 				successFilter := filter
 				successFilter.Type = model.LogTypeConsume
 				successStat, err := model.SumUsedQuota(t.Context(), successFilter, nil, true)

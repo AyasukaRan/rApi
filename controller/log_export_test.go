@@ -1033,7 +1033,7 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			})
 
 			t.Run("retry grouping rejects uncertain client matches", func(t *testing.T) {
-				for index, reason := range []string{"different body", "different token", "different model", "different path", "different method", "missing session", "truncated", "incomplete body", "too late", "overlap", "unknown duration", "billed error", "partial consume", "independent success", "intervening request"} {
+				for index, reason := range []string{"different body", "different token", "different model", "different path", "different method", "missing session", "truncated", "incomplete body", "too late", "overlap", "unknown duration", "billed error", "partial consume", "independent success", "intervening request", "ambiguous session"} {
 					t.Run(reason, func(t *testing.T) {
 						owner := 1780 + index
 						name := fmt.Sprintf("retry-guard-%d", index)
@@ -1079,6 +1079,13 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 						require.NoError(t, model.LOG_DB.Create(&first).Error)
 						require.NoError(t, model.LOG_DB.Create(&next).Error)
 						require.NoError(t, model.SaveRequestTraces([]*model.RequestTrace{&original, &candidate}))
+						if reason == "ambiguous session" {
+							// Duplicate request IDs remain ambiguous even if just one
+							// of the two traces has an explicit conversation key.
+							other := original
+							other.Id, other.TraceId, other.ConversationKey = 0, first.RequestId+"-second", "implicit"
+							require.NoError(t, model.SaveRequestTraces([]*model.RequestTrace{&other}))
+						}
 						want := int64(2)
 						if reason == "intervening request" {
 							barrier := next
