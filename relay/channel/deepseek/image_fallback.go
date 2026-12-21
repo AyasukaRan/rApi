@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
@@ -126,74 +126,108 @@ func retryRejectedChatBody(c *gin.Context, response *http.Response) []byte {
 		maxImageBytes = constant.MaxFileDownloadMB << 20
 	}
 	const maxTotalImageBytes = 64 << 20
-	converted := make(map[string]string)
+	type inlineImage struct {
+		data []byte
+		size int
+	}
+	converted := make(map[string]inlineImage)
 	total := 0
-	for messageIndex, message := range gjson.GetBytes(body, "messages").Array() {
-		for contentIndex, part := range message.Get("content").Array() {
-			if part.Get("type").String() != "image_url" {
-				continue
-			}
-			imageURL := part.Get("image_url.url").String()
-			if strings.HasPrefix(imageURL, "data:") {
-				if _, encoded, ok := strings.Cut(imageURL, ";base64,"); ok {
-					size := base64.RawStdEncoding.DecodedLen(len(strings.TrimRight(encoded, "=")))
-					total += size
-					if size > maxImageBytes || total > maxTotalImageBytes {
-						return nil
-					}
-				}
-				continue
-			}
-			parsed, err := url.Parse(imageURL)
-			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-				continue
-			}
-			dataURL, exists := converted[imageURL]
-			if !exists {
-				if service.ValidateSSRFProtectedFetchURLWithContext(ctx, imageURL) != nil || ctx.Err() != nil {
+	// Use the exact rejected request. Hooks may have changed its images.
+	// Decode references only on this rejection, never on the success path.
+	var changes []messageChange
+	sizeAfter := int64(len(body))
+	for _, image := range rejectedChatImages(body) {
+		imageURL := image.Str
+		if strings.HasPrefix(imageURL, "data:") {
+			if _, encoded, ok := strings.Cut(imageURL, ";base64,"); ok {
+				size := base64.RawStdEncoding.DecodedLen(len(strings.TrimRight(encoded, "=")))
+				total += size
+				if size > maxImageBytes || total > maxTotalImageBytes {
 					return nil
 				}
-				request, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
-				if err != nil {
-					return nil
-				}
-				imageResponse, err := service.GetSSRFProtectedHTTPClient().Do(request)
-				if err != nil {
-					return nil
-				}
-				if imageResponse.StatusCode != http.StatusOK || imageResponse.ContentLength > int64(maxImageBytes) {
-					_ = imageResponse.Body.Close()
-					return nil
-				}
-				image, err := io.ReadAll(io.LimitReader(imageResponse.Body, int64(min(maxImageBytes, maxTotalImageBytes-total))+1))
-				_ = imageResponse.Body.Close()
-				if err != nil || len(image) > maxImageBytes || len(image) > maxTotalImageBytes-total {
-					return nil
-				}
-				mime := http.DetectContentType(image)
-				switch mime {
-				case "image/jpeg", "image/png", "image/gif", "image/webp":
-				default:
-					return nil
-				}
-				dataURL = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(image)
-				converted[imageURL] = dataURL
 			}
-			_, encoded, _ := strings.Cut(dataURL, ",")
-			total += base64.RawStdEncoding.DecodedLen(len(strings.TrimRight(encoded, "=")))
-			if total > maxTotalImageBytes || ctx.Err() != nil {
-				return nil
-			}
-			// Patch the final outbound JSON, preserving tools, explicit zeroes,
-			// large numeric values and channel parameter overrides verbatim.
-			body, err = sjson.SetBytes(body, fmt.Sprintf("messages.%d.content.%d.image_url.url", messageIndex, contentIndex), dataURL)
-			if err != nil || int64(len(body)) > maxBodyBytes {
-				return nil
-			}
+			continue
 		}
+		parsed, err := url.Parse(imageURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			continue
+		}
+		replacement, exists := converted[imageURL]
+		if !exists {
+			if service.ValidateSSRFProtectedFetchURLWithContext(ctx, imageURL) != nil || ctx.Err() != nil {
+				return nil
+			}
+			request, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
+			if err != nil {
+				return nil
+			}
+			imageResponse, err := service.GetSSRFProtectedHTTPClient().Do(request)
+			if err != nil {
+				return nil
+			}
+			if imageResponse.StatusCode != http.StatusOK || imageResponse.ContentLength > int64(maxImageBytes) {
+				_ = imageResponse.Body.Close()
+				return nil
+			}
+			image, err := io.ReadAll(io.LimitReader(imageResponse.Body, int64(min(maxImageBytes, maxTotalImageBytes-total))+1))
+			_ = imageResponse.Body.Close()
+			if err != nil || len(image) > maxImageBytes || len(image) > maxTotalImageBytes-total {
+				return nil
+			}
+			mime := http.DetectContentType(image)
+			switch mime {
+			case "image/jpeg", "image/png", "image/gif", "image/webp":
+			default:
+				return nil
+			}
+			dataURL := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(image)
+			replacement.size = len(image)
+			replacement.data, err = common.Marshal(dataURL)
+			if err != nil {
+				return nil
+			}
+			converted[imageURL] = replacement
+		}
+		// Count each occurrence even when a repeated URL shares the same
+		// download and encoded value.
+		total += replacement.size
+		if total > maxTotalImageBytes || ctx.Err() != nil {
+			return nil
+		}
+		sizeAfter += int64(len(replacement.data)) - int64(len(image.Raw))
+		if sizeAfter > maxBodyBytes {
+			return nil
+		}
+		changes = append(changes, messageChange{image, replacement.data})
 	}
 	if len(converted) == 0 || ctx.Err() != nil {
 		return nil
 	}
-	return body
+	return applyMessageChanges(body, changes)
+}
+
+func rejectedChatImages(body []byte) []ojson.Result {
+	var images []ojson.Result
+	messages := ojson.GetBytesNoCopy(body, "messages")
+	if !messages.IsArray() {
+		return nil
+	}
+	for message := range messages.Values() {
+		if !message.Get("content.0").Exists() {
+			continue
+		}
+		content := message.Get("content")
+		if !content.IsArray() {
+			continue
+		}
+		for part := range content.Values() {
+			if part.Get("type").Str != "image_url" {
+				continue
+			}
+			if image := part.Get("image_url.url"); image.Type == ojson.String {
+				images = append(images, image)
+			}
+		}
+	}
+	return images
 }

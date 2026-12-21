@@ -26,6 +26,7 @@ import (
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/deepseek"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -842,6 +843,33 @@ func testChannelModelAttempt(ctx context.Context, channel *model.Channel, testUs
 			newAPIError: types.NewError(err, types.ErrorCodeConvertRequestFailed),
 		}
 	}
+	finalized := false
+	var messageFormat types.RelayFormat
+	if info.GetChannelType() == constant.ChannelTypeDeepSeek && !info.ChannelSetting.PassThroughBodyEnabled {
+		switch r := convertedRequest.(type) {
+		case *dto.GeneralOpenAIRequest:
+			if info.RelayMode == relayconstant.RelayModeChatCompletions {
+				messageFormat = types.RelayFormatOpenAI
+				if len(info.ParamOverride) == 0 {
+					finalized = deepseek.RectifyChatMessages(c, info, r)
+				}
+			}
+		case *dto.ClaudeRequest:
+			messageFormat = types.RelayFormatClaude
+			if len(info.ParamOverride) == 0 {
+				finalized = deepseek.RectifyClaudeMessages(c, info, r)
+			}
+		}
+	}
+	if f, ok := adaptor.(relaychannel.ResponsesObjectFinalizer); ok && len(info.ParamOverride) == 0 {
+		if req, ok := convertedRequest.(dto.OpenAIResponsesRequest); ok {
+			convertedRequest, err = f.FinalizeResponsesObject(c, info, req)
+			if err != nil {
+				return testResult{context: c, localErr: err, newAPIError: types.NewError(err, types.ErrorCodeConvertRequestFailed)}
+			}
+			finalized = true
+		}
+	}
 	jsonData, err := common.Marshal(convertedRequest)
 	if err != nil {
 		return testResult{
@@ -860,6 +888,7 @@ func testChannelModelAttempt(ctx context.Context, channel *model.Channel, testUs
 	//	}
 	//}
 
+	beforeOverride := jsonData
 	if len(info.ParamOverride) > 0 {
 		jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
 		if err != nil {
@@ -878,8 +907,11 @@ func testChannelModelAttempt(ctx context.Context, channel *model.Channel, testUs
 		}
 	}
 
+	if messageFormat != "" && !finalized {
+		jsonData = deepseek.RectifyPatchedMessages(c, info, convertedRequest, beforeOverride, jsonData, messageFormat)
+	}
 	if info.RelayMode == relayconstant.RelayModeResponses || info.RelayMode == relayconstant.RelayModeResponsesCompact {
-		if finalizer, ok := adaptor.(relaychannel.ResponsesRequestFinalizer); ok {
+		if finalizer, ok := adaptor.(relaychannel.ResponsesRequestFinalizer); ok && !finalized {
 			jsonData, err = finalizer.FinalizeResponsesRequest(c, info, jsonData)
 			if err != nil {
 				return testResult{

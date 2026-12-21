@@ -26,92 +26,9 @@ import (
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/sjson"
 )
 
 type Adaptor struct {
-}
-
-// CompleteJSONModePrompt runs after outbound overrides, outside raw passthrough.
-// DeepSeek requires the explicit JSON output intent to appear in message text.
-func CompleteJSONModePrompt(body []byte) []byte {
-	return completeJSONModePrompt(body, false)
-}
-
-func completeJSONModePrompt(body []byte, responses bool) []byte {
-	format, list, partType := "response_format", "messages", "text"
-	if responses {
-		format, list, partType = "text.format", "input", "input_text"
-	}
-	if ojson.GetBytesNoCopy(body, format+".type").String() != "json_object" || !ojson.ValidBytes(body) {
-		return body
-	}
-	root := ojson.GetBytesNoCopy(body, "@this")
-	if !rectificationObject(root.Raw) || !rectificationObject(root.Get(format).Raw) || responses && !rectificationObject(root.Get("text").Raw) {
-		return body
-	}
-	path, text := "", ""
-	messages := root.Get(list)
-	if responses {
-		if instructions := root.Get("instructions"); instructions.Type == ojson.String {
-			if containsJSONKeyword(instructions.String()) {
-				return body
-			}
-			path, text = "instructions", instructions.String()
-		}
-		if messages.Type == ojson.String {
-			if containsJSONKeyword(messages.String()) {
-				return body
-			}
-			path, text = list, messages.String()
-		} else if !messages.IsArray() {
-			return body
-		}
-	} else if !messages.IsArray() {
-		return body
-	}
-	for i, message := range messages.Array() {
-		role := message.Get("role").String()
-		if role != "system" && role != "user" && !(responses && role == "developer") {
-			continue
-		}
-		if !rectificationObject(message.Raw) {
-			return body
-		}
-		if kind := message.Get("type"); responses && kind.Exists() && kind.String() != "message" {
-			continue
-		}
-		content := message.Get("content")
-		if content.Type == ojson.String {
-			if containsJSONKeyword(content.String()) {
-				return body
-			}
-			path, text = fmt.Sprintf("%s.%d.content", list, i), content.String()
-			continue
-		}
-		if !content.IsArray() {
-			continue
-		}
-		for j, block := range content.Array() {
-			value := block.Get("text")
-			if block.Get("type").String() != partType || value.Type != ojson.String {
-				continue
-			}
-			if !rectificationObject(block.Raw) || containsJSONKeyword(value.String()) {
-				return body
-			}
-			path, text = fmt.Sprintf("%s.%d.content.%d.text", list, i, j), value.String()
-		}
-	}
-	if path == "" {
-		return body
-	}
-	// Append to the latest existing text so the cached prompt prefix stays intact.
-	updated, err := sjson.SetBytes(body, path, text+"\n\nRespond with a JSON object.")
-	if err != nil {
-		return body
-	}
-	return updated
 }
 
 func canonicalEffort(value string) string {
@@ -162,9 +79,14 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 		return nil, err
 	}
 	if req.Tools != nil && (req.Model == "deepseek-flash" || stableToolSchemasEnabled(info)) {
-		tools, err := common.Marshal(req.Tools)
-		if err != nil {
-			return nil, err
+		// ClaudeRequest retains native tool declarations as raw JSON.
+		// Converted requests can still supply a typed list instead.
+		tools, raw := req.Tools.(common.RawMessage)
+		if !raw {
+			tools, err = common.Marshal(req.Tools)
+			if err != nil {
+				return nil, err
+			}
 		}
 		tools, err = normalizeWebTools(req.Model, tools, true)
 		if err != nil {
@@ -199,6 +121,11 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
+	// RelayFormat still describes the client when Messages is converted
+	// to Responses. Select the endpoint by the effective upstream mode.
+	if info.RelayMode == constant.RelayModeResponses {
+		return fmt.Sprintf("%s/responses", info.ChannelBaseUrl), nil
+	}
 	fimBaseUrl := info.ChannelBaseUrl
 	switch info.RelayFormat {
 	case types.RelayFormatClaude:
@@ -210,8 +137,6 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		switch info.RelayMode {
 		case constant.RelayModeCompletions:
 			return fmt.Sprintf("%s/completions", fimBaseUrl), nil
-		case constant.RelayModeResponses:
-			return fmt.Sprintf("%s/responses", info.ChannelBaseUrl), nil
 		case constant.RelayModeToolsSearch:
 			return fmt.Sprintf("%s/v1/tools/search", info.ChannelBaseUrl), nil
 		case constant.RelayModeToolsFetch:
@@ -260,7 +185,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
 	channel.SetupApiRequestHeader(info, c, req)
-	if info.RelayFormat == types.RelayFormatClaude {
+	if info.RelayFormat == types.RelayFormatClaude && info.RelayMode != constant.RelayModeResponses {
 		// File-backed images require this beta even though most other
 		// Anthropic headers are ignored by DeepSeek.
 		if beta := strings.Join(c.Request.Header.Values("anthropic-beta"), ","); beta != "" {
@@ -357,7 +282,7 @@ func completeDeepSeekThinkingHistory(info *relaycommon.RelayInfo, request *dto.G
 	if !hasTools {
 		for i := range request.Messages {
 			message := &request.Messages[i]
-			if message.Role == "assistant" && len(message.ParseToolCalls()) > 0 {
+			if message.Role == "assistant" && common.GetJsonType(message.ToolCalls) == "array" && ojson.GetBytesNoCopy(message.ToolCalls, "0").Exists() {
 				hasTools = true
 				break
 			}

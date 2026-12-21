@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
@@ -77,7 +78,34 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 	// A chat request takes the outbound plugins and the param override in
 	// chat form, before the conversion.
 	outboundApplied := false
-	if chatRequest, ok := request.(*dto.GeneralOpenAIRequest); ok {
+	if chatRequest, ok := request.(*dto.GeneralOpenAIRequest); ok && info.GetChannelType() == constant.ChannelTypeDeepSeek && len(info.ParamOverride) == 0 && !requestplugin.HasPlan(c) {
+		// Without an outbound hook there is no intermediate Chat wire body.
+		// Filter the Chat-only settings on a private object. The converted
+		// request still passes through the normal outbound field filter.
+		chat := *chatRequest
+		if !info.ChannelOtherSettings.AllowServiceTier {
+			chat.ServiceTier = nil
+		}
+		if !info.ChannelOtherSettings.AllowSafetyIdentifier {
+			chat.SafetyIdentifier = nil
+		}
+		if info.ChannelOtherSettings.DisableStore {
+			chat.Store = nil
+		}
+		if chat.StreamOptions != nil && !info.ChannelOtherSettings.AllowIncludeObfuscation && chat.StreamOptions.IncludeObfuscation {
+			if chat.StreamOptions.IncludeUsage {
+				chat.StreamOptions = &dto.StreamOptions{IncludeUsage: true}
+			} else {
+				chat.StreamOptions = nil
+			}
+		}
+		if !dto.IsQwenThinkingBudgetModel(chat.Model) {
+			chat.ThinkingBudget = nil
+		}
+		chat.ReasoningConversion = nil
+		request = &chat
+		outboundApplied = true
+	} else if ok {
 		chatJSON, err := common.Marshal(chatRequest)
 		if err != nil {
 			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
@@ -88,6 +116,7 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 
+		beforePlugins := chatJSON
 		chatJSON, apiErr := requestplugin.Outbound(c, info, chatJSON)
 		if apiErr != nil {
 			return nil, apiErr
@@ -101,7 +130,12 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 		outboundApplied = true
 
 		var overriddenChatReq dto.GeneralOpenAIRequest
-		if err := common.Unmarshal(chatJSON, &overriddenChatReq); err != nil {
+		if info.GetChannelType() == constant.ChannelTypeDeepSeek {
+			overriddenChatReq, err = effectiveDeepSeekChat(chatRequest, beforePlugins, chatJSON)
+		} else {
+			err = common.Unmarshal(chatJSON, &overriddenChatReq)
+		}
+		if err != nil {
 			return nil, types.NewError(err, types.ErrorCodeChannelParamOverrideInvalid, types.ErrOptionWithSkipRetry())
 		}
 		request = &overriddenChatReq
@@ -118,6 +152,29 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 	return relayResponsesRequest(c, info, adaptor, responsesReq, outboundApplied)
 }
 
+// A channel may change headers, options or the model without replacing
+// history. Only decode a new Messages slice when the effective array changed.
+func effectiveDeepSeekChat(request *dto.GeneralOpenAIRequest, before, after []byte) (dto.GeneralOpenAIRequest, error) {
+	type chatFields dto.GeneralOpenAIRequest
+	var patched struct {
+		chatFields
+		Messages common.RawMessage `json:"messages"`
+	}
+	if err := common.UnmarshalNoCopy(after, &patched); err != nil {
+		return dto.GeneralOpenAIRequest{}, err
+	}
+	result := dto.GeneralOpenAIRequest(patched.chatFields)
+	if len(patched.Messages) == 0 {
+		return result, nil
+	}
+	if string(patched.Messages) == ojson.GetBytesNoCopy(before, "messages").Raw {
+		result.Messages = request.Messages
+		return result, nil
+	}
+	err := common.UnmarshalNoCopy(patched.Messages, &result.Messages)
+	return result, err
+}
+
 func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, responsesReq *dto.OpenAIResponsesRequest, outboundApplied bool) (*dto.Usage, *types.NewAPIError) {
 	savedRelayMode := info.RelayMode
 	savedRequestURLPath := info.RequestURLPath
@@ -129,42 +186,8 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 	info.RelayMode = relayconstant.RelayModeResponses
 	info.RequestURLPath = "/v1/responses"
 
-	convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *responsesReq)
-	if err != nil {
-		return nil, newConvertRequestFailedError(c, info, err)
-	}
-	relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
-
-	jsonData, err := common.Marshal(convertedRequest)
-	if err != nil {
-		return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
-	}
-
-	jsonData, err = relaycommon.RemoveDisabledFields(jsonData, info.ChannelOtherSettings, info.ChannelSetting.PassThroughBodyEnabled)
-	if err != nil {
-		return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
-	}
-	if !outboundApplied {
-		var apiErr *types.NewAPIError
-		if jsonData, apiErr = requestplugin.Outbound(c, info, jsonData); apiErr != nil {
-			return nil, apiErr
-		}
-		if len(info.ParamOverride) > 0 {
-			jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
-			if err != nil {
-				return nil, newAPIErrorFromParamOverride(err)
-			}
-		}
-	}
-	if finalizer, ok := adaptor.(channel.ResponsesRequestFinalizer); ok {
-		jsonData, err = finalizer.FinalizeResponsesRequest(c, info, jsonData)
-		if err != nil {
-			return nil, newConvertRequestFailedError(c, info, err)
-		}
-	}
-
-	// Egress checks the exact body after channel normalization.
-	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
+	jsonData, apiErr := prepareResponsesJSON(c, info, adaptor, responsesReq, outboundApplied)
+	if apiErr != nil {
 		return nil, apiErr
 	}
 

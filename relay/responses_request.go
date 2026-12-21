@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -34,7 +35,7 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		)
 	}
 
-	request, err := common.DeepCopy(req)
+	request, err := copyResponsesAttempt(req, info.ChannelType == constant.ChannelTypeDeepSeek && info.ApiType == constant.APITypeDeepSeek)
 	if err != nil {
 		return nil, nil, nil, types.NewError(fmt.Errorf("failed to copy responses request: %w", err), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
@@ -62,44 +63,86 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		return adaptor, body, io.NopCloser(body), nil
 	}
 
-	convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *request)
-	if err != nil {
-		return nil, nil, nil, newConvertRequestFailedError(c, info, err)
-	}
-	relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
-	jsonData, err := common.Marshal(convertedRequest)
-	if err != nil {
-		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
-	}
-	jsonData, err = relaycommon.RemoveDisabledFields(jsonData, info.ChannelOtherSettings, info.ChannelSetting.PassThroughBodyEnabled)
-	if err != nil {
-		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
-	}
-	jsonData, apiErr := requestplugin.Outbound(c, info, jsonData)
+	jsonData, apiErr := prepareResponsesJSON(c, info, adaptor, request, false)
 	if apiErr != nil {
 		return nil, nil, nil, apiErr
 	}
-	if len(info.ParamOverride) > 0 {
-		jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
-		if err != nil {
-			return nil, nil, nil, newAPIErrorFromParamOverride(err)
-		}
-	}
-	if finalizer, ok := adaptor.(relaychannel.ResponsesRequestFinalizer); ok {
-		jsonData, err = finalizer.FinalizeResponsesRequest(c, info, jsonData)
-		if err != nil {
-			return nil, nil, nil, newConvertRequestFailedError(c, info, err)
-		}
-	}
-	// egress reads the body as it is sent, after the channel finalized it.
-	if apiErr = requestplugin.Egress(c, info, jsonData); apiErr != nil {
-		return nil, nil, nil, apiErr
-	}
-
 	logger.LogDebug(c, "requestBody: %s", jsonData)
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
 		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
 	return adaptor, body, closer, nil
+}
+
+// DeepSeek only reads the original input. A repaired history replaces the
+// entire slice, so copying its multi-megabyte backing array on every attempt
+// is unnecessary. All mutable fields still get independent storage.
+func copyResponsesAttempt(req *dto.OpenAIResponsesRequest, borrowInput bool) (*dto.OpenAIResponsesRequest, error) {
+	if req == nil || !borrowInput {
+		return common.DeepCopy(req)
+	}
+	fields := *req
+	fields.Input = nil
+	attempt, err := common.DeepCopy(&fields)
+	if err != nil {
+		return nil, err
+	}
+	attempt.Input = req.Input
+	return attempt, nil
+}
+
+// Direct HTTP, WebSocket and converted Chat/Messages all share this boundary.
+// A conversion that already ran the Chat hooks must not run them a second time.
+func prepareResponsesJSON(c *gin.Context, info *relaycommon.RelayInfo, adaptor relaychannel.Adaptor, responsesReq *dto.OpenAIResponsesRequest, outboundApplied bool) ([]byte, *types.NewAPIError) {
+	convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *responsesReq)
+	if err != nil {
+		return nil, newConvertRequestFailedError(c, info, err)
+	}
+	relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
+
+	finalized := false
+	if f, ok := adaptor.(relaychannel.ResponsesObjectFinalizer); ok && (outboundApplied || len(info.ParamOverride) == 0 && !requestplugin.HasPlan(c)) {
+		if req, ok := convertedRequest.(dto.OpenAIResponsesRequest); ok {
+			convertedRequest, err = f.FinalizeResponsesObject(c, info, req)
+			if err != nil {
+				return nil, newConvertRequestFailedError(c, info, err)
+			}
+			finalized = true
+		}
+	}
+	jsonData, err := common.Marshal(convertedRequest)
+	if err != nil {
+		return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+	}
+
+	jsonData, err = relaycommon.RemoveDisabledFields(jsonData, info.ChannelOtherSettings, info.ChannelSetting.PassThroughBodyEnabled)
+	if err != nil {
+		return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+	}
+	if !outboundApplied {
+		var apiErr *types.NewAPIError
+		if jsonData, apiErr = requestplugin.Outbound(c, info, jsonData); apiErr != nil {
+			return nil, apiErr
+		}
+		if len(info.ParamOverride) > 0 {
+			jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
+			if err != nil {
+				return nil, newAPIErrorFromParamOverride(err)
+			}
+		}
+	}
+	if finalizer, ok := adaptor.(relaychannel.ResponsesRequestFinalizer); ok && !finalized {
+		jsonData, err = finalizer.FinalizeResponsesRequest(c, info, jsonData)
+		if err != nil {
+			return nil, newConvertRequestFailedError(c, info, err)
+		}
+	}
+
+	// Egress checks the exact body after channel normalization.
+	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
+		return nil, apiErr
+	}
+
+	return jsonData, nil
 }

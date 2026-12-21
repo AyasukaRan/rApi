@@ -34,10 +34,15 @@ import (
 type deepSeekResponsesCaptureAdaptor struct {
 	deepseek.Adaptor
 	body []byte
+	url  string
 }
 
-func (a *deepSeekResponsesCaptureAdaptor) DoRequest(_ *gin.Context, _ *relaycommon.RelayInfo, body io.Reader) (any, error) {
+func (a *deepSeekResponsesCaptureAdaptor) DoRequest(_ *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (any, error) {
 	var err error
+	a.url, err = a.GetRequestURL(info)
+	if err != nil {
+		return nil, err
+	}
 	a.body, err = io.ReadAll(body)
 	if err != nil {
 		return nil, err
@@ -161,6 +166,7 @@ func TestClaudeViaResponsesFinalizesDeepSeekAfterOverrides(t *testing.T) {
 			require.NotNil(t, apiErr)
 			require.Equal(t, types.ErrorCodeDoRequestFailed, apiErr.GetErrorCode())
 			require.NotEmpty(t, adaptor.body)
+			assert.Equal(t, "https://api.deepseek.com/responses", adaptor.url)
 			assert.Equal(t, effort, gjson.GetBytes(adaptor.body, "reasoning.effort").String())
 			if effort == "none" {
 				assert.Equal(t, "function_call", gjson.GetBytes(adaptor.body, "input.0.type").String())
@@ -334,7 +340,7 @@ func TestDeepSeekRectificationBypass(t *testing.T) {
 		{name: "missing metadata", noInfo: true},
 		{name: "channel passthrough", passthrough: true},
 		{name: "canceled request", canceled: true},
-		{name: "different format", format: types.RelayFormatClaude},
+		{name: "different format", format: types.RelayFormatGemini},
 		{name: "invalid JSON", raw: `{"messages":[{"content":["Hello"]}]`},
 		{name: "duplicate top level field", raw: `{"messages":[{"role":"user","content":["Hello"]}],"messages":[]}`},
 	} {
@@ -521,7 +527,7 @@ func TestDeepSeekRectificationFinalChatWire(t *testing.T) {
 			switch {
 			case tc.override:
 				require.NotNil(t, stats)
-				assert.Equal(t, "wire", stats.Path)
+				assert.Equal(t, "messages_updated", stats.Path)
 				assert.Equal(t, 1, stats.Summaries)
 				want = strings.Replace(want, "Known summary", "Changed by override", 1)
 			case tc.channel == constant.ChannelTypeDeepSeek && !tc.globalPass && !tc.channelPass:
@@ -742,6 +748,181 @@ func TestDeepSeekRectificationResponsesWire(t *testing.T) {
 			assert.Equal(t, "0", gjson.GetBytes(wire, "temperature").Raw)
 			assert.Equal(t, "none", gjson.GetBytes(wire, "reasoning.effort").String())
 			assert.Equal(t, original, string(request.Input))
+		})
+	}
+}
+
+func TestDeepSeekNativeMessagesRectification(t *testing.T) {
+	service.InitHttpClient()
+	settings := model_setting.GetGlobalSettings()
+	before := settings.PassThroughRequestEnabled
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = before })
+	settings.PassThroughRequestEnabled = false
+	const raw = `{"model":"deepseek-flash","system":[{"type":"text","text":"keep","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"opaque","thinking":"previous"},{"type":"tool_use","id":"tu","name":"lookup","input":{"k":0}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu","is_error":false,"content":"ok"},"continue",{"type":"text","text":"keep","cache_control":{"type":"ephemeral"}}]}],"stream":false,"max_tokens":128,"temperature":0,"top_p":0}`
+	for _, tc := range []struct {
+		name           string
+		override       map[string]any
+		pass           bool
+		wantText, path string
+	}{
+		{name: "native", wantText: "continue", path: "claude_messages"},
+		{name: "metadata override", override: map[string]any{"metadata": map[string]any{"user_id": "fixture"}}, wantText: "continue", path: "claude_messages"},
+		{name: "patched message", override: map[string]any{"operations": []any{map[string]any{"mode": "set", "path": "messages.1.content.1", "value": "edited"}}}, wantText: "edited", path: "claude_messages_updated"},
+		{name: "raw passthrough", pass: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := make(chan []byte, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/anthropic/v1/messages", r.URL.Path)
+				b, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				got <- b
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"message":"synthetic stop","type":"invalid_request_error"}}`)
+			}))
+			defer server.Close()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(raw))
+			c.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "deepseek-flash")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeDeepSeek)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.pass})
+			common.SetContextKey(c, constant.ContextKeyChannelParamOverride, tc.override)
+			var req dto.ClaudeRequest
+			require.NoError(t, common.UnmarshalJsonStr(raw, &req))
+			info := relaycommon.GenRelayInfoClaude(c, &req)
+			policy := service.RequestPolicy(c)
+			policy.AddEvent(service.PolicyEvent{Decision: service.PolicyDecision{Action: "attempt"}})
+			apiErr := ClaudeHelper(c, info)
+			require.NotNil(t, apiErr)
+			require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+			require.Len(t, got, 1)
+			wire := <-got
+			assert.Equal(t, "continue", req.Messages[1].Content.([]any)[1])
+			if tc.pass {
+				assert.JSONEq(t, raw, string(wire))
+				assert.Nil(t, policy.Events()[0].Rectification)
+				return
+			}
+			assert.Equal(t, "text", gjson.GetBytes(wire, "messages.1.content.1.type").Str)
+			assert.Equal(t, tc.wantText, gjson.GetBytes(wire, "messages.1.content.1.text").Str)
+			for _, path := range []string{"system", "messages.0", "messages.1.content.0", "messages.1.content.2", "max_tokens", "temperature", "top_p", "stream"} {
+				assert.JSONEq(t, gjson.Get(raw, path).Raw, gjson.GetBytes(wire, path).Raw, path)
+			}
+			require.NotNil(t, policy.Events()[0].Rectification)
+			assert.Equal(t, tc.path, policy.Events()[0].Rectification.Path)
+			assert.Equal(t, 1, policy.Events()[0].Rectification.Strings)
+		})
+	}
+}
+
+func TestDeepSeekResponseObjectsPreserveAttemptAndBillingInput(t *testing.T) {
+	const call = `{"name":"wait","arguments":"{\"n\":9007199254740993}","type":"function_call","call_id":"c1"}`
+	const result = `{"type":"function_call_output","output":"stopped","call_id":"c1","extra":9007199254740993}`
+	const user = `{"role":"user","content":[{"type":"input_text","text":"next","extra":1.200},{"type":"input_image","file_id":"sample"}]}`
+	const original = `{"model":"deepseek-flash","reasoning":{"effort":"High"},"input":[` + call + `,` + user + `,` + result + `],"text":{"format":{"type":"json_object"}},"temperature":0,"max_output_tokens":128,"stream":false,"parallel_tool_calls":false}`
+	var req dto.OpenAIResponsesRequest
+	require.NoError(t, common.UnmarshalJsonStr(original, &req))
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(original))
+	policy := service.RequestPolicy(c)
+	policy.AddEvent(service.PolicyEvent{Decision: service.PolicyDecision{Action: "attempt"}})
+	info := &relaycommon.RelayInfo{Request: &req, ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}}
+	a := &deepseek.Adaptor{}
+	before := req.GetTokenCountMeta()
+	attempt, err := copyResponsesAttempt(&req, true)
+	require.NoError(t, err)
+	fixed, err := a.FinalizeResponsesObject(c, info, *attempt)
+	require.NoError(t, err)
+	wire, err := common.Marshal(fixed)
+	require.NoError(t, err)
+	assert.Equal(t, "reasoning", gjson.GetBytes(wire, "input.0.type").Str)
+	assert.Equal(t, call, gjson.GetBytes(wire, "input.1").Raw)
+	assert.Equal(t, result, gjson.GetBytes(wire, "input.2").Raw)
+	assert.Equal(t, "next\n\nRespond with a JSON object.", gjson.GetBytes(wire, "input.3.content.0.text").Str)
+	assert.Equal(t, "1.200", gjson.GetBytes(wire, "input.3.content.0.extra").Raw)
+	assert.Equal(t, "sample", gjson.GetBytes(wire, "input.3.content.1.file_id").Str)
+	assert.Equal(t, "high", fixed.Reasoning.Effort)
+	for _, k := range []string{"temperature", "max_output_tokens", "stream", "parallel_tool_calls"} {
+		assert.Equal(t, gjson.Get(original, k).Raw, gjson.GetBytes(wire, k).Raw, k)
+	}
+	require.Len(t, policy.Events(), 2)
+	require.NotNil(t, policy.Events()[0].Rectification)
+	assert.Equal(t, "responses_messages", policy.Events()[0].Rectification.Path)
+	assert.Equal(t, "deepseek_tool_output_order", policy.Events()[1].Rule)
+	assert.Equal(t, gjson.Get(original, "input").Raw, string(req.Input))
+	assert.Equal(t, "High", req.Reasoning.Effort)
+	assert.Equal(t, before, req.GetTokenCountMeta())
+	retried, err := a.FinalizeResponsesObject(nil, info, req)
+	require.NoError(t, err)
+	assert.Equal(t, fixed.Input, retried.Input)
+	patched, err := a.FinalizeResponsesRequest(nil, info, []byte(original))
+	require.NoError(t, err)
+	assert.Equal(t, string(fixed.Input), gjson.GetBytes(patched, "input").Raw)
+}
+
+func TestDeepSeekObjectContentAndJSONMode(t *testing.T) {
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}}
+	content := []dto.MediaContent{{Type: "text", Text: "describe", CacheControl: common.RawMessage(`{"type":"ephemeral"}`)}, {Type: "image_url", ImageUrl: map[string]any{"url": "https://example.test/image"}}}
+	req := dto.GeneralOpenAIRequest{Messages: []dto.Message{{Role: "user"}, {Role: "assistant", Content: []dto.MediaContent{{Type: "text"}}}}, ResponseFormat: &dto.ResponseFormat{Type: "json_object"}}
+	req.Messages[0].SetMediaContent(content)
+	require.True(t, deepseek.RectifyChatMessages(nil, info, &req))
+	wire, err := common.Marshal(req)
+	require.NoError(t, err)
+	assert.Equal(t, "describe\n\nRespond with a JSON object.", gjson.GetBytes(wire, "messages.0.content.0.text").Str)
+	assert.Equal(t, "ephemeral", gjson.GetBytes(wire, "messages.0.content.0.cache_control.type").Str)
+	assert.Equal(t, "https://example.test/image", gjson.GetBytes(wire, "messages.0.content.1.image_url.url").Str)
+	assert.Equal(t, `""`, gjson.GetBytes(wire, "messages.1.content.0.text").Raw)
+	assert.Equal(t, "describe", content[0].Text)
+	require.True(t, deepseek.RectifyChatMessages(nil, info, &req))
+	second, err := common.Marshal(req)
+	require.NoError(t, err)
+	assert.Equal(t, wire, second)
+}
+
+func TestDeepSeekChatViaResponsesObject(t *testing.T) {
+	const raw = `{"model":"deepseek-flash","messages":[{"role":"user","content":"question"}],"temperature":0,"max_completion_tokens":96,"store":true,"service_tier":"priority","safety_identifier":"private"}`
+	for _, tc := range []struct {
+		name, wantText, wantTemperature string
+		override                        map[string]any
+	}{
+		{"direct", "question", "0", nil},
+		{"options only", "question", "0.25", map[string]any{"temperature": 0.25}},
+		{"message patch", "updated", "0", map[string]any{"operations": []any{map[string]any{"path": "messages.0.content", "mode": "set", "value": "updated"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(raw))
+			var request dto.GeneralOpenAIRequest
+			require.NoError(t, common.UnmarshalJsonStr(raw, &request))
+			info := &relaycommon.RelayInfo{OriginModelName: request.Model, Request: &request, RelayFormat: types.RelayFormatOpenAI,
+				RelayMode: relayconstant.RelayModeChatCompletions, RequestURLPath: "/v1/chat/completions",
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek, ChannelBaseUrl: "https://api.deepseek.com", UpstreamModelName: request.Model}}
+			info.ChannelOtherSettings.DisableStore = true
+			info.ParamOverride = tc.override
+			a := &deepSeekResponsesCaptureAdaptor{}
+			a.Init(info)
+			service.RequestPolicy(c).AddEvent(service.PolicyEvent{Decision: service.PolicyDecision{Action: "attempt"}})
+			_, apiErr := textRequestViaResponses(c, info, a, &request)
+			require.NotNil(t, apiErr)
+			require.Equal(t, types.ErrorCodeDoRequestFailed, apiErr.GetErrorCode())
+			assert.Equal(t, "https://api.deepseek.com/responses", a.url)
+			assert.Equal(t, "96", gjson.GetBytes(a.body, "max_output_tokens").Raw)
+			assert.Equal(t, tc.wantTemperature, gjson.GetBytes(a.body, "temperature").Raw)
+			assert.Contains(t, string(a.body), tc.wantText)
+			assert.Equal(t, "question", request.Messages[0].Content)
+			for _, k := range []string{"store", "safety_identifier", "service_tier"} {
+				assert.False(t, gjson.GetBytes(a.body, k).Exists(), k)
+			}
+			assert.Equal(t, "true", string(request.Store))
+			assert.Equal(t, `"private"`, string(request.SafetyIdentifier))
+			events := service.RequestPolicy(c).Events()
+			require.NotEmpty(t, events)
+			require.NotNil(t, events[0].Rectification)
+			assert.Equal(t, "responses_messages", events[0].Rectification.Path)
 		})
 	}
 }

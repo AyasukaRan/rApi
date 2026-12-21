@@ -143,6 +143,12 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			applySystemPromptIfNeeded(c, info, req)
 			if deepSeekChat && len(info.ParamOverride) == 0 && !requestplugin.HasPlan(c) {
 				rectified = deepseek.RectifyChatMessages(c, info, req)
+				if bufferDeepSeekChat && rectified {
+					// Only the upstream copy streams. The client mode and
+					// settlement path are owned by the original RelayInfo.
+					req.Stream = common.GetPointer(true)
+					req.StreamOptions = &dto.StreamOptions{IncludeUsage: true}
+				}
 			}
 		}
 
@@ -157,6 +163,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 
+		beforePlugins := jsonData
 		if jsonData, newAPIError = requestplugin.Outbound(c, info, jsonData); newAPIError != nil {
 			return newAPIError
 		}
@@ -167,13 +174,10 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 				return newAPIErrorFromParamOverride(err)
 			}
 		}
-		if deepSeekChat {
-			if !rectified {
-				jsonData = deepseek.RectifyRequest(c, info, jsonData, types.RelayFormatOpenAI)
-			}
-			jsonData = deepseek.CompleteJSONModePrompt(jsonData)
+		if deepSeekChat && !rectified {
+			jsonData = deepseek.RectifyPatchedMessages(c, info, convertedRequest, beforePlugins, jsonData, types.RelayFormatOpenAI)
 		}
-		if bufferDeepSeekChat {
+		if bufferDeepSeekChat && !rectified {
 			jsonData, err = deepseek.StreamChatRequest(jsonData)
 			if err != nil {
 				return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())

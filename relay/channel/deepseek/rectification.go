@@ -2,119 +2,289 @@ package deepseek
 
 import (
 	"bytes"
+	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/sjson"
 )
 
-// Wrapping each string expands a content part into an object. Bound that
-// expansion per message, independently of the length of the conversation.
+// Bound expansion of fragmented content within one turn, never the length
+// of the conversation or the size of an earlier tool result.
 const maxChatContentParts = 4096
+const jsonInstruction = "\n\nRespond with a JSON object."
 
-// RectifyChatMessages operates only on the private attempt copy, before its
-// normal marshal. It never decodes tool arguments, response text or media.
-// A false return selects the final-wire implementation for other DTO shapes.
+// A conversation references the private DTO for this attempt. An outbound
+// hook may supply different turns, which have a separate lossless adapter.
+type conversation struct {
+	chat       []dto.Message
+	claude     []dto.ClaudeMessage
+	jsonMode   bool
+	promptOnly bool
+	patched    bool
+}
+
+func (v conversation) turn(i int) (role string, content any, allowSummary bool) {
+	if v.claude != nil {
+		m := &v.claude[i]
+		return m.Role, m.Content, false
+	}
+	m := &v.chat[i]
+	return m.Role, m.Content, m.Reasoning == nil && (m.ReasoningContent == nil || *m.ReasoningContent == "")
+}
+
+type turnEdit struct {
+	index   int
+	content any
+	summary *string
+}
+
+// A block may belong to a typed converted message, a client map, or an
+// updated message from a plugin. Only plain, unprotected forms are repairable.
+type messageBlock struct {
+	kind            string
+	text            string
+	hasText         bool
+	bare, emptyText bool
+	summary         *string
+}
+
+func describeBlock(v any) messageBlock {
+	switch p := v.(type) {
+	case string:
+		return messageBlock{kind: "text", text: p, hasText: true, bare: true}
+	case map[string]any:
+		kind, _ := p["type"].(string)
+		text, ok := p["text"].(string)
+		b := messageBlock{kind: kind, text: text, hasText: ok, emptyText: kind == "text" && len(p) == 1}
+		if kind == "reasoning" {
+			if summary, ok := chatReasoningSummary(p); ok {
+				b.summary = &summary
+			}
+		}
+		return b
+	case dto.MediaContent:
+		return messageBlock{kind: p.Type, text: p.Text, hasText: p.Text != "",
+			emptyText: p.Type == "text" && p.Text == "" && p.ImageUrl == nil && p.InputAudio == nil && p.File == nil && p.VideoUrl == nil && len(p.CacheControl) == 0}
+	case patchedBlock:
+		return p.messageBlock
+	}
+	return messageBlock{}
+}
+
+func partValues[T any](parts []T) []any {
+	if len(parts) > maxChatContentParts {
+		return nil
+	}
+	result := make([]any, len(parts))
+	for i := range parts {
+		result[i] = parts[i]
+	}
+	return result
+}
+
+func messageParts(content any) []any {
+	switch parts := content.(type) {
+	case []any:
+		return parts
+	case []dto.MediaContent:
+		return partValues(parts)
+	case []string:
+		return partValues(parts)
+	case []map[string]any:
+		return partValues(parts)
+	}
+	return nil
+}
+
+type textBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+func (v conversation) edits(stats *service.RectificationStats) []turnEdit {
+	var edits []turnEdit
+	jsonMode := v.jsonMode
+	target, partIndex := -1, -1
+	var prompt string
+	var promptContent any
+	for i := range len(v.chat) + len(v.claude) {
+		role, content, allowSummary := v.turn(i)
+		if v.claude != nil && role != "assistant" && role != "user" {
+			continue
+		}
+		instruction := role == "user" || role == "system"
+		if raw, ok := content.(common.RawMessage); ok {
+			decoded, valid := readPatchedContent(ojson.GetBytesNoCopy(raw, "@this"))
+			if !valid {
+				stats.Preserved++
+				if instruction {
+					jsonMode = false
+				}
+				continue
+			}
+			content = decoded
+		}
+		if text, ok := content.(string); ok {
+			if jsonMode && instruction {
+				jsonMode = !containsJSONKeyword(text)
+				target, partIndex, prompt = i, -1, text
+			}
+			continue
+		}
+		parts := messageParts(content)
+		if len(parts) > maxChatContentParts {
+			stats.Preserved++
+			if instruction {
+				jsonMode = false
+			}
+			continue
+		}
+		if len(parts) == 0 {
+			continue
+		}
+		var updated []any
+		var summary *string
+		summaryIndex := -1
+		for j, part := range parts {
+			b := describeBlock(part)
+			if !v.promptOnly && (b.bare || v.claude == nil && role == "assistant" && len(parts) == 1 && b.emptyText) {
+				if updated == nil {
+					updated = slices.Clone(parts)
+				}
+				if v.patched {
+					updated[j] = textBlock{Type: "text", Text: b.text}
+				} else {
+					updated[j] = map[string]any{"type": "text", "text": b.text}
+				}
+				if b.bare {
+					stats.Strings++
+				} else {
+					stats.EmptyText++
+				}
+			}
+			if jsonMode && instruction && b.kind == "text" && b.hasText && !(v.promptOnly && b.bare) {
+				jsonMode = !containsJSONKeyword(b.text)
+				target, partIndex, prompt = i, j, b.text
+				promptContent = parts
+			}
+			if !v.promptOnly && v.claude == nil && b.kind == "reasoning" {
+				if b.summary == nil || summaryIndex != -1 || role != "assistant" || !allowSummary {
+					summaryIndex = -2
+					summary = nil
+				} else {
+					summaryIndex, summary = j, b.summary
+				}
+			}
+		}
+		if summaryIndex == -2 {
+			stats.Preserved++
+		}
+		if summaryIndex >= 0 {
+			if updated == nil {
+				updated = slices.Clone(parts)
+			}
+			updated = slices.Delete(updated, summaryIndex, summaryIndex+1)
+			stats.Summaries++
+		}
+		if updated != nil {
+			edits = append(edits, turnEdit{index: i, content: updated, summary: summary})
+		}
+	}
+	if !jsonMode || target < 0 {
+		return edits
+	}
+	// Append to the last user or system text, retaining any earlier repairs
+	// to this same turn. Never write through a borrowed map or slice.
+	at, found := slices.BinarySearchFunc(edits, target, func(e turnEdit, i int) int { return e.index - i })
+	if !found {
+		edits = slices.Insert(edits, at, turnEdit{index: target, content: promptContent})
+	}
+	text := prompt + jsonInstruction
+	if partIndex < 0 {
+		edits[at].content = text
+		return edits
+	}
+	parts := messageParts(edits[at].content)
+	if !found {
+		parts = slices.Clone(parts)
+	}
+	switch p := parts[partIndex].(type) {
+	case map[string]any:
+		block := maps.Clone(p)
+		block["text"] = text
+		parts[partIndex] = block
+	case textBlock:
+		p.Text = text
+		parts[partIndex] = p
+	case dto.MediaContent:
+		p.Text = text
+		parts[partIndex] = p
+	case patchedBlock:
+		p.raw = replaceJSONString(p.raw, p.textOffset, p.textLength, text)
+		parts[partIndex] = p
+	}
+	edits[at].content = parts
+	return edits
+}
+
+func (v conversation) apply(edits []turnEdit) {
+	for _, e := range edits {
+		if v.claude != nil {
+			v.claude[e.index].SetContent(e.content)
+			continue
+		}
+		m := &v.chat[e.index]
+		m.SetNullContent() // Invalidate any typed media cache on this attempt.
+		m.Content = e.content
+		if e.summary != nil {
+			m.ReasoningContent = e.summary
+		}
+	}
+}
+
+// RectifyChatMessages acts on the converted private request before marshaling.
 func RectifyChatMessages(c *gin.Context, info *relaycommon.RelayInfo, req *dto.GeneralOpenAIRequest) bool {
-	if req == nil || info == nil || info.ChannelMeta == nil || info.ChannelType != constant.ChannelTypeDeepSeek || info.ChannelSetting.PassThroughBodyEnabled {
+	if req == nil {
+		return false
+	}
+	return rectifyConversation(c, info, conversation{chat: req.Messages, jsonMode: req.ResponseFormat != nil && req.ResponseFormat.Type == "json_object"})
+}
+
+func RectifyClaudeMessages(c *gin.Context, info *relaycommon.RelayInfo, req *dto.ClaudeRequest) bool {
+	if req == nil {
+		return false
+	}
+	return rectifyConversation(c, info, conversation{claude: req.Messages})
+}
+
+func rectifyConversation(c *gin.Context, info *relaycommon.RelayInfo, v conversation) bool {
+	if info.GetChannelType() != constant.ChannelTypeDeepSeek || info.ChannelSetting.PassThroughBodyEnabled {
 		return false
 	}
 	started := time.Now()
 	stats := service.RectificationStats{Path: "messages"}
+	if v.claude != nil {
+		stats.Path = "claude_messages"
+	}
+	defer func() {
+		if recover() != nil {
+			stats = service.RectificationStats{Path: stats.Path, SkipReason: "internal_error"}
+		}
+		recordRectification(c, info.ChannelId, started, stats)
+	}()
 	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
 		stats.SkipReason = "canceled"
-		recordRectification(c, info.ChannelId, started, stats)
 		return true
 	}
-	// Check the shape before changing anything. A typed media slice or raw
-	// message from another converter still needs the final-wire rules.
-	for i := range req.Messages {
-		switch parts := req.Messages[i].Content.(type) {
-		case nil, string:
-		case []any:
-			if len(parts) > maxChatContentParts {
-				continue
-			}
-			for _, part := range parts {
-				switch part.(type) {
-				case map[string]any, string, nil:
-				default:
-					return false
-				}
-			}
-		default:
-			return false
-		}
-	}
-	for i := range req.Messages {
-		m := &req.Messages[i]
-		parts, ok := m.Content.([]any)
-		if !ok {
-			continue
-		}
-		if len(parts) > maxChatContentParts {
-			stats.Preserved++
-			continue
-		}
-		if m.Role == "assistant" && len(parts) == 1 {
-			if part, ok := parts[0].(map[string]any); ok && len(part) == 1 && part["type"] == "text" {
-				m.Content = []any{map[string]any{"type": "text", "text": ""}}
-				stats.EmptyText++
-				continue
-			}
-		}
-		index := -1
-		var text string
-		stringsFound := 0
-		for j, part := range parts {
-			switch v := part.(type) {
-			case string:
-				stringsFound++
-			case map[string]any:
-				if v["type"] != "reasoning" {
-					continue
-				}
-				summary, valid := chatReasoningSummary(v)
-				if !valid || index != -1 || m.Role != "assistant" || m.Reasoning != nil || (m.ReasoningContent != nil && *m.ReasoningContent != "") {
-					index = -2
-					continue
-				}
-				index, text = j, summary
-			}
-		}
-		if index == -2 {
-			stats.Preserved++
-		}
-		if stringsFound == 0 && index < 0 {
-			continue
-		}
-		// Always allocate a new slice: retries may share the original array.
-		content := make([]any, 0, len(parts))
-		for j, part := range parts {
-			if j == index {
-				continue
-			}
-			if v, ok := part.(string); ok {
-				part = map[string]any{"type": "text", "text": v}
-			}
-			content = append(content, part)
-		}
-		m.Content = content
-		if index >= 0 {
-			m.ReasoningContent = &text
-			stats.Summaries++
-		}
-		stats.Strings += stringsFound
-	}
-	recordRectification(c, info.ChannelId, started, stats)
+	v.apply(v.edits(&stats))
 	return true
 }
 
@@ -164,29 +334,115 @@ func recordRectification(c *gin.Context, channelID int, started time.Time, stats
 	}
 }
 
-// RectifyRequest repairs only unambiguous DeepSeek wire representations. It
-// never reads storage, performs I/O, changes limits or rejects a request.
-func RectifyRequest(c *gin.Context, info *relaycommon.RelayInfo, body []byte, format types.RelayFormat) (result []byte) {
-	result = body
-	if info == nil || info.ChannelMeta == nil || info.ChannelType != constant.ChannelTypeDeepSeek ||
-		info.ChannelSetting.PassThroughBodyEnabled ||
-		(format != types.RelayFormatOpenAI && format != types.RelayFormatOpenAIResponses) {
+// patchedBlock retains unknown members, exact numbers and provider signatures.
+// Only the fields used by the same object rules as native Chat are decoded.
+type patchedBlock struct {
+	messageBlock
+	raw                    string
+	textOffset, textLength int
+}
+
+func (b patchedBlock) MarshalJSON() ([]byte, error) { return []byte(b.raw), nil }
+
+func replaceJSONString(raw string, index, length int, text string) string {
+	encoded, err := common.Marshal(text)
+	if err != nil {
+		return raw
+	}
+	return raw[:index] + string(encoded) + raw[index+length:]
+}
+
+func readPatchedContent(content ojson.Result) (any, bool) {
+	if content.Type == ojson.String {
+		return content.Str, true
+	}
+	if !content.IsArray() {
+		return nil, true
+	}
+	var parts []any
+	for part := range content.Values() {
+		if len(parts) == maxChatContentParts {
+			return nil, false
+		}
+		if part.Type == ojson.String {
+			parts = append(parts, part.Str)
+			continue
+		}
+		b := patchedBlock{raw: part.Raw}
+		if part.IsObject() {
+			seen := make(map[string]bool)
+			var summary ojson.Result
+			for key, value := range part.All() {
+				if seen[key.Str] {
+					return nil, false
+				}
+				seen[key.Str] = true
+				switch key.Str {
+				case "type":
+					b.kind = value.Str
+				case "text":
+					b.text, b.hasText = value.Str, value.Type == ojson.String
+					b.textOffset, b.textLength = value.Index-part.Index, len(value.Raw)
+				case "summary":
+					summary = value
+				}
+			}
+			b.emptyText = b.kind == "text" && len(seen) == 1
+			if b.kind == "reasoning" && len(seen) == 2 && summary.IsArray() {
+				items := summary.Values()
+				for item := range items {
+					if b.summary != nil || !rectificationObject(item.Raw, "type", "text", "signature") {
+						b.summary = nil
+						break
+					}
+					name, text, signature := item.Get("type"), item.Get("text"), item.Get("signature")
+					if name.Str != "summary_text" || text.Type != ojson.String || signature.Exists() && (signature.Type != ojson.String || signature.Str != "") {
+						break
+					}
+					b.summary = &text.Str
+				}
+			}
+		}
+		parts = append(parts, b)
+	}
+	return parts, true
+}
+
+// RectifyRequest is the raw input boundary for compatibility callers. The
+// normal relay has a DTO, even when a plugin edits the outbound representation.
+func RectifyRequest(c *gin.Context, info *relaycommon.RelayInfo, body []byte, format types.RelayFormat) []byte {
+	if info.GetChannelType() != constant.ChannelTypeDeepSeek || info.ChannelSetting.PassThroughBodyEnabled {
 		return body
 	}
-	if format == types.RelayFormatOpenAIResponses {
-		// This path only needs tool repair, without thinking placeholders.
-		result, _ = finalizeResponsesReplay(c, info, body, ojson.GetBytesNoCopy(body, "input"), false)
+	switch format {
+	case types.RelayFormatOpenAIResponses:
+		result, _ := rectifyResponsesBody(c, info, body, false)
 		return result
+	case types.RelayFormatOpenAI, types.RelayFormatClaude:
+		return RectifyPatchedMessages(c, info, nil, nil, body, format)
 	}
-	// Hooks or overrides can replace messages, so examine the actual wire
-	// representation here. The same history must produce the same edits
-	// independent of the worker load and the size of earlier tool outputs.
+	return body
+}
+
+// RectifyPatchedMessages runs after plugins and channel overrides. Reuse the
+// attempt's messages if only metadata changed. For replaced turns, project
+// only content, role and reasoning presence and retain the rest verbatim.
+func RectifyPatchedMessages(c *gin.Context, info *relaycommon.RelayInfo, converted any, before, body []byte, format types.RelayFormat) (result []byte) {
+	if info.GetChannelType() != constant.ChannelTypeDeepSeek || info.ChannelSetting.PassThroughBodyEnabled ||
+		(format != types.RelayFormatOpenAI && format != types.RelayFormatClaude) {
+		return body
+	}
+	result = body
 	started := time.Now()
-	stats := service.RectificationStats{Path: "wire"}
+	stats := service.RectificationStats{Path: "messages"}
+	claude := format == types.RelayFormatClaude
+	if claude {
+		stats.Path = "claude_messages"
+	}
 	defer func() {
 		if recover() != nil {
-			stats.SkipReason = "internal_error"
 			result = body
+			stats.SkipReason = "internal_error"
 		}
 		if stats.SkipReason != "" {
 			stats.Summaries, stats.Strings, stats.EmptyText = 0, 0, 0
@@ -197,122 +453,147 @@ func RectifyRequest(c *gin.Context, info *relaycommon.RelayInfo, body []byte, fo
 		stats.SkipReason = "canceled"
 		return body
 	}
-	type replacement struct {
-		start, end int
-		text       string
-	}
-	var edits []replacement
-	messages := ojson.GetBytesNoCopy(body, "messages")
+	return patchConversation(converted, before, body, claude, false, &stats)
+}
+
+// CompleteJSONModePrompt is also used by callers with a standalone Chat
+// payload. Limit these edits to the JSON instruction.
+func CompleteJSONModePrompt(body []byte) []byte {
+	return patchConversation(nil, nil, body, false, true, &service.RectificationStats{})
+}
+
+func patchConversation(converted any, before, body []byte, claude, promptOnly bool, stats *service.RectificationStats) []byte {
+	var fields [2]ojson.Result
+	ojson.GetManyBytesNoCopy(fields[:], body, "messages", "response_format")
+	messages, output := fields[0], fields[1]
 	if !messages.IsArray() {
 		return body
 	}
-	for message := range messages.Values() {
-		// A tool response can be a large escaped string. Looking up the
-		// first element avoids unescaping non-array content altogether.
-		if !message.Get("content.0").Exists() {
-			continue
+	v := conversation{patched: true, promptOnly: promptOnly, jsonMode: !claude && output.IsObject() && output.Get("type").Str == "json_object" && rectificationObject(output.Raw)}
+	if promptOnly && !v.jsonMode {
+		return body
+	}
+	switch r := converted.(type) {
+	case *dto.GeneralOpenAIRequest:
+		v.chat = r.Messages
+	case *dto.ClaudeRequest:
+		v.claude = r.Messages
+	}
+	var original ojson.Result
+	if len(before) > 0 && converted != nil {
+		original = messages
+		if !bytes.Equal(before, body) {
+			original = ojson.GetBytesNoCopy(before, "messages")
 		}
-		content := message.Get("content")
-		if !content.IsArray() || !rectificationObject(message.Raw) {
-			continue
+	}
+	var turns []ojson.Result
+	unchanged := original.Raw == messages.Raw
+	if !unchanged {
+		stats.Path += "_updated"
+		turns = messages.Array()
+		previous := original.Array()
+		typed := v
+		if claude {
+			v.claude = make([]dto.ClaudeMessage, len(turns))
+		} else {
+			v.chat = make([]dto.Message, len(turns))
 		}
-		var texts []string
-		wrapped, reasoningIndex, summary := 0, -1, ""
-		validParts := true
-		for part := range content.Values() {
-			if len(texts) == maxChatContentParts {
-				stats.Preserved++
-				validParts = false
-				break
-			}
-			if part.IsObject() && !rectificationObject(part.Raw) {
-				validParts = false
-				break
-			}
-			if part.Type == ojson.String {
-				texts = append(texts, `{"type":"text","text":`+part.Raw+`}`)
-				wrapped++
-				continue
-			}
-			if part.Get("type").String() == "reasoning" {
-				text, ok := plainReasoningSummary(part)
-				if !ok || reasoningIndex != -1 {
-					reasoningIndex = -2
-				} else {
-					reasoningIndex, summary = len(texts), text
+		for i, turn := range turns {
+			// A patch of a single turn should not deserialize long earlier
+			// messages again. Only reuse objects whose bytes still match.
+			if i < len(previous) && previous[i].Raw == turn.Raw {
+				if claude && i < len(typed.claude) {
+					v.claude[i] = typed.claude[i]
+					continue
+				}
+				if !claude && i < len(typed.chat) {
+					v.chat[i] = typed.chat[i]
+					continue
 				}
 			}
-			texts = append(texts, part.Raw)
-		}
-		if !validParts {
-			continue
-		}
-		if len(texts) == 1 && wrapped == 0 && message.Get("role").String() == "assistant" &&
-			ojson.Get(texts[0], "type").String() == "text" && rectificationObject(texts[0], "type") {
-			updated, err := sjson.Set(message.Raw, "content.0.text", "")
-			if err != nil {
-				stats.SkipReason = "edit_failed"
-				return body
+			if !turn.IsObject() {
+				continue
 			}
-			edits = append(edits, replacement{message.Index, message.Index + len(message.Raw), updated})
-			stats.EmptyText++
-			continue
+			var role string
+			var content ojson.Result
+			var protected, duplicate bool
+			seen := make(map[string]bool)
+			for key, value := range turn.All() {
+				if seen[key.Str] {
+					duplicate = true
+					break
+				}
+				seen[key.Str] = true
+				switch key.Str {
+				case "role":
+					role = value.Str
+				case "content":
+					content = value
+				case "reasoning":
+					protected = true
+				case "reasoning_content":
+					protected = protected || value.Type != ojson.String || value.Str != ""
+				}
+			}
+			if duplicate {
+				v.jsonMode = false
+				continue
+			}
+			parts, ok := readPatchedContent(content)
+			if !ok {
+				v.jsonMode = false
+				stats.Preserved++
+				continue
+			}
+			if claude {
+				v.claude[i] = dto.ClaudeMessage{Role: role, Content: parts}
+			} else {
+				v.chat[i] = dto.Message{Role: role, Content: parts}
+				if protected {
+					v.chat[i].Reasoning = common.GetPointer("")
+				}
+			}
 		}
-		reasoning := message.Get("reasoning_content")
-		moveSummary := reasoningIndex >= 0 && message.Get("role").String() == "assistant" &&
-			(!reasoning.Exists() || reasoning.Type == ojson.String && reasoning.String() == "") &&
-			!message.Get("reasoning").Exists()
-		if !moveSummary && reasoningIndex != -1 {
-			stats.Preserved++
-		}
-		if wrapped == 0 && !moveSummary {
-			continue
-		}
-		stats.Strings += wrapped
-		if moveSummary {
-			stats.Summaries++
-			texts = slices.Delete(texts, reasoningIndex, reasoningIndex+1)
-		}
-		updated, err := sjson.SetRaw(message.Raw, "content", "["+strings.Join(texts, ",")+"]")
+	}
+	edits := v.edits(stats)
+	if len(edits) == 0 {
+		return body
+	}
+	if !ojson.ValidBytes(body) || !rectificationObject(ojson.GetBytesNoCopy(body, "@this").Raw) {
+		stats.SkipReason = "ambiguous_object"
+		return body
+	}
+	if unchanged {
+		turns = messages.Array()
+	}
+	var out bytes.Buffer
+	out.Grow(len(body))
+	last := 0
+	for _, e := range edits {
+		turn := turns[e.index]
+		content, err := common.Marshal(e.content)
 		if err != nil {
 			stats.SkipReason = "edit_failed"
 			return body
 		}
-		if moveSummary {
-			updated, err = sjson.Set(updated, "reasoning_content", summary)
-			if err != nil {
-				stats.SkipReason = "edit_failed"
-				return body
-			}
+		doc := ojson.NewDocString(turn.Raw)
+		err = doc.SetRawBytes("content", content)
+		if err == nil && e.summary != nil {
+			err = doc.Set("reasoning_content", *e.summary)
 		}
-		edits = append(edits, replacement{message.Index, message.Index + len(message.Raw), updated})
-	}
-	if len(edits) == 0 {
-		return body
-	}
-	if !ojson.ValidBytes(body) {
-		stats.SkipReason = "invalid_json"
-		return body
-	}
-	if !rectificationObject(ojson.GetBytesNoCopy(body, "@this").Raw) {
-		stats.SkipReason = "ambiguous_object"
-		return body
-	}
-	// Edits are already in message order.
-	var output bytes.Buffer
-	output.Grow(len(body))
-	previous := 0
-	for _, edit := range edits {
-		if edit.start < previous || edit.end > len(body) || edit.end < edit.start {
-			stats.SkipReason = "invalid_offset"
+		if err != nil {
+			stats.SkipReason = "edit_failed"
 			return body
 		}
-		output.Write(body[previous:edit.start])
-		output.WriteString(edit.text)
-		previous = edit.end
+		out.Write(body[last:turn.Index])
+		if _, err := doc.WriteTo(&out); err != nil {
+			stats.SkipReason = "edit_failed"
+			return body
+		}
+		last = turn.Index + len(turn.Raw)
 	}
-	output.Write(body[previous:])
-	return output.Bytes()
+	out.Write(body[last:])
+	return out.Bytes()
 }
 
 // Reject duplicate keys and unknown fields before discarding an empty wrapper.
@@ -328,140 +609,6 @@ func rectificationObject(raw string, allowed ...string) bool {
 			return false
 		}
 		seen[name] = true
-	}
-	return true
-}
-
-func plainReasoningSummary(block ojson.Result) (string, bool) {
-	summary := block.Get("summary")
-	if !summary.IsArray() || !rectificationObject(block.Raw, "type", "summary") {
-		return "", false
-	}
-	part := summary.Get("0")
-	if summary.Get("1").Exists() || !rectificationObject(part.Raw, "type", "text", "signature") {
-		return "", false
-	}
-	signature, text := part.Get("signature"), part.Get("text")
-	if part.Get("type").String() != "summary_text" || text.Type != ojson.String ||
-		signature.Exists() && (signature.Type != ojson.String || signature.String() != "") {
-		return "", false
-	}
-	return text.String(), true
-}
-
-// The only fixable gap is one empty assistant separator, or a run of
-// user messages between a function call and its own cancellation result.
-// Check references throughout the replay before moving any output.
-func rectifyInterruptedTools(items []replayItem) (moved, removed bool) {
-	type pair struct {
-		id            string
-		start, output int
-		empty         bool
-	}
-	var pairs []pair
-	for i := 0; i+2 < len(items); i++ {
-		if items[i].kind != "function_call" {
-			continue
-		}
-		first := i + 1
-		if items[first].kind != "" && items[first].kind != "message" {
-			continue
-		}
-		last := first + 1
-		gap := ojson.Parse(items[first].raw)
-		empty := emptyAssistantSeparator(gap)
-		if !empty {
-			if i > 0 && (items[i-1].kind == "function_call" || items[i-1].kind == "custom_tool_call") {
-				continue
-			}
-			if !isResponsesUserMessage(gap) {
-				continue
-			}
-			for last < len(items) && (items[last].kind == "" || items[last].kind == "message") && isResponsesUserMessage(ojson.Parse(items[last].raw)) {
-				last++
-			}
-		}
-		if last == len(items) || items[last].kind != "function_call_output" {
-			continue
-		}
-		call, output := items[i].fields, items[last].fields
-		id := ojson.Get(call, "call_id").Str
-		if strings.TrimSpace(id) == "" || ojson.Get(output, "call_id").Str != id {
-			continue
-		}
-		value := ojson.Get(output, "output")
-		if (value.Type != ojson.String && !value.IsArray()) || !rectificationObject(call) || !rectificationObject(output) {
-			continue
-		}
-		pairs = append(pairs, pair{id, first, last, empty})
-	}
-	if len(pairs) == 0 {
-		return false, false
-	}
-	uses := make(map[string]int, len(pairs))
-	for _, p := range pairs {
-		uses[p.id] = 0
-	}
-	for _, item := range items {
-		id := ojson.Get(item.fields, "call_id")
-		if !id.Exists() {
-			continue
-		}
-		// Get returns the first match. Only inspect the remaining keys when
-		// a second ID is possible, including a Unicode-escaped field name.
-		// Iterating every value would also unescape every large tool output.
-		tail := item.fields[id.Index+len(id.Raw):]
-		if (strings.Contains(tail, `call_id"`) || strings.Contains(tail, `\u00`)) && !rectificationObject(item.fields) {
-			return false, false
-		}
-		if _, ok := uses[id.Str]; ok {
-			uses[id.Str]++
-		}
-	}
-	for _, p := range pairs {
-		if uses[p.id] != 2 {
-			continue
-		}
-		if p.empty {
-			items[p.output].prefix = items[p.start].prefix
-			items[p.start] = replayItem{}
-			removed = true
-		} else {
-			moveReplayItem(items, p.output, p.start)
-			moved = true
-		}
-	}
-	return moved, removed
-}
-
-func isResponsesUserMessage(v ojson.Result) bool {
-	if v.Get("role").Str != "user" {
-		return false
-	}
-	if kind := v.Get("type"); kind.Exists() && kind.Str != "message" {
-		return false
-	}
-	content := v.Get("content")
-	return (content.Type == ojson.String || content.IsArray()) && rectificationObject(v.Raw)
-}
-
-func emptyAssistantSeparator(item ojson.Result) bool {
-	if item.Get("role").String() != "assistant" || !rectificationObject(item.Raw, "type", "role", "content") ||
-		item.Get("type").Exists() && item.Get("type").String() != "message" {
-		return false
-	}
-	content := item.Get("content")
-	if content.Type == ojson.String {
-		return content.String() == ""
-	}
-	if !content.IsArray() {
-		return false
-	}
-	for part := range content.Values() {
-		if !rectificationObject(part.Raw, "type", "text") || part.Get("type").String() != "output_text" ||
-			part.Get("text").Type != ojson.String || part.Get("text").String() != "" {
-			return false
-		}
 	}
 	return true
 }

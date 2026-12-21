@@ -34,6 +34,12 @@ type Adaptor interface {
 	ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeminiChatRequest) (any, error)
 }
 
+// ResponsesObjectFinalizer operates before the first marshal when no
+// outbound hook or override can still replace the provider's input.
+type ResponsesObjectFinalizer interface {
+	FinalizeResponsesObject(c *gin.Context, info *relaycommon.RelayInfo, req dto.OpenAIResponsesRequest) (dto.OpenAIResponsesRequest, error)
+}
+
 // ResponsesRequestFinalizer applies provider-specific rules to the effective
 // JSON request after channel parameter overrides. Passthrough bypasses this hook.
 type ResponsesRequestFinalizer interface {

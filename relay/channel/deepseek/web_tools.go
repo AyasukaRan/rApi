@@ -16,12 +16,14 @@ func normalizeWebTools(model string, tools json.RawMessage, claude bool) (json.R
 		return tools, nil
 	}
 	var declarations []json.RawMessage
-	if err := common.Unmarshal(tools, &declarations); err != nil {
+	if err := common.UnmarshalNoCopy(tools, &declarations); err != nil {
 		return nil, err
 	}
 	native := make(map[string]bool)
-	for _, declaration := range declarations {
+	kinds := make([]string, len(declarations))
+	for i, declaration := range declarations {
 		kind := gjson.GetBytes(declaration, "type").String()
+		kinds[i] = kind
 		switch kind {
 		case "custom", "namespace", "tool_search":
 			// Those Responses tools cannot be combined with the new server tools.
@@ -33,13 +35,13 @@ func normalizeWebTools(model string, tools json.RawMessage, claude bool) (json.R
 
 	updated := make([]json.RawMessage, 0, len(declarations))
 	changed := false
-	for _, declaration := range declarations {
-		value := gjson.ParseBytes(declaration)
-		kind, name := value.Get("type").String(), value.Get("name").String()
+	for i, declaration := range declarations {
+		kind := kinds[i]
 		target := ""
 		if !claude && (kind == "web_search" || kind == "web_search_preview") {
 			target = "deepseek_web_search"
-		} else if claude {
+		} else if claude && strings.HasPrefix(kind, "web_") {
+			name := gjson.GetBytes(declaration, "name").String()
 			if strings.HasPrefix(kind, "web_search_") && name == "web_search" {
 				target = "deepseek_web_search"
 			} else if strings.HasPrefix(kind, "web_fetch_") && name == "web_fetch" {
@@ -52,7 +54,7 @@ func normalizeWebTools(model string, tools json.RawMessage, claude bool) (json.R
 		}
 		// Domain, location, max-use and other restrictions must not silently
 		// disappear when switching providers' tool schemas.
-		for key, field := range value.Map() {
+		for key, field := range gjson.ParseBytes(declaration).Map() {
 			switch key {
 			case "type", "name", "search_context_size":
 			case "external_web_access":
