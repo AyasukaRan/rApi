@@ -656,7 +656,7 @@ func PrepareDailyQuotaProjections(ctx context.Context) (bool, error) {
 		return len(rows) < 64, nil
 	}
 	var rows []DailyQuotaRequest
-	if err := DB.WithContext(ctx).Where("day >= ? AND (node_revision < revision OR node_revision IS NULL)", today).Order("node_id, request_id").Limit(128).Find(&rows).Error; err != nil {
+	if err := DB.WithContext(ctx).Where("day >= ? AND (node_revision < revision OR node_revision IS NULL)", today).Order("day").Limit(128).Find(&rows).Error; err != nil {
 		return false, err
 	}
 	for _, row := range rows {
@@ -719,17 +719,32 @@ func PrepareDailyQuotaHistory(ctx context.Context) (bool, error) {
 		return false, ErrDailyQuotaUnavailable
 	}
 	node := DailyQuotaNodeID()
+	// Both recovery indexes start with the recorded flag. Separate the
+	// nullable pre-upgrade rows from false and follow each index in time
+	// order. Ordering by ID instead can walk the entire log table on every
+	// empty poll. The marker, not an ID watermark, guards late commits.
+	const limit = 256
 	var rows []Log
-	query := LOG_DB.WithContext(ctx).Select("id", "user_id", "created_at", "type", "quota", "daily_quota_recorded", "daily_quota_operation_id", "daily_quota_started_at", "daily_quota_action").Where("user_id > 0 AND type IN ? AND (daily_quota_recorded = ? OR daily_quota_recorded IS NULL)", []int{LogTypeConsume, LogTypeRefund}, false)
-	if err := query.Session(&gorm.Session{}).Where("daily_quota_started_at > 0").Order("id").Limit(256).Find(&rows).Error; err != nil {
-		return false, err
-	}
-	if len(rows) < 256 {
-		var legacy []Log
-		if err := query.Session(&gorm.Session{}).Where("created_at >= ? AND quota <> 0 AND (daily_quota_started_at IS NULL OR daily_quota_started_at = ?)", DailyQuotaDay(time.Now().Unix()), 0).Order("id").Limit(256 - len(rows)).Find(&legacy).Error; err != nil {
-			return false, err
+	query := LOG_DB.WithContext(ctx).
+		Select("id", "user_id", "created_at", "type", "quota", "daily_quota_recorded", "daily_quota_operation_id", "daily_quota_started_at", "daily_quota_action").
+		Where("user_id > 0 AND type IN ?", []int{LogTypeConsume, LogTypeRefund})
+	day := DailyQuotaDay(time.Now().Unix())
+	recovery := query.Session(&gorm.Session{}).Where("daily_quota_started_at > 0").Order("daily_quota_recorded, daily_quota_started_at")
+	legacy := query.Session(&gorm.Session{}).Where("created_at >= ? AND quota <> 0 AND (daily_quota_started_at IS NULL OR daily_quota_started_at = ?)", day, 0).Order("daily_quota_recorded, created_at")
+	for _, source := range []*gorm.DB{recovery, legacy} {
+		for _, q := range []*gorm.DB{
+			source.Session(&gorm.Session{}).Where("daily_quota_recorded = ?", false),
+			source.Session(&gorm.Session{}).Where("daily_quota_recorded IS NULL"),
+		} {
+			if len(rows) == limit {
+				break
+			}
+			var batch []Log
+			if err := q.Limit(limit - len(rows)).Find(&batch).Error; err != nil {
+				return false, err
+			}
+			rows = append(rows, batch...)
 		}
-		rows = append(rows, legacy...)
 	}
 	receipts := make(map[int]SatelliteLogReceipt)
 	if !common.IsSatellite() && !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
@@ -799,7 +814,7 @@ func PrepareDailyQuotaHistory(ctx context.Context) (bool, error) {
 			return false, err
 		}
 	}
-	return len(rows) < 256, nil
+	return len(rows) < limit, nil
 }
 
 // Keep pending work and asynchronous-task identities. Ordinary completed request

@@ -65,7 +65,11 @@ func StartDailyQuotaAccounting(ctx context.Context) {
 					lastSnapshot = time.Now()
 				}
 			}
-			delivered, deliveryErr := flushDailyQuotaOperations(runCtx)
+			// Slow history repair must not leave the durable delivery queue
+			// with an already expired deadline. Shutdown still cancels both.
+			deliveryCtx, finishDelivery := context.WithTimeout(ctx, 20*time.Second)
+			delivered, deliveryErr := flushDailyQuotaOperations(deliveryCtx)
+			finishDelivery()
 			if deliveryErr != nil {
 				err = deliveryErr
 			}

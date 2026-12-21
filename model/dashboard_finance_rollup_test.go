@@ -365,6 +365,86 @@ func testModelLogLedgerStat(t *testing.T, db *gorm.DB) {
 	require.NoError(t, err)
 	assert.Nil(t, stat.LiveTotal)
 	assert.Equal(t, 162, stat.Quota)
+
+	require.NoError(t, MigrateLogFilterIndexes())
+	// Include an already projected failed stream, a canceled bill in the
+	// tail, and a later success with non-fatal stream diagnostics.
+	const cancel = `{"stream_status":{"response_status":"cancelled"},"free_quota":3}`
+	failed := `{"stream_status":{"response_status":"failed"},` + estimated[1:]
+	const completed = `{"stream_status":{"response_status":"completed","end_reason":"scanner_error"}}`
+	require.NoError(t, db.Create(&Log{Id: 60013, CreatedAt: day + 19, Type: LogTypeConsume, Quota: 100, Other: failed}).Error)
+	require.NoError(t, refreshDashboardFinanceHour(t.Context(), day))
+	require.NoError(t, db.Create(&[]Log{
+		{Id: 60014, CreatedAt: day + 20, Type: LogTypeConsume, Quota: 15, Other: cancel},
+		{Id: 60015, CreatedAt: day + 21, Type: LogTypeConsume, Quota: 3, Other: completed},
+		{Id: 60016, CreatedAt: day + 22, Type: LogTypeConsume, Quota: 100, TokenName: "模型测试", Content: "模型测试", Other: failed},
+	}).Error)
+	f.Result, f.Live, f.retries = "success", true, nil
+	success, err := SumUsedQuota(t.Context(), f, nil, true)
+	require.NoError(t, err)
+	require.NotNil(t, success.LiveTotal)
+	assert.EqualValues(t, 4, *success.LiveTotal)
+	assert.Equal(t, 165, success.Quota)
+	require.NotNil(t, success.Finance)
+	assert.EqualValues(t, 5, success.Finance.FreeQuota)
+	assert.EqualValues(t, 1, success.Finance.ActualCount)
+	assert.Zero(t, success.Finance.EstimatedCount)
+	assert.EqualValues(t, 3, success.Finance.UnrecordedCount)
+	assert.InDelta(t, 7, success.Finance.CostQuota, 1e-8)
+	assert.InDelta(t, 43, success.Finance.ProfitQuota, 1e-8)
+	f.retries = &logRetryProjection{}
+	rows, total, err := GetAllLogs(f, 0, 100)
+	require.NoError(t, err)
+	assert.Equal(t, *success.LiveTotal, total)
+	assert.Len(t, rows, 4)
+	f.StartTimestamp, f.EndTimestamp = day+19, day+20
+	empty, err := SumUsedQuota(t.Context(), f, nil, true)
+	require.NoError(t, err)
+	require.NotNil(t, empty.LiveTotal)
+	assert.Zero(t, *empty.LiveTotal)
+	assert.Zero(t, empty.Quota)
+	assert.Equal(t, &DashboardFinance{}, empty.Finance)
+
+	originalDB := DB
+	DB = db
+	t.Cleanup(func() { DB = originalDB })
+	require.NoError(t, db.AutoMigrate(&User{}))
+	t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(&User{})) })
+	require.NoError(t, db.Create(&User{Id: 61, Username: "renamed", AffCode: "test61"}).Error)
+	require.NoError(t, db.Create(&User{Id: 62, Username: "other", AffCode: "test62"}).Error)
+	// One user was renamed and another previously used their current name.
+	// The two filtered reports must not share cached totals, even after repair.
+	require.NoError(t, db.Create(&[]Log{
+		{Id: 60017, CreatedAt: day + 31, Type: LogTypeConsume, UserId: 61, Username: "former", Quota: 100, Other: estimated, ChannelId: 2, ModelName: "ds", Group: "pro"},
+		{Id: 60018, CreatedAt: day + 32, Type: LogTypeConsume, UserId: 62, Username: "renamed", Quota: 19},
+		{Id: 60019, CreatedAt: day + 33, Type: LogTypeConsume, UserId: 62, Quota: 100, Other: failed},
+		{Id: 60020, CreatedAt: day + 33, Type: LogTypeError, UserId: 61},
+	}).Error)
+	require.NoError(t, refreshDashboardFinanceHour(t.Context(), day))
+	require.NoError(t, db.Create(&[]Log{
+		{Id: 60021, CreatedAt: day + 34, Type: LogTypeConsume, UserId: 61, Quota: 15, Other: cancel},
+		{Id: 60022, CreatedAt: day + 35, Type: LogTypeConsume, UserId: 61, Quota: 12},
+		{Id: 60023, CreatedAt: day + 36, Type: LogTypeConsume, UserId: 62, Quota: 7},
+	}).Error)
+	f.StartTimestamp, f.EndTimestamp = day+31, day+36
+	for _, tc := range []struct {
+		user, result string
+		quota        int
+		count        int64
+	}{{"renamed", "", 127, 4}, {"other", "", 126, 3}, {"renamed", "success", 112, 2}, {"other", "success", 26, 2}, {"renamed", "", 127, 4}} {
+		f.Usernames, f.Result = []string{tc.user}, tc.result
+		report, err := SumUsedQuota(t.Context(), f, nil, true)
+		require.NoError(t, err)
+		assert.Equal(t, tc.quota, report.Quota)
+		require.NotNil(t, report.LiveTotal)
+		assert.Equal(t, tc.count, *report.LiveTotal)
+	}
+	f.ModelName, f.Channel, f.Group = "ds", 2, "pro"
+	scope, err := SumUsedQuota(t.Context(), f, nil, true)
+	require.NoError(t, err)
+	assert.Equal(t, 100, scope.Quota)
+	assert.EqualValues(t, 20, scope.Finance.FreeQuota)
+	assert.InDelta(t, 25, scope.Finance.CostQuota, 1e-8)
 }
 
 func TestRecordedLogFinanceAllowance(t *testing.T) {

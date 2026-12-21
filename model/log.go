@@ -1001,7 +1001,7 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	if err != nil {
 		return nil, 0, err
 	}
-	if filter.allModelLogs() && !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+	if (filter.allModelLogs() || filter.successfulModelLogs()) && !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		total, err = filter.countModelLogs(LOG_DB)
 	} else {
 		err = tx.Model(&Log{}).Count(&total).Error
@@ -1362,12 +1362,29 @@ func SumUsedQuota(ctx context.Context, filter LogFilter, userID *int, includeFin
 	if userID != nil {
 		owner = *userID
 	}
-	useLedger := includeFinance && userID == nil && filter.allModelLogs() && DashboardFinanceRollupEnabled() &&
-		filter.EndTimestamp > 0 && filter.EndTimestamp <= math.MaxInt64-3599 && filter.EndTimestamp-filter.StartTimestamp <= 31*86400
+	var scope logLedgerScope
+	useLedger := includeFinance && userID == nil && DashboardFinanceRollupEnabled() &&
+		filter.StartTimestamp > 0 && filter.EndTimestamp >= filter.StartTimestamp && filter.EndTimestamp <= math.MaxInt64-3599 && filter.EndTimestamp-filter.StartTimestamp <= 31*86400
+	if useLedger {
+		if err := filter.Validate(); err != nil {
+			return Stat{}, err
+		}
+		var err error
+		scope, useLedger, err = filter.ledgerScope(ctx)
+		if err != nil {
+			return Stat{}, err
+		}
+		if useLedger && scope.userID != 0 {
+			// Use the same resolved owner for rates, retries and invoice overlays.
+			filter.Username, filter.Usernames = "", nil
+			owner = scope.userID
+			userID = &owner
+		}
+	}
 	// Retry grouping hides only unpaid failures. It is needed for visible row
 	// counts and request filters, but never for an unfiltered ledger total.
 	// Apply settled provider bills, including paid failures, below as usual.
-	if !useLedger || filter.Live {
+	if !useLedger || (filter.Live && filter.Result == "") {
 		var err error
 		filter, err = filter.withRetries(ctx, owner)
 		if err != nil {
@@ -1388,7 +1405,7 @@ func SumUsedQuota(ctx context.Context, filter LogFilter, userID *int, includeFin
 	}
 	if includeFinance && filter.Source != LogSourceTest {
 		if useLedger {
-			stat, err = filter.ledgerStat(ctx)
+			stat, err = filter.ledgerStat(ctx, scope)
 			if errors.Is(err, errDashboardLedgerLimit) {
 				stat, err = logFinanceStat(tx)
 			}
@@ -1398,7 +1415,7 @@ func SumUsedQuota(ctx context.Context, filter LogFilter, userID *int, includeFin
 		if err == nil {
 			err = applySub2APIBillStat(ctx, tx, &stat, filter.StartTimestamp, filter.EndTimestamp)
 		}
-		if err == nil && Sub2APIStorageReady() {
+		if err == nil && filter.Result != "success" && Sub2APIStorageReady() {
 			failed := LOG_DB.WithContext(ctx).Model(&Log{}).Where("logs.type = ?", LogTypeError)
 			if userID != nil {
 				failed = failed.Where("logs.user_id = ?", *userID)

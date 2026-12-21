@@ -219,7 +219,8 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 			t.Run("historical receipts and task refunds", func(t *testing.T) {
 				logs := []model.Log{{Id: 101, UserId: 1, CreatedAt: now, Type: model.LogTypeConsume, Quota: 10}, {Id: 102, UserId: 1, CreatedAt: now, Type: model.LogTypeConsume, Quota: 50}, {Id: 103, UserId: 1, CreatedAt: now, Type: model.LogTypeRefund, Quota: 15}, {Id: 104, UserId: 1, CreatedAt: now, Type: model.LogTypeConsume, Quota: 500, DailyQuotaRecorded: true}}
 				require.NoError(t, db.Create(&logs).Error)
-				require.NoError(t, db.Model(&model.Log{}).Where("id = ?", 101).Update("daily_quota_recorded", nil).Error)
+				require.NoError(t, db.Model(&model.Log{}).Where("id = ?", 101).Updates(map[string]any{"daily_quota_recorded": nil, "daily_quota_started_at": nil}).Error)
+				require.NoError(t, db.Create(&model.Log{Id: 105, UserId: 1, CreatedAt: day - 1, Type: model.LogTypeConsume, Quota: 900}).Error)
 				require.NoError(t, db.Create(&model.SatelliteLogReceipt{SourceNode: "daily-us2", Kind: "log", SourceID: "900", TargetID: 102, PayloadHash: "historical"}).Error)
 				done, err := model.PrepareDailyQuotaHistory(ctx)
 				require.NoError(t, err)
@@ -331,7 +332,7 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 					assert.JSONEq(t, `{"root_info":{"node_name":"primary"}}`, recovery.Other, "disabled logging retains only node metadata, without request contents")
 					assert.Equal(t, start, recovery.DailyQuotaStartedAt)
 					if actual == 0 {
-						require.NoError(t, db.Model(&model.Log{}).Where("id = ?", recovery.Id).Update("created_at", day-1).Error)
+						require.NoError(t, db.Model(&model.Log{}).Where("id = ?", recovery.Id).Updates(map[string]any{"created_at": day - 1, "daily_quota_recorded": nil}).Error)
 					}
 					_, err := model.PrepareDailyQuotaHistory(ctx)
 					require.NoError(t, err)
