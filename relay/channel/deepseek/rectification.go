@@ -173,14 +173,16 @@ func RectifyRequest(c *gin.Context, info *relaycommon.RelayInfo, body []byte, fo
 		(format != types.RelayFormatOpenAI && format != types.RelayFormatOpenAIResponses) {
 		return body
 	}
+	if format == types.RelayFormatOpenAIResponses {
+		// This path only needs tool repair, without thinking placeholders.
+		result, _ = finalizeResponsesReplay(c, info, body, ojson.GetBytesNoCopy(body, "input"), false)
+		return result
+	}
 	// Hooks or overrides can replace messages, so examine the actual wire
 	// representation here. The same history must produce the same edits
 	// independent of the worker load and the size of earlier tool outputs.
 	started := time.Now()
 	stats := service.RectificationStats{Path: "wire"}
-	if format == types.RelayFormatOpenAIResponses {
-		stats.Path = "responses"
-	}
 	defer func() {
 		if recover() != nil {
 			stats.SkipReason = "internal_error"
@@ -194,9 +196,6 @@ func RectifyRequest(c *gin.Context, info *relaycommon.RelayInfo, body []byte, fo
 	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
 		stats.SkipReason = "canceled"
 		return body
-	}
-	if format == types.RelayFormatOpenAIResponses {
-		return rectifyResponsesTools(c, info.ChannelId, body)
 	}
 	type replacement struct {
 		start, end int
@@ -350,141 +349,89 @@ func plainReasoningSummary(block ojson.Result) (string, bool) {
 	return text.String(), true
 }
 
-// An edit only holds offsets into the original, immutable wire body.
-// A zero userEnd denotes the existing empty assistant separator repair.
-type toolPairEdit struct {
-	id                               string
-	start, userEnd, outputStart, end int
-}
-
-// A user interrupt may be recorded before the tool's cancellation result.
-// Detect candidates without decoding arguments, outputs or message content.
-func interruptedToolPairs(input ojson.Result) []toolPairEdit {
-	var edits []toolPairEdit
-	var call ojson.Result
-	var gap toolPairEdit
-	var previousCall, parallel bool
-	for item := range input.Values() {
-		if !item.IsObject() {
-			return nil
-		}
-		kind := item.Get("type").Str
-		if kind == "function_call" {
-			call = item
-			gap = toolPairEdit{}
-			parallel = previousCall
-			previousCall = true
+// The only fixable gap is one empty assistant separator, or a run of
+// user messages between a function call and its own cancellation result.
+// Check references throughout the replay before moving any output.
+func rectifyInterruptedTools(items []replayItem) (moved, removed bool) {
+	type pair struct {
+		id            string
+		start, output int
+		empty         bool
+	}
+	var pairs []pair
+	for i := 0; i+2 < len(items); i++ {
+		if items[i].kind != "function_call" {
 			continue
 		}
-		previousCall = kind == "custom_tool_call"
-		if !call.Exists() {
+		first := i + 1
+		if items[first].kind != "" && items[first].kind != "message" {
 			continue
 		}
-		if kind == "" || kind == "message" {
-			if !parallel && (gap.start == 0 || gap.userEnd != 0) && isResponsesUserMessage(item) {
-				if gap.start == 0 {
-					gap.start = item.Index
-				}
-				gap.userEnd = item.Index + len(item.Raw)
+		last := first + 1
+		gap := ojson.Parse(items[first].raw)
+		empty := emptyAssistantSeparator(gap)
+		if !empty {
+			if i > 0 && (items[i-1].kind == "function_call" || items[i-1].kind == "custom_tool_call") {
 				continue
 			}
-			if gap.start == 0 && emptyAssistantSeparator(item) {
-				gap.start = item.Index
+			if !isResponsesUserMessage(gap) {
 				continue
 			}
-		}
-		if kind == "function_call_output" && gap.start != 0 {
-			id := call.Get("call_id").Str
-			if strings.TrimSpace(id) != "" && item.Get("call_id").Str == id {
-				output := item.Get("output")
-				if (output.Type == ojson.String || output.IsArray()) && rectificationObject(call.Raw) && rectificationObject(item.Raw) {
-					gap.id = id
-					gap.outputStart = item.Index
-					gap.end = item.Index + len(item.Raw)
-					edits = append(edits, gap)
-				}
+			for last < len(items) && (items[last].kind == "" || items[last].kind == "message") && isResponsesUserMessage(ojson.Parse(items[last].raw)) {
+				last++
 			}
 		}
-		call = ojson.Result{}
+		if last == len(items) || items[last].kind != "function_call_output" {
+			continue
+		}
+		call, output := items[i].fields, items[last].fields
+		id := ojson.Get(call, "call_id").Str
+		if strings.TrimSpace(id) == "" || ojson.Get(output, "call_id").Str != id {
+			continue
+		}
+		value := ojson.Get(output, "output")
+		if (value.Type != ojson.String && !value.IsArray()) || !rectificationObject(call) || !rectificationObject(output) {
+			continue
+		}
+		pairs = append(pairs, pair{id, first, last, empty})
 	}
-	return edits
-}
-
-func rectifyResponsesTools(c *gin.Context, channelID int, body []byte) []byte {
-	input := ojson.GetBytesNoCopy(body, "input")
-	if !input.IsArray() {
-		return body
+	if len(pairs) == 0 {
+		return false, false
 	}
-	edits := interruptedToolPairs(input)
-	if len(edits) == 0 || !ojson.ValidBytes(body) || !rectificationObject(ojson.GetBytesNoCopy(body, "@this").Raw) {
-		return body
+	uses := make(map[string]int, len(pairs))
+	for _, p := range pairs {
+		uses[p.id] = 0
 	}
-	// Check the entire replay, including later turns, before changing any
-	// pair. Missing IDs on unrelated items are not tool associations.
-	uses := make(map[string]int, len(edits))
-	for _, edit := range edits {
-		uses[edit.id] = 0
-	}
-	for item := range input.Values() {
-		id := item.Get("call_id")
+	for _, item := range items {
+		id := ojson.Get(item.fields, "call_id")
 		if !id.Exists() {
 			continue
 		}
 		// Get returns the first match. Only inspect the remaining keys when
 		// a second ID is possible, including a Unicode-escaped field name.
 		// Iterating every value would also unescape every large tool output.
-		tail := item.Raw[id.Index-item.Index+len(id.Raw):]
-		if (strings.Contains(tail, `"call_id"`) || strings.Contains(tail, `\u`)) && !rectificationObject(item.Raw) {
-			return body
+		tail := item.fields[id.Index+len(id.Raw):]
+		if (strings.Contains(tail, `call_id"`) || strings.Contains(tail, `\u00`)) && !rectificationObject(item.fields) {
+			return false, false
 		}
 		if _, ok := uses[id.Str]; ok {
 			uses[id.Str]++
 		}
 	}
-	var out bytes.Buffer
-	start := 0
-	var moved, removed bool
-	for _, gap := range edits {
-		if uses[gap.id] != 2 {
+	for _, p := range pairs {
+		if uses[p.id] != 2 {
 			continue
 		}
-		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
-			return body
-		}
-		if out.Len() == 0 {
-			out.Grow(len(body))
-		}
-		out.Write(body[start:gap.start])
-		out.Write(body[gap.outputStart:gap.end])
-		if gap.userEnd == 0 {
+		if p.empty {
+			items[p.output].prefix = items[p.start].prefix
+			items[p.start] = replayItem{}
 			removed = true
 		} else {
-			out.Write(body[gap.userEnd:gap.outputStart])
-			out.Write(body[gap.start:gap.userEnd])
+			moveReplayItem(items, p.output, p.start)
 			moved = true
 		}
-		start = gap.end
 	}
-	if start == 0 {
-		return body
-	}
-	out.Write(body[start:])
-	if c != nil {
-		for _, rule := range []struct {
-			name    string
-			applied bool
-		}{
-			{"deepseek_empty_tool_separator", removed},
-			{"deepseek_tool_output_order", moved},
-		} {
-			if !rule.applied {
-				continue
-			}
-			service.RequestPolicy(c).AddEvent(service.PolicyEvent{ChannelID: channelID, Rule: rule.name,
-				Decision: service.PolicyDecision{Action: "rectify", Reason: rule.name, Source: "deepseek_rectifier_v1"}})
-		}
-	}
-	return out.Bytes()
+	return moved, removed
 }
 
 func isResponsesUserMessage(v ojson.Result) bool {

@@ -8,7 +8,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
-	"github.com/QuantumNous/new-api/relay/channel/deepseek"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -86,9 +85,8 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 			return nil, nil, nil, newAPIErrorFromParamOverride(err)
 		}
 	}
-	jsonData = deepseek.RectifyRequest(c, info, jsonData, types.RelayFormatOpenAIResponses)
 	if finalizer, ok := adaptor.(relaychannel.ResponsesRequestFinalizer); ok {
-		jsonData, err = finalizer.FinalizeResponsesRequest(info, jsonData)
+		jsonData, err = finalizer.FinalizeResponsesRequest(c, info, jsonData)
 		if err != nil {
 			return nil, nil, nil, newConvertRequestFailedError(c, info, err)
 		}

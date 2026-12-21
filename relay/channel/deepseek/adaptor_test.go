@@ -839,11 +839,11 @@ func TestDeepSeekResponsesJSONAndEffort(t *testing.T) {
 		{`"input":[{"role":"user","content":"Reply","content":"Ambiguous"}]`, ""},
 	} {
 		body := []byte(`{"model":"deepseek-flash","reasoning":{"effort":"Low"},"text":{"format":{"type":"json_object"}},` + tc.input + `}`)
-		normalized, err := a.FinalizeResponsesRequest(info, body)
+		normalized, err := a.FinalizeResponsesRequest(nil, info, body)
 		require.NoError(t, err)
 		assert.Equal(t, "low", ojson.GetBytes(normalized, "reasoning.effort").String())
 		assert.Equal(t, "Low", ojson.GetBytes(body, "reasoning.effort").String())
-		repeated, err := a.FinalizeResponsesRequest(info, normalized)
+		repeated, err := a.FinalizeResponsesRequest(nil, info, normalized)
 		require.NoError(t, err)
 		assert.Equal(t, normalized, repeated)
 		if tc.path != "" {
@@ -1101,7 +1101,7 @@ func TestDeepSeekResponsesCompletesThinkingToolHistory(t *testing.T) {
 			wire, err := common.Marshal(actual)
 			require.NoError(t, err)
 			inputBeforeFinalization := ojson.GetBytes(wire, "input").Raw
-			wire, err = (&deepseek.Adaptor{}).FinalizeResponsesRequest(info, wire)
+			wire, err = (&deepseek.Adaptor{}).FinalizeResponsesRequest(nil, info, wire)
 			require.NoError(t, err)
 			var finalized dto.OpenAIResponsesRequest
 			require.NoError(t, common.Unmarshal(wire, &finalized))
@@ -1116,7 +1116,7 @@ func TestDeepSeekResponsesCompletesThinkingToolHistory(t *testing.T) {
 			if strings.Contains(test.input, `9007199254740993`) {
 				assert.Contains(t, string(actual.Input), `9007199254740993`, "unknown integer precision must survive repair")
 			}
-			again, err := (&deepseek.Adaptor{}).FinalizeResponsesRequest(info, wire)
+			again, err := (&deepseek.Adaptor{}).FinalizeResponsesRequest(nil, info, wire)
 			require.NoError(t, err)
 			assert.Equal(t, wire, again, "repeated finalization must not duplicate reasoning")
 		})
@@ -1479,7 +1479,7 @@ func TestResponsesReasoningReplay(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		data, err = (&deepseek.Adaptor{}).FinalizeResponsesRequest(info, data)
+		data, err = (&deepseek.Adaptor{}).FinalizeResponsesRequest(nil, info, data)
 		if err != nil {
 			return nil, err
 		}
@@ -1594,7 +1594,7 @@ func BenchmarkResponsesReasoningReplay(b *testing.B) {
 				b.SetBytes(int64(len(data)))
 				b.ResetTimer()
 				for b.Loop() {
-					_, err := adaptor.FinalizeResponsesRequest(nil, data)
+					_, err := adaptor.FinalizeResponsesRequest(nil, nil, data)
 					if err != nil {
 						b.Fatal(err)
 					}

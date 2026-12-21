@@ -880,7 +880,7 @@ func testChannelModelAttempt(ctx context.Context, channel *model.Channel, testUs
 
 	if info.RelayMode == relayconstant.RelayModeResponses || info.RelayMode == relayconstant.RelayModeResponsesCompact {
 		if finalizer, ok := adaptor.(relaychannel.ResponsesRequestFinalizer); ok {
-			jsonData, err = finalizer.FinalizeResponsesRequest(info, jsonData)
+			jsonData, err = finalizer.FinalizeResponsesRequest(c, info, jsonData)
 			if err != nil {
 				return testResult{
 					context:     c,

@@ -553,12 +553,23 @@ func TestDeepSeekRectificationInterruptedTool(t *testing.T) {
 	const parallel = `{"type":"function_call","name":"other","call_id":"tool_2","arguments":"{}"}`
 	const priorOutput = `{"type":"function_call_output","name":"unrelated","output":"previous"}`
 	const nextResult = `{"type":"function_call_output","call_id":"tool_2","output":[]}`
+	payload := strings.Repeat(`工具输出\n\"call_id\":\"tool_1\"\\`, 64)
+	longCall := `{"arguments":"` + payload + `","type":"function_call","call_id":"tool_1","name":"write_stdin"}`
+	wideOutput := `{"extra":"` + payload + `","type":"function_call_output","call_id":"tool_1","output":"result"}`
+	longOutput := `{"call_id":"tool_1","output":"` + payload + `","type":"function_call_output"}`
+	arrayOutput := `{"type":"function_call_output","output" : [{"type":"input_text","text":"` + payload + `"}],"call_id":"tool_1"}`
 	const start = " \n" + `{"model":"deepseek-flash","temperature":0.0,"stream":false,"input":[ `
 	const end = ` ],"opaque":{"value":9007199254740993}}`
 	for _, tc := range []struct {
 		name, items, want string
 	}{
 		{"interrupted with one user", interrupted, repaired},
+		{"long arguments and metadata", longCall + "," + first + "," + wideOutput, longCall + "," + wideOutput + "," + first},
+		{"escaped output before type", call + "," + first + "," + longOutput, call + "," + longOutput + "," + first},
+		{"large array result", call + "," + first + "," + arrayOutput, call + "," + arrayOutput + "," + first},
+		{"oversized non-result", call + "," + first + `,{"type":"function_call_output","output":{"text":"` + payload + `"},"call_id":"tool_1"}`, ""},
+		{"duplicate id after long output", call + "," + first + "," + strings.TrimSuffix(longOutput, "}") + `,"call_id":"other"}`, ""},
+		{"long result without output", call + "," + first + `,{"type":"function_call_output","data":"` + payload + `","call_id":"tool_1"}`, ""},
 		{"preserve whitespace and multiple users", call + ",\n " + first + ", " + second + ",\t" + result, call + ",\n " + result + ",\t" + first + ", " + second},
 		{"independent pairs", priorOutput + "," + interrupted + "," + parallel + "," + second + "," + nextResult, priorOutput + "," + repaired + "," + parallel + "," + nextResult + "," + second},
 		{"no return", call + "," + first, ""},
@@ -648,18 +659,21 @@ func TestDeepSeekRectificationLargeResponses(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	policy := service.RequestPolicy(c)
 	policy.AddEvent(service.PolicyEvent{Decision: service.PolicyDecision{Action: "attempt"}})
-	got := deepseek.RectifyRequest(c, info, raw, types.RelayFormatOpenAIResponses)
+	adaptor := &deepseek.Adaptor{}
+	got, err := adaptor.FinalizeResponsesRequest(c, info, raw)
+	require.NoError(t, err)
 	events := policy.Events()
 	require.Len(t, events, 2)
 	require.NotNil(t, events[0].Rectification)
 	assert.Equal(t, "responses", events[0].Rectification.Path)
 	assert.Empty(t, events[0].Rectification.SkipReason)
 	assert.Equal(t, "deepseek_tool_output_order", events[1].Rule)
-	require.True(t, bytes.Equal(got, []byte(prefix+call+","+output+","+user+"]}")), "the long prefix must remain byte-identical")
+	const reasoning = `{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":" "}]}`
+	require.True(t, bytes.Equal(got, []byte(prefix+reasoning+","+call+","+output+","+user+"]}")), "fix reasoning and tool order without changing the long prefix")
 	assert.True(t, bytes.HasSuffix(raw, []byte(call+","+user+","+output+"]}")))
-	final, err := (&deepseek.Adaptor{}).FinalizeResponsesRequest(info, got)
+	again, err := adaptor.FinalizeResponsesRequest(nil, info, got)
 	require.NoError(t, err)
-	assert.True(t, bytes.HasSuffix(final, []byte(call+","+output+","+user+"]}")), "reasoning normalization must preserve the repaired pair")
+	assert.True(t, bytes.Equal(got, again), "replaying a repaired history must be idempotent")
 }
 
 func TestDeepSeekRectificationResponsesWire(t *testing.T) {
