@@ -18,6 +18,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// A read only requests missing hours. Run the actual projector and stop
+// it before asserting reads that include unprojected or repaired entries.
+func awaitFinanceReport(t *testing.T, from, to int64) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		model.WarmDashboardFinanceHours(ctx)
+	}()
+	defer func() { cancel(); <-done }()
+	require.Eventually(t, func() bool {
+		return model.AttachQuotaFinance(ctx, nil, from, to, "", false) == nil
+	}, 20*time.Second, 50*time.Millisecond)
+}
+
 // Reconciliation changes administrator cost projections, never the original
 // request charges. The immutable log store may be a different database engine.
 func TestSub2APIBillFinanceDatabaseMatrix(t *testing.T) {
@@ -97,6 +113,9 @@ func TestSub2APIBillFinanceDatabaseMatrix(t *testing.T) {
 				assert.Nil(t, bill.CostQuota)
 			}
 			filter := model.LogFilter{StartTimestamp: hour, EndTimestamp: hour + 3599}
+			if model.DashboardFinanceRollupEnabled() {
+				awaitFinanceReport(t, hour, hour+3599)
+			}
 			require.NoError(t, model.AttachQuotaFinance(t.Context(), nil, hour, hour+3599, "", false))
 			warm, err := model.SumUsedQuota(t.Context(), filter, nil, true)
 			require.NoError(t, err)
@@ -142,8 +161,10 @@ func TestSub2APIBillFinanceDatabaseMatrix(t *testing.T) {
 			require.Len(t, restored, 3, "repair restores an interrupted enqueue without duplicating settled bills")
 			assert.Nil(t, restored[2].CostQuota)
 			want := model.DashboardFinance{CostQuota: 10.25, ProfitQuota: 289.75, CoveredRevenueQuota: 300, RecordedCount: 3, ActualCount: 2, EstimatedCount: 1}
-			for range 2 {
-				stat, err := model.SumUsedQuota(t.Context(), filter, nil, true)
+			for _, category := range []string{"", "model"} {
+				query := filter
+				query.Category = category
+				stat, err := model.SumUsedQuota(t.Context(), query, nil, true)
 				require.NoError(t, err)
 				assert.Equal(t, 300, stat.Quota)
 				assert.Equal(t, &want, stat.Finance)
@@ -977,23 +998,7 @@ func TestLogStatFinanceDatabaseMatrix(t *testing.T) {
 			require.True(t, model.DashboardFinanceRollupEnabled())
 			// Start the real projector after the rolling-rate checks so preparation
 			// time cannot move their recent requests outside the 60-second window.
-			awaitFinanceReport := func() {
-				t.Helper()
-				workerCtx, stopWorker := context.WithCancel(context.Background())
-				workerDone := make(chan struct{})
-				go func() {
-					defer close(workerDone)
-					model.WarmDashboardFinanceHours(workerCtx)
-				}()
-				// Do not let a worker race the pending-tail assertions below.
-				defer func() { stopWorker(); <-workerDone }()
-				// A read queues missing/invalidated hours; the background worker
-				// must publish them before the report becomes readable.
-				require.Eventually(t, func() bool {
-					return model.AttachQuotaFinance(t.Context(), nil, hour, hour+7199, "", false) == nil
-				}, 20*time.Second, 50*time.Millisecond)
-			}
-			awaitFinanceReport()
+			awaitFinanceReport(t, hour, hour+7199)
 			filter := model.LogFilter{StartTimestamp: start, EndTimestamp: start + 4}
 			warm, err := model.SumUsedQuota(context.Background(), filter, nil, true)
 			require.NoError(t, err)
@@ -1006,7 +1011,7 @@ func TestLogStatFinanceDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, 470, mixed.Quota)
 			assert.Equal(t, &model.DashboardFinance{CostQuota: 65, CoveredRevenueQuota: 200, ProfitQuota: 135, RecordedCount: 3, ActualCount: 1, EstimatedCount: 2, UnrecordedCount: 3}, mixed.Finance)
 			require.NoError(t, logDB.Delete(&late).Error)
-			awaitFinanceReport()
+			awaitFinanceReport(t, hour, hour+7199)
 			repaired, err := model.SumUsedQuota(context.Background(), filter, nil, true)
 			require.NoError(t, err)
 			assert.Equal(t, 420, repaired.Quota)

@@ -267,9 +267,82 @@ func TestDashboardFinanceRollup(t *testing.T) {
 				require.NoError(t, db.First(&published, "hour = ?", last).Error)
 				assert.True(t, dashboardLedgerHourReady(published))
 			})
-
+			t.Run("model-log-stat", func(t *testing.T) { testModelLogLedgerStat(t, db) })
 		})
 	}
+}
+
+func testModelLogLedgerStat(t *testing.T, db *gorm.DB) {
+	t.Setenv("DASHBOARD_BUSINESS_SOURCE", "")
+	const day int64 = 60 * 86400
+	const estimated = `{"free_quota":20,"admin_info":{"cost":{"free_quota":20,"cost_ratio":1,"base_quota":100,"cost_quota":25,"revenue_quota":80,"profit_quota":55,"estimated":true}}}`
+	const actual = `{"admin_info":{"cost":{"source":"upstream_bill","cost_quota":7,"revenue_quota":50,"profit_quota":43,"estimated":false}}}`
+	initial := []Log{
+		{Id: 60001, CreatedAt: day + 1, Type: LogTypeConsume, Quota: 10, ModelName: "earlier"},
+		{Id: 60003, CreatedAt: day + 10, Type: LogTypeConsume, Quota: 100, ModelName: "ds", Other: estimated},
+		{Id: 60004, CreatedAt: day + 11, Type: LogTypeConsume, Quota: 500, TokenName: "模型测试", Content: "模型测试"},
+		{Id: 60005, CreatedAt: day + 12, Type: LogTypeTestConsume, Quota: 800},
+		{Id: 60006, CreatedAt: day + 13, Type: LogTypeError},
+		{Id: 60007, CreatedAt: day + 14, Type: LogTypeError},
+		{Id: 60008, CreatedAt: day + 3600, Type: LogTypeConsume, Quota: 50, Other: actual, TokenId: 10, TokenName: "模型测试", Content: "模型测试"},
+		{Id: 60009, CreatedAt: day + 3601, Type: LogTypeConsume, Quota: 900},
+	}
+	require.NoError(t, db.Create(&initial).Error)
+	f := LogFilter{Source: LogSourceUsage, Category: "model", Live: true, AdminSelfView: true, StartTimestamp: day + 10, EndTimestamp: day + 3600,
+		ModelNames: []string{}, retries: &logRetryProjection{hidden: []int{60006}}}
+	verify := func(quota int, count int64, free int64, cost, profit float64, recorded, missing int64) {
+		t.Helper()
+		stat, err := SumUsedQuota(t.Context(), f, nil, true)
+		require.NoError(t, err)
+		require.NotNil(t, stat.LiveTotal)
+		require.NotNil(t, stat.Finance)
+		assert.Equal(t, quota, stat.Quota)
+		assert.Equal(t, count, *stat.LiveTotal)
+		assert.Equal(t, free, stat.Finance.FreeQuota)
+		assert.InDelta(t, cost, stat.Finance.CostQuota, 1e-8)
+		assert.InDelta(t, profit, stat.Finance.ProfitQuota, 1e-8)
+		assert.Equal(t, recorded, stat.Finance.RecordedCount)
+		assert.Equal(t, missing, stat.Finance.UnrecordedCount)
+		rows, total, err := GetAllLogs(f, 0, 100)
+		require.NoError(t, err)
+		assert.Equal(t, count, total)
+		assert.Len(t, rows, int(count))
+	}
+	verify(150, 3, 20, 32, 98, 2, 0)
+	require.NoError(t, refreshDashboardFinanceHour(t.Context(), day))
+	require.NoError(t, refreshDashboardFinanceHour(t.Context(), day+3600))
+	verify(150, 3, 20, 32, 98, 2, 0)
+	tail := []Log{
+		{Id: 60010, CreatedAt: day + 15, Type: LogTypeConsume, Quota: 12, Other: `{"free_quota":5}`},
+		{Id: 60011, CreatedAt: day + 2, Type: LogTypeConsume, Quota: 80},
+		{Id: 60012, CreatedAt: day + 17, Type: LogTypeConsume, Quota: 60, TokenName: "模型测试", Content: "模型测试"},
+	}
+	require.NoError(t, db.Create(&tail).Error)
+	verify(162, 4, 25, 32, 98, 2, 1)
+	// The late ID is below the cached watermark. Recomputing only its
+	// affected hour must still include both it and the unprojected tail.
+	require.NoError(t, db.Create(&Log{Id: 60002, CreatedAt: day + 18, Type: LogTypeConsume, Quota: 50, Other: actual}).Error)
+	verify(212, 5, 25, 39, 141, 3, 1)
+	require.NoError(t, refreshDashboardFinanceHour(t.Context(), day))
+	verify(212, 5, 25, 39, 141, 3, 1)
+	filtered := f
+	filtered.ModelNames = []string{"ds"}
+	subset, err := SumUsedQuota(t.Context(), filtered, nil, true)
+	require.NoError(t, err)
+	assert.Equal(t, 100, subset.Quota)
+	owner := 99
+	personal, err := SumUsedQuota(t.Context(), f, &owner, true)
+	require.NoError(t, err)
+	assert.Zero(t, personal.Quota)
+	require.NoError(t, db.Model(&Log{}).Where("id = ?", 60003).Update("other", "{}").Error)
+	verify(212, 5, 5, 14, 86, 2, 2)
+	require.NoError(t, db.Delete(&Log{}, 60002).Error)
+	verify(162, 4, 5, 7, 43, 1, 2)
+	f.Live = false
+	stat, err := SumUsedQuota(t.Context(), f, nil, true)
+	require.NoError(t, err)
+	assert.Nil(t, stat.LiveTotal)
+	assert.Equal(t, 162, stat.Quota)
 }
 
 func TestRecordedLogFinanceAllowance(t *testing.T) {

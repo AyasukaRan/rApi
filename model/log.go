@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"io"
 	"math"
 	"slices"
@@ -1000,7 +1001,11 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	if err != nil {
 		return nil, 0, err
 	}
-	err = tx.Model(&Log{}).Count(&total).Error
+	if filter.allModelLogs() && !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		total, err = filter.countModelLogs(LOG_DB)
+	} else {
+		err = tx.Model(&Log{}).Count(&total).Error
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1375,7 +1380,15 @@ func SumUsedQuota(ctx context.Context, filter LogFilter, userID *int, includeFin
 		return stat, err
 	}
 	if includeFinance && filter.Source != LogSourceTest {
-		stat, err = logFinanceStat(tx)
+		if userID == nil && filter.allModelLogs() && DashboardFinanceRollupEnabled() &&
+			filter.EndTimestamp > 0 && filter.EndTimestamp <= math.MaxInt64-3599 && filter.EndTimestamp-filter.StartTimestamp <= 31*86400 {
+			stat, err = filter.ledgerStat(ctx)
+			if errors.Is(err, errDashboardLedgerLimit) {
+				stat, err = logFinanceStat(tx)
+			}
+		} else {
+			stat, err = logFinanceStat(tx)
+		}
 		if err == nil {
 			err = applySub2APIBillStat(ctx, tx, &stat, filter.StartTimestamp, filter.EndTimestamp)
 		}
@@ -1408,7 +1421,7 @@ func SumUsedQuota(ctx context.Context, filter LogFilter, userID *int, includeFin
 		common.SysError(common.LogText("failed to query rpm/tpm stat: %s", err.Error()))
 		return Stat{}, common.NewMessage("Failed to query statistics")
 	}
-	if filter.Live {
+	if filter.Live && stat.LiveTotal == nil {
 		// Rates and spending cover consumption only. A live table includes
 		// errors and other visible types as well, just like its snapshot.
 		q := LOG_DB.WithContext(ctx).Model(&Log{})
