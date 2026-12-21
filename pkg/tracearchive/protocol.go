@@ -18,7 +18,8 @@ import (
 )
 
 const (
-	Day            = 86400
+	Hour           = 3600
+	Day            = 24 * Hour
 	MaxBody        = 32 << 20
 	MaxChunk       = 32 << 10
 	MaxRecords     = MaxBody/(2<<10) + 1
@@ -87,7 +88,7 @@ func Fetch(ctx context.Context, bucket int64, refs []Reference, limit int) ([][]
 }
 
 func Read(ctx context.Context, client *http.Client, bucket int64, refs []Reference, limit int) ([][]byte, error) {
-	if bucket < 0 || bucket%Day != 0 || len(refs) == 0 || len(refs) > MaxRecords || limit <= 0 || limit > MaxBody {
+	if bucket < 0 || bucket%Hour != 0 || len(refs) == 0 || len(refs) > MaxRecords || limit <= 0 || limit > MaxBody {
 		return nil, ErrInvalid
 	}
 	buf := make([]byte, 0, len(refs)*64)
@@ -138,7 +139,7 @@ func Handler(lookup func(context.Context, int64, []Reference) ([][]byte, error))
 	slots := make(chan struct{}, 4)
 	mux.HandleFunc("POST /v1/read/{day}", func(w http.ResponseWriter, r *http.Request) {
 		bucket, err := strconv.ParseInt(r.PathValue("day"), 10, 64)
-		if err != nil || bucket < 0 || bucket%Day != 0 || r.ContentLength <= 0 || r.ContentLength > MaxRecords*64 || r.ContentLength%64 != 0 {
+		if err != nil || bucket < 0 || bucket%Hour != 0 || r.ContentLength <= 0 || r.ContentLength > MaxRecords*64 || r.ContentLength%64 != 0 {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}

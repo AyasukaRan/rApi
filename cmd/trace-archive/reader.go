@@ -103,6 +103,36 @@ type reader struct {
 	store   *store
 	mu      sync.Mutex
 	catalog catalog
+	recent  []catalog
+}
+
+func (r *reader) close() {
+	r.catalog.close()
+	for i := range r.recent {
+		r.recent[i].close()
+	}
+}
+
+// An hourly detail can point into a legacy daily pack. Keep their checked
+// index descriptors open across alternating lookups, without caching bodies.
+func (r *reader) useBucket(bucket int64) {
+	if r.catalog.bucket == bucket {
+		return
+	}
+	for i := range r.recent {
+		if r.recent[i].bucket == bucket {
+			r.catalog, r.recent[i] = r.recent[i], r.catalog
+			return
+		}
+	}
+	if r.catalog.bucket != 0 {
+		if len(r.recent) >= 3 {
+			r.recent[0].close()
+			r.recent = slices.Delete(r.recent, 0, 1)
+		}
+		r.recent = append(r.recent, r.catalog)
+	}
+	r.catalog = catalog{root: r.catalog.root, bucket: bucket}
 }
 
 type requestedRegion struct {
@@ -113,6 +143,7 @@ type requestedRegion struct {
 func (r *reader) resolve(ctx context.Context, bucket int64, refs []tracearchive.Reference) ([]requestedRegion, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.useBucket(bucket)
 	regions := make([]requestedRegion, len(refs))
 	for attempt := range 2 {
 		if attempt == 1 {

@@ -47,7 +47,7 @@ func (j job) checkReader(ctx context.Context, day int64, result auditResult) err
 // plaintext digest in pack order, using one sequential disk read per pack.
 func (j job) audit(ctx context.Context, c *catalog, bucket int64) (auditResult, error) {
 	var result auditResult
-	if !eligible(bucket, time.Now()) {
+	if !j.closed(bucket, time.Now()) {
 		return result, errors.New("archive day is still active")
 	}
 	if err := j.s.syncIndexes(ctx, j.dir, bucket); err != nil {
@@ -67,10 +67,12 @@ func (j job) audit(ctx context.Context, c *catalog, bucket int64) (auditResult, 
 	}
 	regions := make(map[part][]auditEntry)
 	// Both sources must be covered before a retirement pass is allowed.
-	for k, kind := range []string{chunks, legs} {
+	for k, kind := range j.sources() {
 		q := j.source(ctx, bucket, kind)
 		if kind == chunks {
 			q = q.Select("owner,digest,size")
+		} else if kind == details {
+			q = q.Select(detailColumns)
 		} else {
 			q = q.Select("id,trace_id,seq,body")
 		}
@@ -80,6 +82,7 @@ func (j job) audit(ctx context.Context, c *catalog, bucket int64) (auditResult, 
 		}
 		defer rows.Close()
 		for rows.Next() {
+			var ref tracearchive.Reference
 			var scope, digest string
 			var size int
 			if kind == chunks {
@@ -90,6 +93,14 @@ func (j job) audit(ctx context.Context, c *catalog, bucket int64) (auditResult, 
 					return result, tracearchive.ErrInvalid
 				}
 				result.Chunks++
+			} else if kind == details {
+				var raw []byte
+				ref, raw, err = scanDetail(rows)
+				if err != nil {
+					return result, err
+				}
+				size = len(raw)
+				result.Legs++
 			} else {
 				var id, seq int
 				var traceID string
@@ -105,9 +116,11 @@ func (j job) audit(ctx context.Context, c *catalog, bucket int64) (auditResult, 
 				}
 				result.Legs++
 			}
-			ref, err := tracearchive.NewReference(scope, digest)
-			if err != nil {
-				return result, err
+			if kind != details {
+				ref, err = tracearchive.NewReference(scope, digest)
+				if err != nil {
+					return result, err
+				}
 			}
 			loc, ok, err := c.find(ref.Key())
 			if err != nil {

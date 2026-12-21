@@ -20,13 +20,14 @@ func BackfillTraceConversationFilters(ctx context.Context) error {
 	for {
 		var batch []struct {
 			TraceId, RequestId, Headers, ConversationKey, ConversationTitle, InlineBody string
-			Seq                                                                         int
+			Id, Seq                                                                     int
+			CreatedAt                                                                   int64
 			Truncated                                                                   bool
 			BodyEncoding                                                                string
 			BodySize                                                                    int
 		}
 		err := model.ConversationTraceQuery(db).Where("conversation_client IS NULL AND trace_id > ?", last).
-			Select(`trace_id, request_id, seq, headers, conversation_key, conversation_title, truncated, body_encoding, body_size,
+			Select(`id, created_at, trace_id, request_id, seq, headers, conversation_key, conversation_title, truncated, body_encoding, body_size,
 				CASE WHEN COALESCE(body_encoding, '') = '' AND COALESCE(body_size, 0) <= 4096 THEN substr(body, 1, 4097) ELSE '' END AS inline_body`).
 			Order("trace_id").Limit(192).Scan(&batch).Error
 		if err != nil || len(batch) == 0 {
@@ -36,7 +37,11 @@ func BackfillTraceConversationFilters(ctx context.Context) error {
 		missing := make([]string, 0)
 		for i, row := range batch {
 			var header http.Header
-			if common.UnmarshalJsonStr(row.Headers, &header) == nil && len(header) > 0 {
+			leg := model.RequestTrace{Id: row.Id, Seq: row.Seq, TraceId: row.TraceId, CreatedAt: row.CreatedAt, Headers: row.Headers}
+			if err := leg.RestoreTraceHeaders(ctx); err != nil {
+				return err
+			}
+			if common.UnmarshalJsonStr(leg.Headers, &header) == nil && len(header) > 0 {
 				clients[i] = IdentifyRequestClient(header)
 			}
 			if (clients[i] == "" || clients[i] == "Normal HTTP") && row.RequestId != "" {

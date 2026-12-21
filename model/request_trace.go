@@ -189,17 +189,29 @@ func GetRequestTracesContext(ctx context.Context, traceId string) ([]*RequestTra
 // Metadata reads never transfer stored bodies or manifests from the database.
 // The explicit presence flag also covers historical inline rows without sizes.
 func GetRequestTraceMetadata(traceId string) ([]*RequestTrace, error) {
+	return GetRequestTraceMetadataContext(context.Background(), traceId)
+}
+
+func GetRequestTraceMetadataContext(ctx context.Context, traceId string) ([]*RequestTrace, error) {
 	if traceId == "" {
 		return nil, nil
 	}
 	var traces []*RequestTrace
-	err := LOG_DB.Model(&RequestTrace{}).
-		Select(`seq, attempt, direction, channel_id, format, method, url, status,
+	err := LOG_DB.WithContext(ctx).Model(&RequestTrace{}).
+		Select(`id, trace_id, created_at, seq, attempt, direction, channel_id, format, method, url, status,
 			headers, body_size, truncated, object_key, content_type,
 			CASE WHEN body_size > 0 AND content_type = '' THEN 1
-			WHEN body_encoding <> '' THEN 1 WHEN body <> '' THEN 1 ELSE 0 END AS has_body`).
+			WHEN body_encoding = 's3_empty_v2' THEN 0 WHEN body_encoding <> '' THEN 1 WHEN body <> '' THEN 1 ELSE 0 END AS has_body`).
 		Where("trace_id = ?", traceId).Order("seq asc").Find(&traces).Error
-	return traces, err
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range traces {
+		if err := t.RestoreTraceHeaders(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return traces, nil
 }
 
 // GetRequestTraceLeg fetches one leg, which is how a stored payload is served:

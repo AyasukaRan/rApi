@@ -53,7 +53,7 @@ func GetRequestTrace(c *gin.Context) {
 	var traces []*model.RequestTrace
 	var err error
 	if metadataOnly {
-		traces, err = model.GetRequestTraceMetadata(traceId)
+		traces, err = model.GetRequestTraceMetadataContext(c.Request.Context(), traceId)
 	} else {
 		traces, err = model.GetRequestTracesContext(c.Request.Context(), traceId)
 	}

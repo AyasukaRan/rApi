@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/tracearchive"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -159,7 +160,7 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	require.NoError(t, db.Model(&model.RequestTracePayloadChunk{}).Count(&hot).Error)
 	assert.Equal(t, chunkCount, hot)
 	r := reader{store: s, catalog: catalog{root: j.dir}}
-	defer r.catalog.close()
+	defer r.close()
 	listener, err := net.Listen("unix", socket)
 	require.NoError(t, err)
 	srv := http.Server{Handler: tracearchive.Handler(r.read)}
@@ -226,15 +227,145 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	window, err := s.readRange(ctx, object, len(data)-8, len(data), len(data))
 	require.NoError(t, err)
 	assert.Equal(t, "tailread", string(window))
+	// Re-archive a daily S3 reference and a chunk manifest alongside
+	// a newer hour. Header and body reads must survive either layout.
+	hourly := j
+	hourly.hourly = true
+	require.NoError(t, db.AutoMigrate(&model.SatelliteLogReceipt{}))
+	require.NoError(t, model.MigrateSatelliteLogSync())
+	require.NoError(t, model.MigrateSatelliteLogSync())
+	if dbType == common.DatabaseTypePostgreSQL {
+		require.NoError(t, db.Exec("CREATE VIEW rapi_retirable_trace_receipts AS SELECT * FROM satellite_log_receipts WHERE kind='trace' AND target_id>0 WITH LOCAL CHECK OPTION").Error)
+	}
+	hour := day + tracearchive.Hour
+	headers := "{\"X-Example\":[\"original\"]}"
+	require.NoError(t, db.Model(&trace).Updates(map[string]any{"headers": headers, "direction": model.TraceDirectionClientRequest, "body_size": len(a + b + a)}).Error)
+	hourChunk := shared
+	hourChunk.Owner, hourChunk.Bucket = "u:417", hour
+	require.NoError(t, db.Create(&hourChunk).Error)
+	nowManifest, err := common.Marshal(map[string]any{"owner": "u:417", "bucket": hour, "size": len(a), "chunks": []string{digestA}, "digest": digestA})
+	require.NoError(t, err)
+	fresh := model.RequestTrace{TraceId: "fresh", Seq: 1, CreatedAt: hour + 13, Direction: model.TraceDirectionClientRequest, BodyEncoding: "chunks_v1", Body: string(nowManifest), BodySize: int64(len(a)), Headers: headers}
+	require.NoError(t, db.Create(&fresh).Error)
+	empty := model.RequestTrace{TraceId: "fresh", Seq: 2, CreatedAt: hour + 31, Headers: headers}
+	require.NoError(t, db.Create(&empty).Error)
+	picked, err := hourly.pendingHour(ctx, day, hour+tracearchive.Hour)
+	require.NoError(t, err)
+	require.Equal(t, hour, picked)
+	require.False(t, hourly.closed(hour, time.Unix(hour+2*tracearchive.Hour-1, 0)))
+	require.True(t, hourly.closed(hour, time.Unix(hour+2*tracearchive.Hour, 0)))
+	for _, kind := range hourly.sources() {
+		_, err = hourly.stage(ctx, hour, kind)
+		require.NoError(t, err)
+	}
+	cat := catalog{root: j.dir}
+	proof, err := hourly.audit(ctx, &cat, hour)
+	require.NoError(t, err)
+	require.NoError(t, db.Model(&fresh).Update("headers", "changed").Error)
+	require.Error(t, hourly.retire(ctx, &cat, proof, details))
+	require.NoError(t, db.Model(&fresh).Update("headers", headers).Error)
+	cat.close()
+	require.NoError(t, hourly.archiveDay(ctx, hour))
+	require.NoError(t, hourly.archiveDay(ctx, day))
+	require.NoError(t, hourly.archiveDay(ctx, day))
+	picked, err = hourly.pendingHour(ctx, day, hour+tracearchive.Hour)
+	require.NoError(t, err)
+	assert.Zero(t, picked)
+	require.NoError(t, os.RemoveAll(j.dir))
+	meta, err := model.GetRequestTraceMetadata("fresh")
+	require.NoError(t, err)
+	require.Len(t, meta, 2)
+	assert.Equal(t, headers, meta[0].Headers)
+	assert.True(t, meta[0].HasBody)
+	assert.Empty(t, meta[0].Body)
+	assert.Equal(t, headers, meta[1].Headers)
+	assert.False(t, meta[1].HasBody)
+	restored, err := model.GetRequestTraces("fresh")
+	require.NoError(t, err)
+	require.Len(t, restored, 2)
+	assert.Equal(t, a, restored[0].Body)
+	assert.Empty(t, restored[1].Body)
+	gotAll, err = model.GetRequestTraces(trace.TraceId)
+	require.NoError(t, err)
+	require.Len(t, gotAll, 3)
+	assert.Equal(t, headers, gotAll[0].Headers)
+	assert.Equal(t, a+b+a, gotAll[0].Body)
+	assert.Equal(t, short, gotAll[1].Body)
+	assert.Equal(t, late.Body, gotAll[2].Body)
+	assert.True(t, gotAll[1].Truncated)
+	replay := model.RequestTrace{TraceId: "fresh", Seq: 3, CreatedAt: hour + 34, Body: "late hourly arrival", Headers: headers}
+	require.NoError(t, db.Create(&replay).Error)
+	require.NoError(t, hourly.archiveDay(ctx, hour))
+	got, err = model.GetRequestTraceLegContext(ctx, replay.TraceId, replay.Seq)
+	require.NoError(t, err)
+	assert.Equal(t, replay.Body, got.Body)
+	// Only a verified, closed trace is eligible for receipt compaction.
+	// Replays keep the exact pre-upgrade identity even after migration.
+	const node = "fixture-us"
+	eventBody, err := common.Marshal(model.RequestTrace{Id: 127, TraceId: "receipt-fixture", Seq: 1, CreatedAt: hour + 55, Body: "stored"})
+	require.NoError(t, err)
+	event := model.SatelliteLogEvent{ID: 127, Kind: "trace", SourceID: "127", Payload: eventBody}
+	require.NoError(t, model.ImportSatelliteTraceEvents(ctx, node, []model.SatelliteLogEvent{event}))
+	var claim model.SatelliteLogReceipt
+	require.NoError(t, db.Where("kind=? AND source_node=? AND source_id=?", "trace", node, "127").First(&claim).Error)
+	require.NoError(t, db.Model(&claim).Update("created_at", hour).Error)
+	claim.CreatedAt = hour
+	other := model.SatelliteLogReceipt{Kind: "log", SourceID: claim.SourceID, SourceNode: node, TargetID: claim.TargetID, CreatedAt: hour, PayloadHash: claim.PayloadHash}
+	require.NoError(t, db.Create(&other).Error)
+	cut := time.Now().Unix() - model.TraceReceiptGrace
+	count, err := j.archiveReceipts(ctx, cut)
+	require.NoError(t, err)
+	assert.Zero(t, count)
+	require.NoError(t, hourly.archiveDay(ctx, hour))
+	changed := claim
+	changed.PayloadHash = hashString([]byte("mismatch"))
+	require.Error(t, model.CompactTraceReceipts(db, node, []model.SatelliteLogReceipt{changed}, cut))
+	count, err = j.archiveReceipts(ctx, cut)
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+	require.NoError(t, model.ImportSatelliteTraceEvents(ctx, node, []model.SatelliteLogEvent{event}))
+	var receiptCount int64
+	require.NoError(t, db.Model(&model.SatelliteLogReceipt{}).Where("kind='trace'").Count(&receiptCount).Error)
+	assert.Zero(t, receiptCount)
+	require.NoError(t, db.Model(&model.SatelliteLogReceipt{}).Where("kind='log'").Count(&receiptCount).Error)
+	assert.EqualValues(t, 1, receiptCount)
+	conflict := event
+	conflict.Payload, err = common.Marshal(model.RequestTrace{Id: 127, TraceId: "receipt-fixture", Seq: 1, CreatedAt: hour + 55, Body: "conflict"})
+	require.NoError(t, err)
+	require.Error(t, model.ImportSatelliteTraceEvents(ctx, node, []model.SatelliteLogEvent{conflict}))
+	replayed, err := model.GetRequestTraces("receipt-fixture")
+	require.NoError(t, err)
+	require.Len(t, replayed, 1)
+	assert.Equal(t, "stored", replayed[0].Body)
+	var compact model.RequestTrace
+	require.NoError(t, db.First(&compact, fresh.Id).Error)
+	assert.Equal(t, digestA, compact.Body)
+	assert.NotContains(t, compact.Headers, "original")
+	require.NoError(t, db.Model(&fresh).Update("headers", compact.Headers+"0").Error)
+	_, err = model.GetRequestTraceLegContext(ctx, "fresh", 1)
+	require.Error(t, err)
+	require.NoError(t, db.Model(&fresh).Update("headers", compact.Headers).Error)
 	require.NoError(t, srv.Close())
 	_, err = model.GetRequestTraceLegContext(ctx, trace.TraceId, 2)
 	require.Error(t, err)
-	meta, err := model.GetRequestTraceMetadata(trace.TraceId)
-	require.NoError(t, err)
-	assert.Len(t, meta, 3)
-	require.NoError(t, db.Where("trace_id = ?", trace.TraceId).Delete(&model.RequestTrace{}).Error)
+	_, err = model.GetRequestTraceMetadata(trace.TraceId)
+	require.Error(t, err)
+	require.NoError(t, db.Where("trace_id IN ?", []string{trace.TraceId, "fresh", "receipt-fixture"}).Delete(&model.RequestTrace{}).Error)
 	require.NoError(t, j.expire(ctx, time.Unix(day+400*tracearchive.Day, 0)))
 	var remaining int
-	require.NoError(t, s.list(ctx, objectRoot, func(string, int64) error { remaining++; return nil }))
+	var receiptKeys []*string
+	require.NoError(t, s.list(ctx, objectRoot, func(k string, _ int64) error {
+		if strings.HasPrefix(k, objectRoot+"receipts/") {
+			receiptKeys = append(receiptKeys, &k)
+		} else {
+			remaining++
+		}
+		return nil
+	}))
 	assert.Zero(t, remaining)
+	require.Len(t, receiptKeys, 1, "receipt proofs outlive trace expiry")
+	for _, key := range receiptKeys {
+		_, err = s.api.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &s.bucket, Key: key})
+		require.NoError(t, err)
+	}
 }

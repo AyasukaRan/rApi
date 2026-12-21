@@ -83,16 +83,29 @@ type RequestSourceEvidence struct {
 func LookupRequestSource(ctx context.Context, id string) (*RequestSourceEvidence, error) {
 	db := LOG_DB.WithContext(ctx)
 	var result RequestSourceEvidence
+	var capture struct {
+		RequestSourceEvidence
+		Id, Seq int
+	}
 	arg := "?"
 	if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
 		arg = "BINARY ?" // Request IDs remain case-sensitive on case-insensitive columns.
 	}
 	trace := db.Model(&RequestTrace{}).
-		Select("request_id, trace_id, created_at, url, conversation_client AS recorded_source, CASE WHEN length(headers) <= 65536 THEN headers ELSE '' END AS headers").
+		Select("id, seq, request_id, trace_id, created_at, url, conversation_client AS recorded_source, CASE WHEN length(headers) <= 65536 THEN headers ELSE '' END AS headers").
 		Where("direction = ?", TraceDirectionClientRequest).Where("(trace_id = "+arg+" OR request_id = "+arg+")", id, id).
-		Order("created_at DESC, seq ASC, trace_id DESC").Limit(1).Scan(&result)
+		Order("created_at DESC, seq ASC, trace_id DESC").Limit(1).Scan(&capture)
 	if trace.Error != nil {
 		return nil, trace.Error
+	}
+	result = capture.RequestSourceEvidence
+	leg := RequestTrace{Id: capture.Id, Seq: capture.Seq, TraceId: result.TraceID, CreatedAt: result.CreatedAt, Headers: result.Headers}
+	if err := leg.RestoreTraceHeaders(ctx); err != nil {
+		return nil, err
+	}
+	result.Headers = leg.Headers
+	if len(result.Headers) > 65536 {
+		result.Headers = ""
 	}
 	if trace.RowsAffected > 0 && (result.RecordedSource != "" || result.RequestID == "") {
 		return &result, nil
@@ -246,20 +259,26 @@ func RecentUnidentifiedSourceRequests(ctx context.Context, bounds SourceReviewWi
 		}
 	}
 	if len(index) > 0 {
-		var evidence []UnidentifiedSourceRequest
+		var evidence []RequestTrace
 		err := db.Model(&RequestTrace{}).
-			Select("request_id, trace_id, CASE WHEN length(headers) <= 65536 THEN headers ELSE '{}' END AS headers").
+			Select("id,seq,created_at,request_id, trace_id, CASE WHEN length(headers) <= 65536 THEN headers ELSE '{}' END AS headers").
 			Where("direction = ? AND (request_id IN ? OR trace_id IN ?)", TraceDirectionClientRequest, requestIDs, traceIDs).
 			Order("created_at DESC, seq ASC, trace_id DESC").Scan(&evidence).Error
 		if err != nil {
 			return nil, nil, err
 		}
 		for _, leg := range evidence {
-			key := identity{request: leg.RequestID}
-			if leg.RequestID == "" {
-				key.trace = leg.TraceID
+			key := identity{request: leg.RequestId}
+			if leg.RequestId == "" {
+				key.trace = leg.TraceId
 			}
 			if i, ok := index[key]; ok && records[i].Headers == "" {
+				if err := leg.RestoreTraceHeaders(ctx); err != nil {
+					return nil, nil, err
+				}
+				if len(leg.Headers) > 65536 {
+					leg.Headers = "{}"
+				}
 				records[i].Headers = leg.Headers
 			}
 		}

@@ -381,6 +381,13 @@ func logRetryBodyIdentity(trace *RequestTrace) string {
 	if trace == nil || trace.Truncated || trace.Body == "" {
 		return ""
 	}
+	if trace.BodyEncoding == archivedDetail {
+		// Only a complete, untruncated client request can carry this identity.
+		if satelliteTraceSpoolValidID(trace.Body) {
+			return trace.Body
+		}
+		return ""
+	}
 	if trace.BodyEncoding == satelliteTraceSpoolEncoding {
 		ref, err := parseSatelliteTraceSpoolRef(trace.Body)
 		if err != nil || ref.Size != trace.BodySize {

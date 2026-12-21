@@ -31,7 +31,7 @@ func (j job) expire(ctx context.Context, now time.Time) error {
 			}
 			for _, dir := range p.CommonPrefixes {
 				day, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(aws.ToString(dir.Prefix), base), "/"), 10, 64)
-				if err != nil || day <= 0 || day%tracearchive.Day != 0 || aws.ToString(dir.Prefix) != prefix(kind, day) {
+				if err != nil || day <= 0 || day%tracearchive.Hour != 0 || aws.ToString(dir.Prefix) != prefix(kind, day) {
 					return tracearchive.ErrInvalid
 				}
 				if day < now.Unix()-366*tracearchive.Day {

@@ -103,9 +103,9 @@ func MigrateSatelliteLogSync() error {
 		if err := LOG_DB.Table(LOG_DB.NamingStrategy.TableName("satellite_log_outboxes")).AutoMigrate(&satelliteLogOutboxMySQL{}); err != nil {
 			return err
 		}
-		return LOG_DB.AutoMigrate(&SatelliteLogReceipt{})
+		return LOG_DB.AutoMigrate(&SatelliteLogReceipt{}, &TraceReceiptPage{})
 	}
-	return LOG_DB.AutoMigrate(&SatelliteLogOutbox{}, &SatelliteLogReceipt{})
+	return LOG_DB.AutoMigrate(&SatelliteLogOutbox{}, &SatelliteLogReceipt{}, &TraceReceiptPage{})
 }
 
 func queueSatelliteLogEvent(tx *gorm.DB, kind, sourceID string, createdAt int64, value any) error {
@@ -927,6 +927,11 @@ func importSatelliteLogEventWithWireTx(tx *gorm.DB, sourceNode string, event Sat
 			importedLog = &row
 		}
 		return importedLog, importedTrace, nil
+	}
+	if event.Kind == "trace" {
+		if replay, err := archivedTraceReplay(tx, receipt, legacyPayloadHash); err != nil || replay {
+			return nil, nil, err
+		}
 	}
 	switch event.Kind {
 	case "log":

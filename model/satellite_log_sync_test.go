@@ -42,12 +42,15 @@ func TestSatelliteTraceWireDatabaseMatrix(t *testing.T) {
 			t.Cleanup(func() {
 				SetSatelliteTraceWireCapability("")
 				satelliteTraceWireBatchEnabled()
-				assert.NoError(t, db.Migrator().DropTable(&SatelliteLogOutbox{}, &SatelliteLogReceipt{}, &RequestTrace{}, &RequestTracePayloadChunk{}))
+				assert.NoError(t, db.Migrator().DropTable(&TraceReceiptPage{}, &SatelliteLogOutbox{}, &SatelliteLogReceipt{}, &RequestTrace{}, &RequestTracePayloadChunk{}))
 				LOG_DB = oldLogDB
 				common.SetLogDatabaseType(oldKind)
 			})
 			require.NoError(t, db.AutoMigrate(&RequestTrace{}, &RequestTracePayloadChunk{}))
 			require.NoError(t, MigrateSatelliteLogSync())
+			t.Setenv("TRACE_ARCHIVE_HOURLY", "true")
+			detectHourlyTraceStorage(db)
+			t.Cleanup(func() { hourlyTraceDB.Store(nil) })
 			body := strings.Repeat("A shared prefix: \"quoted\", \\escaped, 中文\n", 2400)
 			makeEvent := func(id int, owner int) (SatelliteLogEvent, satelliteTraceRecord) {
 				record := satelliteTraceRecord{RequestTrace: RequestTrace{Id: id, TraceId: "wire-" + strconv.Itoa(id),
@@ -483,9 +486,9 @@ func TestSatelliteTraceConcurrentImportDatabaseMatrix(t *testing.T) {
 			t.Cleanup(func() {
 				LOG_DB = previous
 				common.SetLogDatabaseType(kind)
-				assert.NoError(t, db.Migrator().DropTable(&SatelliteLogReceipt{}, &RequestTrace{}, &RequestTracePayloadChunk{}))
+				assert.NoError(t, db.Migrator().DropTable(&TraceReceiptPage{}, &SatelliteLogReceipt{}, &RequestTrace{}, &RequestTracePayloadChunk{}))
 			})
-			require.NoError(t, db.AutoMigrate(&RequestTrace{}, &RequestTracePayloadChunk{}, &SatelliteLogReceipt{}))
+			require.NoError(t, db.AutoMigrate(&RequestTrace{}, &RequestTracePayloadChunk{}, &SatelliteLogReceipt{}, &TraceReceiptPage{}))
 			var batches [2][]SatelliteLogEvent
 			bodies := []string{"a", "b", "b", "a"}
 			// Pin the bucket even if the fixture runs at midnight UTC.

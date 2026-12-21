@@ -100,7 +100,7 @@ func serve(ctx context.Context, j job) error {
 		return err
 	}
 	r := &reader{store: j.s, catalog: catalog{root: j.dir}}
-	defer r.catalog.close()
+	defer r.close()
 	srv := &http.Server{Handler: tracearchive.Handler(r.read), ReadTimeout: 8 * time.Second, WriteTimeout: 45 * time.Second,
 		IdleTimeout: 20 * time.Second, MaxHeaderBytes: 8192, ErrorLog: log.New(io.Discard, "", 0)}
 	complete := make(chan struct{})
@@ -121,11 +121,13 @@ func serve(ctx context.Context, j job) error {
 }
 
 func run(ctx context.Context) error {
-	mode := flag.String("mode", "serve", "serve, initialize, stage, audit, verify, retire or worker")
+	mode := flag.String("mode", "serve", "serve, initialize, stage, audit, verify, retire, worker or receipts")
 	allowRetire := flag.Bool("retire-verified", false, "retire verified bytes after full S3 and private reader checks")
 	root := flag.String("index-dir", "/var/lib/rapi-trace-archive/index", "local cache of committed S3 indexes")
 	socket := flag.String("socket", tracearchive.Socket, "private Unix listener")
-	kind := flag.String("kind", chunks, "chunks or legs")
+	hourly := flag.Bool("hourly", false, "use closed UTC hours and archive headers with body fields")
+	partitions := flag.Bool("partitions", false, "maintain an explicitly provisioned PostgreSQL trace partition set")
+	kind := flag.String("kind", chunks, "chunks, legs (daily) or details (hourly)")
 	start := flag.Int64("from", 0, "first closed UTC day, Unix seconds")
 	end := flag.Int64("until", 0, "exclusive UTC day, Unix seconds")
 	mib := flag.Int64("mib", 12, "maximum average packed MiB/s")
@@ -137,21 +139,25 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	j := job{s: s, dir: *root, socket: *socket, rate: *mib << 20}
+	j := job{s: s, dir: *root, socket: *socket, rate: *mib << 20, hourly: *hourly}
+	step := int64(tracearchive.Day)
+	if j.hourly {
+		step = tracearchive.Hour
+	}
 	switch *mode {
 	case "serve":
 		return serve(ctx, j)
 	case "initialize":
 		return s.initialize(ctx)
 	case "stage", "verify", "audit":
-	case "retire", "worker":
+	case "retire", "worker", "receipts":
 		if !*allowRetire {
 			return errors.New("verified retirement must be explicitly enabled")
 		}
 	default:
 		return errors.New("unknown archive operation")
 	}
-	if *mode != "worker" && (*start <= 0 || *start%tracearchive.Day != 0 || *end <= *start || !eligible(*end-tracearchive.Day, time.Now()) || (*kind != chunks && *kind != legs)) {
+	if *mode != "worker" && *mode != "receipts" && (*start <= 0 || *start%step != 0 || *end <= *start || !j.closed(*end-step, time.Now()) || (*kind != chunks && *kind != j.sources()[1])) {
 		return errors.New("invalid closed days or archive kind")
 	}
 	if *mode != "verify" {
@@ -162,15 +168,33 @@ func run(ctx context.Context) error {
 		pool, _ := j.db.DB()
 		defer pool.Close()
 	}
+	if *mode == "receipts" {
+		return j.receiptWorker(ctx)
+	}
 	if *mode == "worker" {
+		if j.hourly {
+			if *partitions {
+				if !common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+					return errors.New("partitioning is not provisioned")
+				}
+				maintCtx, stop := context.WithCancel(ctx)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					j.maintainPartitions(maintCtx)
+				}()
+				defer func() { stop(); <-done }()
+			}
+			return j.hourlyWorker(ctx, *start)
+		}
 		return j.worker(ctx, *start)
 	}
-	for day := *start; day < *end; day += tracearchive.Day {
+	for day := *start; day < *end; day += step {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		started := time.Now()
-		log.Printf("start mode=%s kind=%s day=%s", *mode, *kind, time.Unix(day, 0).UTC().Format(time.DateOnly))
+		log.Printf("start mode=%s kind=%s day=%s", *mode, *kind, time.Unix(day, 0).UTC().Format(time.RFC3339))
 		if *mode == "audit" || *mode == "retire" {
 			cat := catalog{root: j.dir}
 			a, err := j.audit(ctx, &cat, day)

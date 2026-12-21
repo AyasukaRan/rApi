@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -33,7 +34,28 @@ const (
 	requestTraceChunkBatch          = 128
 )
 
-// Chunks are immutable and scoped to one user and UTC day. Every trace keeps
+// Enable the new write format only on opted-in stores. Mixed-version readers
+// can always resolve old days. The gateway does no schema checks per request.
+var hourlyTraceDB atomic.Pointer[gorm.DB]
+
+func detectHourlyTraceStorage(db *gorm.DB) {
+	hourlyTraceDB.Store(nil)
+	if db == nil || common.IsSatellite() || common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return
+	}
+	enabled := common.GetEnvOrDefaultBool("TRACE_ARCHIVE_HOURLY", false)
+	if !enabled && common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+		var provisioned bool
+		if db.Raw("SELECT EXISTS (SELECT 1 FROM pg_class WHERE oid=to_regclass('request_trace_payload_chunks') AND relkind='p')").Scan(&provisioned).Error == nil {
+			enabled = provisioned
+		}
+	}
+	if enabled {
+		hourlyTraceDB.Store(db)
+	}
+}
+
+// Chunks are immutable and scoped to one user and UTC bucket. Every trace keeps
 // its own complete manifest, so deleting an earlier conversation cannot break it.
 type RequestTracePayloadChunk struct {
 	Owner  string `gorm:"type:varchar(72);primaryKey"`
@@ -125,8 +147,14 @@ func stageRequestTraceBody(db *gorm.DB, trace *RequestTrace, body string, userID
 		owner = "t:" + requestTraceDigest([]byte(trace.TraceId))
 	}
 	timestamp := max(trace.CreatedAt, time.Now().Unix())
+	// Satellite wire envelopes and legacy chunks retain their original
+	// daily identities. Only the primary's new material uses hour buckets.
+	bucketSeconds := requestTraceBucketSeconds
+	if LOG_DB != nil && hourlyTraceDB.Load() == LOG_DB && !common.IsSatellite() {
+		bucketSeconds = tracearchive.Hour
+	}
 	manifest := requestTraceBodyManifest{
-		Owner: owner, Bucket: timestamp / requestTraceBucketSeconds * requestTraceBucketSeconds,
+		Owner: owner, Bucket: timestamp / bucketSeconds * bucketSeconds,
 		Size: len(body), Digest: requestTraceDigest([]byte(body)),
 	}
 	chunks := make(map[string]string)
@@ -232,6 +260,13 @@ func requestTraceDigest(body []byte) string {
 }
 
 func materializeRequestTraceBody(ctx context.Context, trace *RequestTrace) error {
+	if trace.BodyEncoding == archivedDetail || trace.BodyEncoding == archivedEmpty {
+		original, err := trace.archiveDetail(ctx)
+		if err != nil {
+			return err
+		}
+		trace.Headers, trace.Body, trace.BodyEncoding = original.Headers, original.Body, original.Encoding
+	}
 	if trace.BodyEncoding == satelliteTraceSpoolEncoding {
 		body, err := readSatelliteTraceSpool(ctx, trace.Body)
 		if err != nil {
@@ -263,7 +298,7 @@ func materializeRequestTraceBody(ctx context.Context, trace *RequestTrace) error
 	if err := common.UnmarshalJsonStr(trace.Body, &manifest); err != nil {
 		return fmt.Errorf("invalid request trace body manifest: %w", err)
 	}
-	if manifest.Owner == "" || len(manifest.Owner) > 72 || manifest.Bucket < 0 || manifest.Bucket%requestTraceBucketSeconds != 0 ||
+	if manifest.Owner == "" || len(manifest.Owner) > 72 || manifest.Bucket < 0 || manifest.Bucket%tracearchive.Hour != 0 ||
 		manifest.Size <= 0 || manifest.Size > requestTraceBodyMaxBytes || len(manifest.Digest) != 64 ||
 		len(manifest.Chunks) == 0 || len(manifest.Chunks) > requestTraceBodyMaxBytes/requestTraceChunkMinBytes+1 {
 		return errors.New("invalid request trace body manifest")

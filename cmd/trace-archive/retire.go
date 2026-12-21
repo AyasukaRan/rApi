@@ -21,7 +21,7 @@ func (c *catalog) verified(ref tracearchive.Reference) bool {
 // time. The original trace ID, headers, captured size and truncation survive.
 func (j job) retire(ctx context.Context, c *catalog, proof auditResult, kind string) error {
 	day := c.bucket
-	if !c.audited || !eligible(day, time.Now()) || kind != chunks && kind != legs {
+	if !c.audited || !j.closed(day, time.Now()) || kind != chunks && kind != j.sources()[1] {
 		return errors.New("unverified retirement request")
 	}
 	if err := j.checkReader(ctx, day, proof); err != nil {
@@ -37,7 +37,11 @@ func (j job) retire(ctx context.Context, c *catalog, proof auditResult, kind str
 			}
 			lastCheck = time.Now()
 		}
-		timer := time.NewTimer(12 * time.Millisecond)
+		wait := 12 * time.Millisecond
+		if j.hourly {
+			wait = 8 * time.Millisecond
+		}
+		timer := time.NewTimer(wait)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
@@ -46,7 +50,7 @@ func (j job) retire(ctx context.Context, c *catalog, proof auditResult, kind str
 			return nil
 		}
 	}
-	if kind == legs {
+	if kind == legs || kind == details {
 		cursor := day
 		id := 0
 		for done < proof.Legs {
@@ -55,9 +59,15 @@ func (j job) retire(ctx context.Context, c *catalog, proof auditResult, kind str
 				CreatedAt int64
 				Chars     int
 			}
-			q := j.source(ctx, day, legs).Select("id,created_at,LENGTH(body) AS chars").
+			columns := "id,created_at,LENGTH(body) AS chars"
+			limit := pageSize
+			if kind == details {
+				columns = "id,created_at,COALESCE(LENGTH(body),0)+COALESCE(LENGTH(headers),0) AS chars"
+				limit = 128
+			}
+			q := j.source(ctx, day, kind).Select(columns).
 				Where("created_at >= ? AND (created_at > ? OR id > ?)", cursor, cursor, id).
-				Order("created_at,id").Limit(pageSize)
+				Order("created_at,id").Limit(limit)
 			if err := q.Find(&rows).Error; err != nil {
 				return err
 			}
@@ -78,7 +88,11 @@ func (j job) retire(ctx context.Context, c *catalog, proof auditResult, kind str
 					size += r.Chars
 					cursor, id = r.CreatedAt, r.ID
 				}
-				if err := model.ReferenceArchivedTraceLegs(j.db.WithContext(ctx), day, ids, c.verified); err != nil {
+				retire := model.ReferenceArchivedTraceLegs
+				if kind == details {
+					retire = model.ReferenceArchivedTraceDetails
+				}
+				if err := retire(j.db.WithContext(ctx), day, ids, c.verified); err != nil {
 					return err
 				}
 				done += int64(len(ids))

@@ -393,7 +393,25 @@ func (state *satelliteTraceWireImport) normalize(tx *gorm.DB, payload []byte) ([
 			state.pending.stage(staged.row, true)
 			continue
 		}
-		missing = append(missing, digest)
+		// A mixed delivery can refer to an inline request staged earlier in
+		// this transaction. Bind its verified bytes to the wire's original
+		// daily key even though fresh primary writes use hour buckets.
+		for hour := m.Bucket + 3600; hour < m.Bucket+requestTraceBucketSeconds; hour += 3600 {
+			staged, ok := state.pending[satelliteTraceWireChunkKey{owner, hour, digest}]
+			if !ok {
+				continue
+			}
+			row := staged.row
+			row.Bucket = m.Bucket
+			if err := state.verify(row); err != nil {
+				return nil, nil, err
+			}
+			state.pending.stage(row, true)
+			break
+		}
+		if _, ok := state.chunks[key]; !ok {
+			missing = append(missing, digest)
+		}
 	}
 	slices.Sort(missing)
 	for start := 0; start < len(missing); start += requestTraceChunkBatch {

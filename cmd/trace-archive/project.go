@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"log"
@@ -15,8 +16,9 @@ import (
 )
 
 const (
-	chunks = "chunks"
-	legs   = "legs"
+	chunks  = "chunks"
+	legs    = "legs"
+	details = "details"
 )
 
 type job struct {
@@ -25,16 +27,47 @@ type job struct {
 	dir    string
 	rate   int64
 	socket string
+	hourly bool
 }
 
 func eligible(bucket int64, now time.Time) bool {
 	return bucket > 0 && bucket%tracearchive.Day == 0 && bucket <= now.Unix()-2*tracearchive.Day
 }
 
+func (j job) closed(bucket int64, now time.Time) bool {
+	if j.hourly {
+		return bucket > 0 && bucket%tracearchive.Hour == 0 && bucket <= now.Unix()-2*tracearchive.Hour
+	}
+	return eligible(bucket, now)
+}
+
+func (j job) sources() [2]string {
+	if j.hourly {
+		return [2]string{chunks, details}
+	}
+	return [2]string{chunks, legs}
+}
+
+// Only published references are skipped. A failed upload or interrupted
+// retirement leaves the original row eligible for the next pass.
+const pendingDetails = "COALESCE(body_encoding, '') NOT IN ('s3_detail_v2','s3_empty_v2') AND (headers <> '' OR body <> '')"
+const detailColumns = "id,trace_id,seq,created_at,COALESCE(headers,''),COALESCE(body,''),COALESCE(body_encoding,'')"
+
+func scanDetail(rows *sql.Rows) (tracearchive.Reference, []byte, error) {
+	var t model.RequestTrace
+	if err := rows.Scan(&t.Id, &t.TraceId, &t.Seq, &t.CreatedAt, &t.Headers, &t.Body, &t.BodyEncoding); err != nil {
+		return tracearchive.Reference{}, nil, err
+	}
+	return t.ArchiveDetail()
+}
+
 func (j job) source(ctx context.Context, bucket int64, kind string) *gorm.DB {
 	db := j.db.WithContext(ctx)
 	if kind == chunks {
 		return db.Model(&model.RequestTracePayloadChunk{}).Where("bucket = ?", bucket)
+	}
+	if kind == details {
+		return db.Model(&model.RequestTrace{}).Where("created_at >= ? AND created_at < ?", bucket, bucket+tracearchive.Hour).Where(pendingDetails)
 	}
 	return db.Model(&model.RequestTrace{}).Where("created_at >= ? AND created_at < ?", bucket, bucket+tracearchive.Day).
 		Where("(body_encoding IS NULL OR body_encoding = '') AND body IS NOT NULL AND body <> ''")
@@ -66,7 +99,7 @@ type stats struct {
 // reuse committed segments, and an unindexed object is never authoritative.
 func (j job) stage(ctx context.Context, bucket int64, kind string) (stats, error) {
 	var st stats
-	if !eligible(bucket, time.Now()) || (kind != chunks && kind != legs) {
+	if !j.closed(bucket, time.Now()) || (kind != chunks && kind != j.sources()[1]) {
 		return st, errors.New("invalid or still active archive day")
 	}
 	cat := catalog{root: j.dir}
@@ -84,6 +117,8 @@ func (j job) stage(ctx context.Context, bucket int64, kind string) (stats, error
 	q := j.source(ctx, bucket, kind)
 	if kind == chunks {
 		q = q.Select("owner, digest, size, data")
+	} else if kind == details {
+		q = q.Select(detailColumns)
 	} else {
 		q = q.Select("id, trace_id, seq, body")
 	}
@@ -123,6 +158,7 @@ func (j job) stage(ctx context.Context, bucket int64, kind string) (stats, error
 			return st, err
 		}
 		var source []byte
+		var ref tracearchive.Reference
 		var scope, digest string
 		var size int
 		if kind == chunks {
@@ -132,6 +168,12 @@ func (j job) stage(ctx context.Context, bucket int64, kind string) (stats, error
 			if size < 1 || size > tracearchive.MaxChunk || len(source) > 64<<10 {
 				return st, tracearchive.ErrInvalid
 			}
+		} else if kind == details {
+			ref, source, err = scanDetail(rows)
+			if err != nil {
+				return st, err
+			}
+			size = len(source)
 		} else {
 			var id, seq int
 			var traceID string
@@ -145,9 +187,11 @@ func (j job) stage(ctx context.Context, bucket int64, kind string) (stats, error
 			digest = hashString(source)
 			size = len(source)
 		}
-		ref, err := tracearchive.NewReference(scope, digest)
-		if err != nil {
-			return st, err
+		if kind != details {
+			ref, err = tracearchive.NewReference(scope, digest)
+			if err != nil {
+				return st, err
+			}
 		}
 		st.Scanned++
 		if _, known, err := cat.find(ref.Key()); err != nil {

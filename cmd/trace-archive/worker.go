@@ -80,7 +80,7 @@ func (j job) worker(ctx context.Context, start int64) error {
 func (j job) archiveDay(ctx context.Context, day int64) error {
 	started := time.Now()
 	pending := false
-	for _, kind := range []string{chunks, legs} {
+	for _, kind := range j.sources() {
 		var present []int
 		if err := j.source(ctx, day, kind).Select("1").Limit(1).Scan(&present).Error; err != nil {
 			return err
@@ -104,11 +104,100 @@ func (j job) archiveDay(ctx context.Context, day int64) error {
 	if err != nil {
 		return err
 	}
-	for _, kind := range []string{legs, chunks} {
+	for _, kind := range []string{j.sources()[1], chunks} {
 		if err := j.retire(ctx, &c, a, kind); err != nil {
 			return err
 		}
 	}
 	log.Printf("archived bucket=%d chunks=%d legs=%d objects=%d elapsed=%s", day, a.Chunks, a.Legs, a.Packs, time.Since(started).Round(time.Millisecond))
 	return nil
+}
+
+// The remaining SQL rows are the progress journal. Select the newest closed
+// hour first, including late records for hours that were previously empty.
+// Interrupted passes reuse immutable indexes and resume from remaining rows.
+func (j job) pendingHour(ctx context.Context, first, end int64) (int64, error) {
+	if first < 0 || first%tracearchive.Hour != 0 || end%tracearchive.Hour != 0 || !j.hourly {
+		return 0, errors.New("invalid hourly archive range")
+	}
+	db := j.db.WithContext(ctx)
+	var hot, meta []int64
+	if err := db.Model(&model.RequestTracePayloadChunk{}).Where("bucket >= ? AND bucket < ?", first, end).
+		Order("bucket DESC").Limit(1).Pluck("bucket", &hot).Error; err != nil {
+		return 0, err
+	}
+	if err := db.Model(&model.RequestTrace{}).Where(pendingDetails).Where("created_at >= ? AND created_at < ?", first, end).
+		Order("created_at DESC").Limit(1).Pluck("created_at", &meta).Error; err != nil {
+		return 0, err
+	}
+	var next int64
+	if len(hot) > 0 {
+		if hot[0]%tracearchive.Hour != 0 || hot[0] <= 0 {
+			return 0, tracearchive.ErrInvalid
+		}
+		next = hot[0]
+	}
+	if len(meta) > 0 {
+		if meta[0] < tracearchive.Hour {
+			return 0, tracearchive.ErrInvalid
+		}
+		next = max(next, meta[0]/tracearchive.Hour*tracearchive.Hour)
+	}
+	return next, nil
+}
+
+func (j job) hourlyWorker(ctx context.Context, first int64) error {
+	var lastExpiry time.Time
+	for ctx.Err() == nil {
+		now := time.Now()
+		end := now.Unix()/tracearchive.Hour*tracearchive.Hour - tracearchive.Hour
+		bucket, err := j.pendingHour(ctx, first, end)
+		if err != nil {
+			return err
+		}
+		if bucket != 0 {
+			if err := j.archiveDay(ctx, bucket); err != nil {
+				return err
+			}
+			continue
+		}
+		if time.Since(lastExpiry) >= 24*time.Hour {
+			if err := j.expire(ctx, now); err != nil {
+				return err
+			}
+			lastExpiry = now
+		}
+		timer := time.NewTimer(time.Minute)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+	}
+	return nil
+}
+
+// Maintenance has no lifecycle dependency on the API. The fallback partition
+// accepts new writes even while this worker or object storage is offline.
+func (j job) maintainPartitions(ctx context.Context) {
+	for ctx.Err() == nil {
+		work, done := context.WithTimeout(ctx, 1200*time.Millisecond)
+		var changed int
+		err := j.db.WithContext(work).Raw("SELECT rapi_trace_parts.maintain()").Scan(&changed).Error
+		done()
+		if err != nil && ctx.Err() == nil {
+			log.Print("trace partition maintenance deferred")
+		}
+		if err == nil && changed != 0 {
+			log.Printf("trace partition maintenance change=%d", changed)
+		}
+		timer := time.NewTimer(2 * time.Minute)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
