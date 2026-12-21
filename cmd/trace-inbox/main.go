@@ -349,10 +349,12 @@ func main() {
 		targetKey = "TRACE_TUNNEL_PORT"
 	} else {
 		var err error
-		q, err = newDiskQueue("/queue", 48<<30, 65536)
+		q, err = newDiskQueue("/queue", 128<<30, 1<<18)
 		if err != nil {
 			log.Fatal("trace inbox storage unavailable")
 		}
+		defer q.Close()
+		log.Printf("trace inbox ready mode=%s max_bytes=%d max_files=%d indexed=%t", os.Args[1], q.maxBytes, q.maxFiles, q.index.watch != nil)
 	}
 	port, err := strconv.ParseUint(os.Getenv(targetKey), 10, 16)
 	if err != nil || port == 0 {
@@ -363,7 +365,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if os.Args[1] == "import" {
-		workers := 1
+		workers := maxImportWorkers
 		if value := os.Getenv("TRACE_IMPORT_WORKERS"); value != "" {
 			workers, err = strconv.Atoi(value)
 			if err != nil || workers < 1 || workers > maxImportWorkers {

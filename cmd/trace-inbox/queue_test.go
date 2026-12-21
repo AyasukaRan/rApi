@@ -1015,3 +1015,81 @@ func TestImportExpansionWaitsForOtherBatchesBeforeCrossingLimit(t *testing.T) {
 		assert.Empty(t, decoded)
 	})
 }
+
+// The old publisher uses .partial + rename and a separate process can still
+// own a claimed batch while a replacement starts. Never require a migration.
+func TestQueueFollowsLegacyPublicationAndRecovery(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	raw := testQueueGzip(t)
+	q, err := newDiskQueue(dir, int64(len(raw)), 4)
+	require.NoError(t, err)
+	t.Cleanup(q.Close)
+	nonce := strings.Repeat("09", 24)
+	prefix := fmt.Sprintf("%019d.node.%x.", time.Now().UnixNano(), sha256.Sum256([]byte("node."+nonce)))
+	id := prefix + batchChecksum(prefix, raw)
+	path := filepath.Join(dir, id+".gz")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".partial"), raw, 0600))
+	require.NoError(t, os.Rename(filepath.Join(dir, ".partial"), path))
+	_, err = q.enqueue(ctx, "node", nonce, raw)
+	require.ErrorIs(t, err, errQueueReplay)
+	_, err = q.enqueue(ctx, "node", strings.Repeat("10", 24), raw)
+	require.ErrorIs(t, err, errQueueFull)
+	b, err := q.next(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, b)
+	assert.Equal(t, id, b.ID)
+	assert.Equal(t, raw, b.Raw)
+
+	// Invalidate the directory view while an already published gzip exists.
+	// A malformed entry must never make it possible to bypass capacity.
+	bad := filepath.Join(dir, "unrecognized")
+	require.NoError(t, os.WriteFile(bad, []byte("unrelated"), 0600))
+	_, _, _, err = q.backlog()
+	require.Error(t, err)
+	require.NoError(t, os.Remove(bad))
+	count, size, _, err := q.backlog()
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+	assert.EqualValues(t, len(raw), size)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, id+".ack"), nil, 0600))
+	require.NoError(t, os.Remove(path))
+	count, size, _, err = q.backlog()
+	require.NoError(t, err)
+	assert.Zero(t, count)
+	assert.Zero(t, size)
+	_, err = q.enqueue(ctx, "node", nonce, raw)
+	assert.ErrorIs(t, err, errQueueReplay)
+	_, err = q.enqueue(ctx, "node", strings.Repeat("10", 24), raw)
+	require.NoError(t, err)
+}
+
+// Replication shares its server budget with other lanes. Fast ACKs may
+// overlap, but the rolling budget cannot be spent twice across a boundary.
+func TestTraceAdmissionRespondsToLoadAndReceipts(t *testing.T) {
+	at := time.Unix(100, 0)
+	c := newImportControl(12)
+	c.adjust(at, 40, hostLoad{})
+	require.Equal(t, 3, c.limit)
+	for range 4 {
+		c.observe(importResult{duration: 100 * time.Millisecond})
+	}
+	c.adjust(at.Add(5*time.Second), 40, hostLoad{})
+	assert.Equal(t, 4, c.limit)
+	assert.Less(t, c.started(at).Sub(at), 200*time.Millisecond)
+	for i := 1; i <= 4; i++ {
+		next := c.started(at.Add(time.Duration(i) * 50 * time.Millisecond))
+		if i == 4 {
+			assert.Equal(t, at.Add(time.Second), next)
+		}
+	}
+	for _, load := range []hostLoad{{busy: true}, {memoryHigh: true}} {
+		throttled := c
+		throttled.adjust(at.Add(10*time.Second), 40, load)
+		assert.Less(t, throttled.limit, c.limit)
+	}
+	c.observe(importResult{duration: 2 * time.Second})
+	c.adjust(at.Add(15*time.Second), 40, hostLoad{})
+	assert.Less(t, c.limit, 4)
+	c.observe(importResult{failed: true})
+	assert.Equal(t, 1, c.limit)
+}

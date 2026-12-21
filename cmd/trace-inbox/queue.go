@@ -9,9 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
-	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -31,6 +30,8 @@ var (
 )
 
 type diskQueue struct {
+	mu       sync.Mutex
+	index    *queueIndex
 	dir      string
 	maxBytes int64
 	maxFiles int
@@ -97,15 +98,17 @@ func newDiskQueue(dir string, maxBytes int64, maxFiles int) (*diskQueue, error) 
 		return nil, err
 	}
 	defer d.Close()
-	if _, err := d.scan(context.Background(), ""); err != nil {
+	if _, err := q.snapshot(context.Background(), d, "", false); err != nil {
 		return nil, err
 	}
 	parent, err := os.Open(filepath.Dir(dir))
 	if err != nil {
+		q.Close()
 		return nil, err
 	}
 	defer parent.Close()
 	if err := parent.Sync(); err != nil {
+		q.Close()
 		return nil, err
 	}
 	return q, nil
@@ -153,84 +156,6 @@ func (q *diskQueue) lock(ctx context.Context) (*queueDir, error) {
 	return nil, ctx.Err()
 }
 
-// Only the lock holder may have a temporary file. A pending gzip remains a
-// replay guard until imported, even if the importer falls behind the window.
-func (d *queueDir) scan(ctx context.Context, replayKey string) (queueState, error) {
-	var s queueState
-	now := time.Now()
-	expired := now.Add(-queueReplayWindow).UnixNano()
-	for {
-		if err := ctx.Err(); err != nil {
-			return s, err
-		}
-		entries, err := d.ReadDir(256)
-		if err == io.EOF {
-			return s, nil
-		}
-		if err != nil {
-			return s, err
-		}
-		for _, entry := range entries {
-			name := entry.Name()
-			if !entry.Type().IsRegular() {
-				return s, errors.New("unexpected trace inbox entry")
-			}
-			if name == ".partial" {
-				if err := d.root.Remove(name); err != nil {
-					return s, err
-				}
-				continue
-			}
-			ext := filepath.Ext(name)
-			id := strings.TrimSuffix(name, ext)
-			fields := queueID.FindStringSubmatch(id)
-			if fields == nil || (ext != ".gz" && ext != ".ack") {
-				return s, errors.New("invalid trace inbox filename")
-			}
-			stamp, err := strconv.ParseInt(fields[1], 10, 64)
-			if err != nil || stamp <= 0 {
-				return s, errors.New("invalid trace inbox timestamp")
-			}
-			if ext == ".ack" && stamp <= expired {
-				if err := d.root.Remove(name); err != nil {
-					return s, err
-				}
-				continue
-			}
-			if fields[3] == replayKey {
-				return s, errQueueReplay
-			}
-			s.latestNano = max(s.latestNano, stamp)
-			if ext == ".ack" {
-				s.markers++
-				continue
-			}
-			info, err := d.root.Lstat(name)
-			if err != nil {
-				return s, err
-			}
-			if !info.Mode().IsRegular() || info.Size() < 0 || s.bytes > (1<<63-1)-info.Size() {
-				return s, errors.New("invalid trace inbox batch file")
-			}
-			s.files++
-			s.bytes += info.Size()
-			if unixTime := stamp / int64(time.Second); s.files == 1 || unixTime < s.oldestUnix {
-				s.oldestUnix = unixTime
-			}
-			if replayKey != "" || info.ModTime().After(now) {
-				continue
-			}
-			// Keep a bounded FIFO shortlist. A worker may hold any of the
-			// other heads until the local transaction has been acknowledged.
-			s.ready++
-			if i, _ := slices.BinarySearch(s.heads, id); i < maxImportWorkers {
-				s.heads = slices.Insert(s.heads, i, id)
-				s.heads = s.heads[:min(len(s.heads), maxImportWorkers)]
-			}
-		}
-	}
-}
-
 func batchChecksum(prefix string, raw []byte) string {
 	h := sha256.New()
 	io.WriteString(h, prefix)
@@ -238,59 +163,110 @@ func batchChecksum(prefix string, raw []byte) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
+// Reject before staging on a volume near its safety reserve. Recheck under
+// the directory lock using the current free space before publication.
+func queueSpace(fd int, extra uint64) error {
+	var disk syscall.Statfs_t
+	if err := syscall.Fstatfs(fd, &disk); err != nil {
+		return err
+	}
+	total := uint64(disk.Blocks) * uint64(disk.Bsize)
+	available := uint64(disk.Bavail) * uint64(disk.Bsize)
+	reserve := max(uint64(2<<30), total/100*15)
+	if available > total || available <= reserve || extra > available-reserve {
+		return errQueueFull
+	}
+	return nil
+}
+
 // The receiver validates the protocol and decompressed content before enqueue.
-// Publish the original gzip atomically and acknowledge only after both syncs.
+// Stage the large write and file sync before taking the shared lock. The
+// publish and directory sync remain atomic with replay/capacity decisions.
 func (q *diskQueue) enqueue(ctx context.Context, node, nonce string, raw []byte) (string, error) {
 	if !queueNode.MatchString(node) || !queueNonce.MatchString(nonce) ||
 		len(raw) < 18 || len(raw) > queueBatchLimit || raw[0] != 0x1f || raw[1] != 0x8b || raw[2] != 8 {
 		return "", errors.New("invalid trace inbox batch")
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if int64(len(raw)) > q.maxBytes {
+		return "", errQueueFull
+	}
+	stage, err := stageFile(q.dir)
+	if err != nil {
+		return "", err
+	}
+	extra := uint64(len(raw))
+	if stage != nil {
+		defer stage.Close()
+		if err := queueSpace(int(stage.Fd()), extra); err != nil {
+			return "", err
+		}
+		if _, err = stage.Write(raw); err != nil {
+			return "", err
+		}
+		if err = stampStage(stage, time.Now()); err != nil {
+			return "", err
+		}
+		if err = stage.Sync(); err != nil {
+			return "", err
+		}
+		extra = 0
+	}
+	// Hash the body while uploads can still run in parallel. If another
+	// producer won the publish race, rebind only that out-of-order stamp.
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(node+"."+strings.ToLower(nonce))))
+	now := time.Now()
+	stamp := now.UnixNano()
+	prefix := fmt.Sprintf("%019d.%s.%s.", stamp, node, key)
+	id := prefix + batchChecksum(prefix, raw)
 	d, err := q.lock(ctx)
 	if err != nil {
 		return "", err
 	}
 	defer d.Close()
-	key := fmt.Sprintf("%x", sha256.Sum256([]byte(node+"."+strings.ToLower(nonce))))
-	state, err := d.scan(ctx, key)
+	state, err := q.snapshot(ctx, d, key, false)
 	if err != nil {
 		return "", err
 	}
 	if state.files >= q.maxFiles || int64(len(raw)) > q.maxBytes-state.bytes || state.markers >= 65536 {
 		return "", errQueueFull
 	}
-	fd := int(d.Fd())
-	var disk syscall.Statfs_t
-	if err := syscall.Fstatfs(fd, &disk); err != nil {
+	if err := queueSpace(int(d.Fd()), extra); err != nil {
 		return "", err
 	}
-	total := uint64(disk.Blocks) * uint64(disk.Bsize)
-	available := uint64(disk.Bavail) * uint64(disk.Bsize)
-	reserve := max(uint64(2<<30), total/100*15)
-	if available > total || available <= reserve || uint64(len(raw)) > available-reserve {
-		return "", errQueueFull
+	if stamp <= state.latestNano {
+		prefix = fmt.Sprintf("%019d.%s.%s.", state.latestNano+1, node, key)
+		id = prefix + batchChecksum(prefix, raw)
 	}
-
-	now := time.Now()
-	stamp := max(now.UnixNano(), state.latestNano+1)
-	prefix := fmt.Sprintf("%019d.%s.%s.", stamp, node, key)
-	id := prefix + batchChecksum(prefix, raw)
-	file, err := d.root.OpenFile(".partial", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	defer d.root.Remove(".partial")
-	_, err = file.Write(raw)
-	if err == nil {
-		err = d.root.Chtimes(".partial", now, now)
-	}
-	if err == nil {
-		err = file.Sync()
-	}
-	if err := errors.Join(err, file.Close(), ctx.Err()); err != nil {
-		return "", err
-	}
-	if err := d.root.Rename(".partial", id+".gz"); err != nil {
-		return "", err
+	if stage != nil {
+		if err = publishStage(stage, d, id+".gz"); err != nil {
+			return "", err
+		}
+	} else {
+		// Portable fallback for filesystems without O_TMPFILE.
+		file, err := d.root.OpenFile(".partial", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return "", err
+		}
+		defer d.root.Remove(".partial")
+		_, err = file.Write(raw)
+		if err == nil {
+			err = d.root.Chtimes(".partial", now, now)
+		}
+		if err == nil {
+			err = file.Sync()
+		}
+		if err := errors.Join(err, file.Close(), ctx.Err()); err != nil {
+			return "", err
+		}
+		if err = d.root.Rename(".partial", id+".gz"); err != nil {
+			return "", err
+		}
 	}
 	if err := d.Sync(); err != nil {
 		return "", err
@@ -306,7 +282,7 @@ func (q *diskQueue) claim(ctx context.Context) (*batchClaim, error) {
 		return nil, err
 	}
 	defer d.Close()
-	state, err := d.scan(ctx, "")
+	state, err := q.snapshot(ctx, d, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -403,6 +379,6 @@ func (q *diskQueue) backlog() (files int, bytes int64, oldestUnix int64, err err
 		return 0, 0, 0, err
 	}
 	defer d.Close()
-	state, err := d.scan(context.Background(), "")
+	state, err := q.snapshot(context.Background(), d, "", false)
 	return state.files, state.bytes, state.oldestUnix, err
 }

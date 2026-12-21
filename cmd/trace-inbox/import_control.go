@@ -1,0 +1,137 @@
+package main
+
+import (
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Backpressure is local to the trace importer. The signed loopback receipt
+// covers parsing and the database commit, so its latency is also our measure
+// of downstream load. Never query the gateway or DB just to pick a worker count.
+type hostLoad struct {
+	total, idle      uint64
+	busy, memoryHigh bool
+}
+
+func sampleHostLoad(previous hostLoad) hostLoad {
+	var load hostLoad
+	if data, err := os.ReadFile("/proc/stat"); err == nil {
+		first, _, _ := strings.Cut(string(data), "\n")
+		f := strings.Fields(first)
+		if len(f) >= 9 && f[0] == "cpu" {
+			for i, field := range f[1:9] {
+				value, _ := strconv.ParseUint(field, 10, 64)
+				load.total += value
+				if i == 3 {
+					load.idle = value
+				}
+			}
+			if previous.total != 0 && load.total > previous.total && load.idle >= previous.idle {
+				load.busy = (load.idle-previous.idle)*5 < load.total-previous.total
+			}
+		}
+	}
+	if data, err := os.ReadFile("/proc/meminfo"); err == nil {
+		var total, available uint64
+		for line := range strings.SplitSeq(string(data), "\n") {
+			k, v, _ := strings.Cut(line, ":")
+			if k != "MemTotal" && k != "MemAvailable" {
+				continue
+			}
+			n, _, _ := strings.Cut(strings.TrimSpace(v), " ")
+			value, _ := strconv.ParseUint(n, 10, 64)
+			if k == "MemTotal" {
+				total = value
+			} else {
+				available = value
+			}
+		}
+		load.memoryHigh = total != 0 && available != 0 && available*10 < total
+	}
+	// A container can be under pressure even on an otherwise idle host.
+	for _, resource := range []string{"cpu", "memory"} {
+		data, err := os.ReadFile("/sys/fs/cgroup/" + resource + ".pressure")
+		if err != nil {
+			continue
+		}
+		_, avg, _ := strings.Cut(string(data), "some avg10=")
+		v, _, _ := strings.Cut(avg, " ")
+		pct, _ := strconv.ParseFloat(v, 64)
+		if resource == "cpu" && pct > 20 {
+			load.busy = true
+		}
+		if resource == "memory" && pct > 1 {
+			load.memoryHigh = true
+		}
+	}
+	return load
+}
+
+// A rolling start budget allows bursts of small imports without a fixed
+// per-batch delay. At most half of the 600/min replication allowance can be
+// used by the importer, even under sustained catch-up.
+const traceStartsPerSecond = 5
+
+type importControl struct {
+	ceiling, limit            int
+	load                      hostLoad
+	starts                    [traceStartsPerSecond]time.Time
+	cursor                    int
+	since                     time.Time
+	count                     int
+	elapsed, slowest, latency time.Duration
+}
+
+func newImportControl(maximum int) importControl {
+	ceiling := min(maxImportWorkers, max(1, maximum))
+	return importControl{ceiling: ceiling, limit: min(3, ceiling), latency: 225 * time.Millisecond}
+}
+
+func (c *importControl) observe(r importResult) {
+	c.count++
+	c.elapsed += r.duration
+	c.slowest = max(c.slowest, r.duration)
+	if r.failed || r.duration >= 3*time.Second {
+		c.limit = 1
+		c.slowest = max(c.slowest, 3*time.Second)
+	}
+}
+
+func (c *importControl) adjust(now time.Time, ready int, load hostLoad) {
+	c.since = now
+	c.load = load
+	samples := c.count
+	if samples > 0 {
+		c.latency = c.elapsed / time.Duration(samples)
+	}
+	switch {
+	case load.memoryHigh || load.busy || c.slowest >= 3*time.Second || c.latency >= 1500*time.Millisecond:
+		c.limit = max(1, c.limit/2)
+	case ready < 2:
+		c.limit = 1
+	case ready < 8:
+		c.limit = min(3, ready, c.ceiling)
+	case samples == 0:
+		// Preserve the low limit until actual receipts arrive.
+	case c.latency > 900*time.Millisecond:
+		c.limit = max(1, c.limit-1)
+	case c.latency < 750*time.Millisecond && samples >= c.limit:
+		c.limit = min(c.ceiling, c.limit+1)
+	}
+	c.count, c.elapsed, c.slowest = 0, 0, 0
+}
+
+func (c *importControl) started(at time.Time) time.Time {
+	c.starts[c.cursor] = at
+	c.cursor = (c.cursor + 1) % len(c.starts)
+	// Space starts according to recent commit latency. The rolling cap
+	// remains independent of how quickly a database acknowledges a batch.
+	gap := max(15*time.Millisecond, min(time.Second, c.latency/time.Duration(max(1, c.limit)*2)))
+	next := at.Add(gap)
+	if floor := c.starts[c.cursor].Add(time.Second); floor.After(next) {
+		next = floor
+	}
+	return next
+}

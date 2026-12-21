@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	maxImportWorkers   = 3
+	maxImportWorkers   = 12
 	parallelBatchLimit = 12 << 20
 )
 
@@ -25,6 +25,7 @@ type importResult struct {
 // The dispatcher alone owns scheduling state. Workers hold a file claim until
 // an exact signed receipt or a durable retry delay, never the directory lock.
 type importWindow struct {
+	control           importControl
 	active            int
 	done              chan importResult
 	serialUntil, next time.Time
@@ -32,6 +33,7 @@ type importWindow struct {
 
 func (w *importWindow) observe(r importResult) {
 	w.active--
+	w.control.observe(r)
 	if r.failed || r.duration >= 3*time.Second {
 		w.serialUntil = time.Now().Add(30 * time.Second)
 	}
@@ -82,14 +84,15 @@ func (s *inbox) retryImport(ctx context.Context, b *batchClaim, err error) {
 }
 
 func (s *inbox) runImporter(ctx context.Context, workers int) {
-	w := &importWindow{done: make(chan importResult, workers)}
+	control := newImportControl(workers)
+	w := &importWindow{control: control, done: make(chan importResult, control.ceiling)}
 	defer w.waitBelow(1)
 	var report time.Time
 	for ctx.Err() == nil {
-		w.waitBelow(workers)
+		w.waitBelow(w.control.limit)
 		if time.Now().After(report) {
 			files, size, oldest, err := s.q.backlog()
-			log.Printf("backlog batches=%d bytes=%d oldest_unix=%d scan_ok=%t workers=%d active=%d", files, size, oldest, err == nil, workers, w.active)
+			log.Printf("backlog batches=%d bytes=%d oldest_unix=%d scan_ok=%t workers=%d active=%d limit=%d post_avg_ms=%d cpu_pressure=%t memory_pressure=%t", files, size, oldest, err == nil, workers, w.active, w.control.limit, w.control.latency.Milliseconds(), w.control.load.busy, w.control.load.memoryHigh)
 			report = time.Now().Add(30 * time.Second)
 		}
 		select {
@@ -113,14 +116,10 @@ func (s *inbox) runImporter(ctx context.Context, workers int) {
 			w.next = time.Now().Add(300 * time.Millisecond)
 			continue
 		}
-		limit := 1
-		switch {
-		case b.ready >= 8:
-			limit = 3
-		case b.ready >= 2:
-			limit = 2
+		if started.Sub(w.control.since) >= 5*time.Second {
+			w.control.adjust(started, b.ready, sampleHostLoad(w.control.load))
 		}
-		w.waitBelow(min(limit, workers))
+		w.waitBelow(min(b.ready, w.control.limit))
 		err = b.read(ctx)
 		readAt := time.Now()
 		var plain []byte
@@ -138,10 +137,9 @@ func (s *inbox) runImporter(ctx context.Context, workers int) {
 			w.next = time.Now().Add(time.Second)
 			continue
 		}
-		// Leave half of the per-minute replication budget for other lanes.
-		w.next = time.Now().Add(200 * time.Millisecond)
 		w.active++
 		postAt := time.Now()
+		w.next = w.control.started(postAt)
 		go func() {
 			// Stop accepting new work on shutdown, but finish issued imports.
 			work, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Second)
@@ -153,9 +151,9 @@ func (s *inbox) runImporter(ctx context.Context, workers int) {
 			} else if err = s.q.complete(work, b.ID); err != nil {
 				log.Print("trace inbox completion deferred")
 			} else {
-				log.Printf("imported events=%d duration_ms=%d read_ms=%d decode_ms=%d post_ms=%d complete_ms=%d", n,
+				log.Printf("imported events=%d duration_ms=%d read_ms=%d decode_ms=%d post_ms=%d complete_ms=%d plain_bytes=%d", n,
 					time.Since(started).Milliseconds(), readAt.Sub(started).Milliseconds(), postAt.Sub(readAt).Milliseconds(),
-					posted.Sub(postAt).Milliseconds(), time.Since(posted).Milliseconds())
+					posted.Sub(postAt).Milliseconds(), time.Since(posted).Milliseconds(), len(plain))
 			}
 			b.file.Close()
 			w.done <- importResult{duration: posted.Sub(postAt), failed: err != nil}
