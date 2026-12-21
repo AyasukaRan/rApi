@@ -376,10 +376,19 @@ function OriginMapCanvas(props: {
         ? (destinations.get(point.destination.destination_id) ??
           point.destination)
         : undefined
+      // Different ingress names can describe the same physical route. Give
+      // that route one set of lanes, keeping real intermediate hops distinct.
+      const hops = destination
+        ? requestOriginWaypoints(
+            point,
+            destination,
+            props.topology,
+            point.node_id
+          )
+        : null
       const key = JSON.stringify([
         point.location_id,
-        destination?.host.trim().toLowerCase() || destination?.destination_id,
-        point.node_id,
+        hops?.map(({ latitude, longitude }) => [latitude, longitude]) ?? null,
       ])
       const count = (routes.get(key)?.count ?? 0) + point.count
       routes.set(key, { ...point, destination, count })
@@ -394,7 +403,7 @@ function OriginMapCanvas(props: {
       }
     }
     return { flights: routes, activityLabels }
-  }, [syncOnly, props.pulses, selected, destinations, locale])
+  }, [syncOnly, props.pulses, props.topology, selected, destinations, locale])
   const visible = markers.flatMap((marker) => {
     const { x, y, visible } = globe.project(marker.location)
     if (
@@ -477,6 +486,7 @@ function OriginMapCanvas(props: {
               )
             : null
           if (!flight && (!source.visible || props.reducedMotion)) return null
+          const lifetime = point.expires_at - point.started_at
           return (
             <g
               key={key}
@@ -490,20 +500,22 @@ function OriginMapCanvas(props: {
                   <Fragment key={offset}>
                     <path
                       d={path}
+                      vectorEffect='non-scaling-stroke'
+                      strokeDasharray='none'
                       data-origin-live-route={point.pulse_id}
                       className='origin-map-live-line'
                     />
                     {!props.reducedMotion && (
-                      <path
-                        d={path}
-                        pathLength='1'
-                        strokeDasharray='0 1'
+                      <circle
+                        r='1.9'
                         data-origin-dots=''
                         className='origin-map-request-dots'
                         style={{
-                          animationDuration: `${point.expires_at - point.started_at}ms`,
-                          // Offset new lanes without restarting older ones.
-                          animationDelay: `${-phase * (point.expires_at - point.started_at)}ms`,
+                          offsetPath: `path("${path}")`,
+                          // Each new dot leaves the source and reaches the
+                          // processor before its three-second pulse expires.
+                          animationDuration: `${lifetime * 0.64}ms`,
+                          animationDelay: `${phase * lifetime * 0.3}ms`,
                         }}
                       />
                     )}

@@ -1788,3 +1788,111 @@ it('keeps a live range connected across unrelated rerenders but stops for a hist
     get.mock.calls.filter(([url]) => String(url).endsWith('/stream'))
   ).toHaveLength(1)
 })
+
+it('shows one continuous fan to Dallas when direct and proxied requests arrive together', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'admin', role: 10, quota: 0 })
+  const source = {
+    ...point,
+    location_id: 'hillsboro',
+    city: 'Hillsboro',
+    country: 'United States',
+    country_code: 'US',
+    latitude: 45.52,
+    longitude: -122.99,
+  }
+  const dallas = {
+    ...source,
+    city: 'Dallas',
+    latitude: 32.7767,
+    longitude: -96.797,
+  }
+  const entrances = ['direct', 'proxied'].map((id) => ({
+    ...us,
+    destination_id: id,
+    host: `${id}.example.com`,
+    count: 80,
+  }))
+  sharedTopology = {
+    nodes: [
+      ...entrances.map((item) => ({
+        id: item.destination_id,
+        name: item.host,
+        kind: 'ingress' as const,
+        hosts: [item.host],
+        nodeId: '',
+        locationMode: 'logical' as const,
+      })),
+      {
+        id: 'dallas',
+        nodeId: 'ran-us2b',
+        name: 'Dallas',
+        kind: 'processor',
+        locationMode: 'manual',
+        location: dallas,
+        hosts: [],
+      },
+    ],
+    edges: entrances.map((item) => ({
+      id: `${item.destination_id}-dallas`,
+      source: item.destination_id,
+      target: 'dallas',
+      kind: 'forward',
+      label: '',
+    })),
+  }
+  const routes = entrances.map((item) => ({
+    source_location_id: source.location_id,
+    destination_id: item.destination_id,
+    node_id: 'ran-us2b',
+    count: item.count,
+    last_seen: initialTimestamp,
+  }))
+  mockOrigins({
+    ...snapshot,
+    points: [source],
+    destinations: entrances,
+    routes,
+  })
+  const { container } = renderMap()
+  await screen.findByText('Live')
+  await screen.findByText('Dallas')
+  const batch = {
+    cursor: 'traffic',
+    points: [source],
+    destinations: entrances,
+    routes,
+  }
+  await act(async () => {
+    streams[0].enqueue(
+      encoder.encode(`event: origins\ndata: ${JSON.stringify(batch)}\n\n`)
+    )
+  })
+  const paths = Array.from(
+    container.querySelectorAll('[data-origin-live-route]'),
+    (e) => e.getAttribute('d') ?? ''
+  )
+  expect(paths.length).toBeGreaterThan(1)
+  expect(new Set(paths).size).toBe(paths.length)
+  expect(
+    container.querySelector('[data-origin-label="source:hillsboro"] text')
+  ).toHaveTextContent('×160')
+  const start = projectRequestOrigin(source),
+    end = projectRequestOrigin(dallas)
+  for (const path of paths) {
+    expect(path.startsWith(`M ${start.x} ${start.y} `)).toBe(true)
+    expect(path.endsWith(`L ${end.x} ${end.y}`)).toBe(true)
+  }
+  const heads = container.querySelectorAll<SVGElement>('[data-origin-dots]')
+  expect(heads).toHaveLength(paths.length)
+  for (const dot of heads) {
+    expect(Number.parseFloat(dot.style.animationDelay)).toBeGreaterThanOrEqual(
+      0
+    )
+    expect(
+      Number.parseFloat(dot.style.animationDelay) +
+        Number.parseFloat(dot.style.animationDuration)
+    ).toBeLessThan(3000)
+  }
+})
