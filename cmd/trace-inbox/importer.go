@@ -13,13 +13,16 @@ import (
 )
 
 const (
-	maxImportWorkers   = 12
-	parallelBatchLimit = 12 << 20
+	maxImportWorkers = 12
+	// Large individual envelopes still drain the window, but ordinary
+	// multi-MiB traces can overlap within a single protocol-sized budget.
+	parallelBatchLimit = 32 << 20
 )
 
 type importResult struct {
-	duration time.Duration
-	failed   bool
+	plainBytes int64
+	duration   time.Duration
+	failed     bool
 }
 
 // The dispatcher alone owns scheduling state. Workers hold a file claim until
@@ -27,12 +30,14 @@ type importResult struct {
 type importWindow struct {
 	control           importControl
 	active            int
+	inflightBytes     int64
 	done              chan importResult
 	serialUntil, next time.Time
 }
 
 func (w *importWindow) observe(r importResult) {
 	w.active--
+	w.inflightBytes -= r.plainBytes
 	w.control.observe(r)
 	if r.failed || r.duration >= 3*time.Second {
 		w.serialUntil = time.Now().Add(30 * time.Second)
@@ -113,9 +118,13 @@ func (w *importWindow) awaitPreparation(ctx context.Context, p *preparedImport) 
 
 // Observe receipts during the pacing interval. A failed or slow receipt
 // can postpone the next post even if its bytes have already been decoded.
-func (w *importWindow) awaitStart(ctx context.Context, ready int) bool {
+func (w *importWindow) awaitStart(ctx context.Context, ready int, size int64) bool {
 	for ctx.Err() == nil {
 		w.waitBelow(min(ready, w.control.limit))
+		if w.active > 0 && w.inflightBytes+size > service.SatelliteSyncBodyLimit {
+			w.observe(<-w.done)
+			continue
+		}
 		select {
 		case result := <-w.done:
 			w.observe(result)
@@ -160,7 +169,7 @@ func (s *inbox) runImporter(ctx context.Context, workers, startsPerSecond int) {
 		w.waitBelow(w.control.limit)
 		if time.Now().After(report) {
 			files, size, oldest, err := s.q.backlog()
-			log.Printf("backlog batches=%d bytes=%d oldest_unix=%d scan_ok=%t workers=%d active=%d limit=%d post_avg_ms=%d cpu_pressure=%t memory_pressure=%t starts_per_second=%d", files, size, oldest, err == nil, workers, w.active, w.control.limit, w.control.latency.Milliseconds(), w.control.load.busy, w.control.load.memoryHigh, startsPerSecond)
+			log.Printf("backlog batches=%d bytes=%d oldest_unix=%d scan_ok=%t workers=%d active=%d limit=%d post_avg_ms=%d cpu_pressure=%t memory_pressure=%t starts_per_second=%d inflight_bytes=%d", files, size, oldest, err == nil, workers, w.active, w.control.limit, w.control.latency.Milliseconds(), w.control.load.busy, w.control.load.memoryHigh, startsPerSecond, w.inflightBytes)
 			report = time.Now().Add(30 * time.Second)
 		}
 		for len(pending) < min(importPrefetch, w.control.limit) && len(pending)+w.active < control.ceiling && !time.Now().Before(pollAt) {
@@ -200,7 +209,8 @@ func (s *inbox) runImporter(ctx context.Context, workers, startsPerSecond int) {
 		// Dispatch in claim order, even if a subsequent read finishes first.
 		p := pending[0]
 		w.awaitPreparation(ctx, p)
-		if !w.awaitStart(ctx, p.ready) {
+		size := int64(p.plain.Len())
+		if !w.awaitStart(ctx, p.ready, size) {
 			return
 		}
 		pending[0] = nil
@@ -212,6 +222,7 @@ func (s *inbox) runImporter(ctx context.Context, workers, startsPerSecond int) {
 			continue
 		}
 		w.active++
+		w.inflightBytes += size
 		postAt := time.Now()
 		w.next = w.control.started(postAt)
 		go func() {
@@ -229,9 +240,9 @@ func (s *inbox) runImporter(ctx context.Context, workers, startsPerSecond int) {
 					time.Since(p.start).Milliseconds(), p.readAt.Sub(p.start).Milliseconds(), p.decodedAt.Sub(p.readAt).Milliseconds(), posted.Sub(postAt).Milliseconds(), time.Since(posted).Milliseconds(), p.plain.Len(), postAt.Sub(p.decodedAt).Milliseconds())
 			}
 			p.close()
-			w.done <- importResult{duration: posted.Sub(postAt), failed: err != nil}
+			w.done <- importResult{plainBytes: size, duration: posted.Sub(postAt), failed: err != nil}
 		}()
-		if p.plain.Len() > parallelBatchLimit {
+		if size > parallelBatchLimit {
 			w.waitBelow(1)
 		}
 	}

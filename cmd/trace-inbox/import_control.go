@@ -110,8 +110,15 @@ func (c *importControl) adjust(now time.Time, ready int, load hostLoad) {
 	if samples > 0 {
 		c.latency = c.elapsed / time.Duration(samples)
 	}
+	// A dedicated receiver commonly needs a second to commit a full batch.
+	// Keep capacity for those batches without relaxing the hard stop on
+	// failed receipts, host pressure or a three-second stall.
+	grow, shrink, halve := 750*time.Millisecond, 900*time.Millisecond, 1500*time.Millisecond
+	if len(c.starts) > defaultTraceStarts {
+		grow, shrink, halve = 1250*time.Millisecond, 1600*time.Millisecond, 2100*time.Millisecond
+	}
 	switch {
-	case load.memoryHigh || load.busy || c.slowest >= 3*time.Second || c.latency >= 1500*time.Millisecond:
+	case load.memoryHigh || load.busy || c.slowest >= 3*time.Second || c.latency >= halve:
 		c.limit = max(1, c.limit/2)
 	case ready < 2:
 		c.limit = 1
@@ -119,9 +126,9 @@ func (c *importControl) adjust(now time.Time, ready int, load hostLoad) {
 		c.limit = min(3, ready, c.ceiling)
 	case samples == 0:
 		// Preserve the low limit until actual receipts arrive.
-	case c.latency > 900*time.Millisecond:
+	case c.latency > shrink:
 		c.limit = max(1, c.limit-1)
-	case c.latency < 750*time.Millisecond && samples >= c.limit:
+	case c.latency < grow && samples >= c.limit:
 		c.limit = min(c.ceiling, c.limit+1)
 	}
 	c.count, c.elapsed, c.slowest = 0, 0, 0

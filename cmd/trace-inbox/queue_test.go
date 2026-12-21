@@ -1084,6 +1084,22 @@ func TestQueueFollowsLegacyPublicationAndRecovery(t *testing.T) {
 
 // Replication shares its server budget with other lanes. Fast ACKs may
 // overlap, but the rolling budget cannot be spent twice across a boundary.
+func TestImportBudgetWaitsOnlyForRequiredCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := importWindow{control: newImportControl(12, 8), active: 2, done: make(chan importResult, 2), inflightBytes: 2 * parallelBatchLimit}
+		// A third full batch would exceed the receiver's byte budget. A
+		// smaller one could use the remaining space without draining all work.
+		assert.True(t, w.awaitStart(t.Context(), 12, service.SatelliteSyncBodyLimit-2*parallelBatchLimit))
+		granted := make(chan bool, 1)
+		go func() { granted <- w.awaitStart(t.Context(), 12, parallelBatchLimit) }()
+		synctest.Wait()
+		require.Empty(t, granted)
+		w.done <- importResult{plainBytes: parallelBatchLimit, duration: time.Second}
+		require.True(t, <-granted)
+		assert.Equal(t, 1, w.active)
+	})
+}
+
 func TestTraceAdmissionRespondsToLoadAndReceipts(t *testing.T) {
 	at := time.Unix(100, 0)
 	c := newImportControl(12, defaultTraceStarts)
@@ -1111,6 +1127,13 @@ func TestTraceAdmissionRespondsToLoadAndReceipts(t *testing.T) {
 			assert.Equal(t, at.Add(time.Second), next)
 		}
 	}
+	for range 3 {
+		dedicated.observe(importResult{duration: time.Second})
+	}
+	dedicated.adjust(at.Add(5*time.Second), 40, hostLoad{})
+	assert.Greater(t, dedicated.limit, 3)
+	dedicated.observe(importResult{duration: 3 * time.Second})
+	assert.Equal(t, 1, dedicated.limit)
 	for _, load := range []hostLoad{{busy: true}, {memoryHigh: true}} {
 		throttled := c
 		throttled.adjust(at.Add(10*time.Second), 40, load)
