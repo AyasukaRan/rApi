@@ -43,7 +43,7 @@ func (q *diskQueue) next(ctx context.Context) (*diskBatch, error) {
 		return nil, err
 	}
 	defer b.file.Close()
-	if err := b.read(ctx); err != nil {
+	if err := b.read(ctx, queueBatchLimit); err != nil {
 		return nil, err
 	}
 	return &b.diskBatch, nil
@@ -914,7 +914,8 @@ func TestParallelImportDrainsSignedBatchesAndRetainsFailures(t *testing.T) {
 		stopped := make(chan struct{})
 		go func() {
 			defer close(stopped)
-			s.runImporter(ctx, 3)
+			// Leave capacity to prefetch later batches behind the first posts.
+			s.runImporter(ctx, maxImportWorkers, defaultTraceStarts)
 		}()
 		require.Equal(t, 1, <-issued)
 		require.Equal(t, 2, <-issued)
@@ -932,6 +933,7 @@ func TestParallelImportDrainsSignedBatchesAndRetainsFailures(t *testing.T) {
 		}
 		close(release)
 		<-stopped
+		assert.Empty(t, issued, "shutdown must release prefetched batches without posting them")
 		count, _, _, err := q.backlog()
 		require.NoError(t, err)
 		assert.Equal(t, 6, count)
@@ -989,13 +991,30 @@ func TestImportExpansionWaitsForOtherBatchesBeforeCrossingLimit(t *testing.T) {
 	require.NoError(t, err)
 	raw = append(raw, last...)
 	synctest.Test(t, func(t *testing.T) {
+		q, err := newDiskQueue(t.TempDir(), 64<<20, 8)
+		require.NoError(t, err)
+		defer q.Close()
+		_, err = q.enqueue(t.Context(), "node", fmt.Sprintf("%048x", 1), raw)
+		require.NoError(t, err)
+		raw[len(raw)-8] ^= 1
+		_, err = q.enqueue(t.Context(), "node", fmt.Sprintf("%048x", 2), raw)
+		require.NoError(t, err)
+		prefetch := func() *preparedImport {
+			claim, err := q.claim(t.Context())
+			require.NoError(t, err)
+			require.NotNil(t, claim)
+			p := &preparedImport{batchClaim: claim, prepared: make(chan struct{})}
+			t.Cleanup(p.close)
+			p.prepare(t.Context(), parallelBatchLimit)
+			close(p.prepared)
+			return p
+		}
 		w := &importWindow{active: 1, done: make(chan importResult, 1)}
-		var decoded []byte
-		var expansionErr error
+		p := prefetch()
 		finished := make(chan struct{})
 		go func() {
 			defer close(finished)
-			decoded, expansionErr = w.expand(raw)
+			w.awaitPreparation(t.Context(), p)
 		}()
 		synctest.Wait()
 		select {
@@ -1005,14 +1024,14 @@ func TestImportExpansionWaitsForOtherBatchesBeforeCrossingLimit(t *testing.T) {
 		}
 		w.done <- importResult{}
 		<-finished
-		require.NoError(t, expansionErr)
+		require.NoError(t, p.err)
+		decoded := p.plain.Bytes()
 		require.Len(t, decoded, len(first)+1)
 		assert.True(t, bytes.Equal(first, decoded[:len(first)]))
 		assert.Equal(t, byte('z'), decoded[len(first)])
-		raw[len(raw)-8] ^= 1
-		decoded, expansionErr = w.expand(raw)
-		assert.ErrorIs(t, expansionErr, gzip.ErrChecksum)
-		assert.Empty(t, decoded)
+		corrupt := prefetch()
+		w.awaitPreparation(t.Context(), corrupt)
+		assert.ErrorIs(t, corrupt.err, gzip.ErrChecksum)
 	})
 }
 
@@ -1067,7 +1086,7 @@ func TestQueueFollowsLegacyPublicationAndRecovery(t *testing.T) {
 // overlap, but the rolling budget cannot be spent twice across a boundary.
 func TestTraceAdmissionRespondsToLoadAndReceipts(t *testing.T) {
 	at := time.Unix(100, 0)
-	c := newImportControl(12)
+	c := newImportControl(12, defaultTraceStarts)
 	c.adjust(at, 40, hostLoad{})
 	require.Equal(t, 3, c.limit)
 	for range 4 {
@@ -1079,6 +1098,16 @@ func TestTraceAdmissionRespondsToLoadAndReceipts(t *testing.T) {
 	for i := 1; i <= 4; i++ {
 		next := c.started(at.Add(time.Duration(i) * 50 * time.Millisecond))
 		if i == 4 {
+			assert.Equal(t, at.Add(time.Second), next)
+		}
+	}
+	dedicated := newImportControl(12, 8)
+	for i := range 8 {
+		attempt := at.Add(time.Duration(i) * 100 * time.Millisecond)
+		next := dedicated.started(attempt)
+		if i < 7 {
+			assert.True(t, next.Before(at.Add(time.Second)))
+		} else {
 			assert.Equal(t, at.Add(time.Second), next)
 		}
 	}

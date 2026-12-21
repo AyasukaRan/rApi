@@ -306,13 +306,16 @@ func (q *diskQueue) claim(ctx context.Context) (*batchClaim, error) {
 	return nil, nil
 }
 
-func (b *batchClaim) read(ctx context.Context) error {
+func (b *batchClaim) read(ctx context.Context, limit int64) error {
 	info, err := b.file.Stat()
 	if err != nil {
 		return err
 	}
 	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > queueBatchLimit {
 		return errors.New("invalid trace inbox batch size")
+	}
+	if info.Size() > limit {
+		return errExclusiveImport
 	}
 	raw := make([]byte, info.Size())
 	if _, err := io.ReadFull(b.file, raw); err != nil {

@@ -69,24 +69,28 @@ func sampleHostLoad(previous hostLoad) hostLoad {
 	return load
 }
 
-// A rolling start budget allows bursts of small imports without a fixed
-// per-batch delay. At most half of the 600/min replication allowance can be
-// used by the importer, even under sustained catch-up.
-const traceStartsPerSecond = 5
+// Shared receivers reserve half of the 600/min allowance for other work.
+// An operator can raise this only when targeting a separate trace receiver.
+// Even then, leave at least 20% headroom for retries and legacy senders.
+const (
+	defaultTraceStarts = 5
+	maxTraceStarts     = 8
+)
 
 type importControl struct {
 	ceiling, limit            int
 	load                      hostLoad
-	starts                    [traceStartsPerSecond]time.Time
+	starts                    []time.Time
 	cursor                    int
 	since                     time.Time
 	count                     int
 	elapsed, slowest, latency time.Duration
 }
 
-func newImportControl(maximum int) importControl {
+func newImportControl(maximum, startsPerSecond int) importControl {
 	ceiling := min(maxImportWorkers, max(1, maximum))
-	return importControl{ceiling: ceiling, limit: min(3, ceiling), latency: 225 * time.Millisecond}
+	return importControl{ceiling: ceiling, limit: min(3, ceiling), latency: 225 * time.Millisecond,
+		starts: make([]time.Time, min(maxTraceStarts, max(1, startsPerSecond)))}
 }
 
 func (c *importControl) observe(r importResult) {
@@ -128,7 +132,9 @@ func (c *importControl) started(at time.Time) time.Time {
 	c.cursor = (c.cursor + 1) % len(c.starts)
 	// Space starts according to recent commit latency. The rolling cap
 	// remains independent of how quickly a database acknowledges a batch.
-	gap := max(15*time.Millisecond, min(time.Second, c.latency/time.Duration(max(1, c.limit)*2)))
+	// Leave modest room for catch-up after jitter, without hitting the
+	// receiver with the entire one-second budget at the same instant.
+	gap := max(800*time.Millisecond/time.Duration(len(c.starts)), min(time.Second, c.latency/time.Duration(max(1, c.limit)*2)))
 	next := at.Add(gap)
 	if floor := c.starts[c.cursor].Add(time.Second); floor.After(next) {
 		next = floor

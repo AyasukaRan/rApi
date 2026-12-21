@@ -338,3 +338,41 @@ func TestGlobalWebRateLimitCountsFrontendFilesInStaticBucket(t *testing.T) {
 		assert.Equal(t, "1", webCount)
 	})
 }
+
+// Both receive requests from loopback. Exhausting the trace budget must not
+// affect replication of billing logs or configuration, or vice versa.
+func TestTraceReceiverHasIndependentReplicationBudget(t *testing.T) {
+	server, _ := useRateLimitMiniRedis(t)
+	oldComponent, oldReceiver := common.AppComponent, common.SatelliteReceiverOnly
+	t.Cleanup(func() { common.AppComponent, common.SatelliteReceiverOnly = oldComponent, oldReceiver })
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies(nil))
+	common.AppComponent, common.SatelliteReceiverOnly = common.ComponentTrace, true
+	router.GET("/traces", SatelliteSyncRateLimit())
+	common.AppComponent = common.ComponentSync
+	router.GET("/logs", SatelliteSyncRateLimit())
+	common.AppComponent, common.SatelliteReceiverOnly = common.ComponentAll, false
+	router.GET("/combined", SatelliteSyncRateLimit())
+	// Only server-side component selection can assign the independent budget.
+	const addr = "127.0.0.1:4567"
+	for _, tc := range []struct{ bucket, path string }{
+		{"satellite-sync", "/logs"}, {"satellite-trace", "/traces"},
+	} {
+		key := redisIPRateLimitKey(tc.bucket, "127.0.0.1")
+		require.NoError(t, server.Set(key, "599"))
+		server.SetTTL(key, time.Minute)
+		assert.Equal(t, http.StatusOK, performRateLimitRequest(router, tc.path, addr).Code)
+		resp := performRateLimitRequest(router, tc.path, addr)
+		require.Equal(t, http.StatusTooManyRequests, resp.Code)
+		assert.Equal(t, "60", resp.Header().Get("Retry-After"))
+		if tc.path == "/logs" {
+			assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, "/combined?mode=traces", addr).Code)
+			assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/traces", addr).Code)
+		} else {
+			assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/logs", addr).Code)
+		}
+		server.FastForward(time.Minute)
+		assert.Equal(t, http.StatusOK, performRateLimitRequest(router, tc.path, addr).Code)
+	}
+	assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/logs", addr).Code)
+}

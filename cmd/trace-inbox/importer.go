@@ -48,32 +48,92 @@ func (w *importWindow) waitBelow(limit int) {
 	}
 }
 
-// Check the actual expanded size, including concatenated gzip members. A
-// large envelope can still use the full protocol limit, but only on its own.
-func (w *importWindow) expand(raw []byte) ([]byte, error) {
-	if len(raw) > parallelBatchLimit {
-		w.waitBelow(1)
-	}
-	r, err := gzip.NewReader(bytes.NewReader(raw))
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	var plain bytes.Buffer
-	plain.Grow(min(4*len(raw), parallelBatchLimit))
-	if _, err := plain.ReadFrom(io.LimitReader(r, parallelBatchLimit+1)); err != nil {
-		return nil, err
-	}
-	if plain.Len() > parallelBatchLimit {
-		w.waitBelow(1)
-		if _, err := plain.ReadFrom(io.LimitReader(r, service.SatelliteSyncBodyLimit+1-int64(plain.Len()))); err != nil {
-			return nil, err
+// Only two small batches are prepared ahead of the dispatcher. Their file
+// locks stay held, but neither a read nor inflation uses the directory lock.
+const importPrefetch = 2
+
+var errExclusiveImport = errors.New("trace import needs exclusive expansion")
+
+type preparedImport struct {
+	*batchClaim
+	prepared                 chan struct{}
+	start, readAt, decodedAt time.Time
+	reader                   *gzip.Reader
+	plain                    bytes.Buffer
+	err                      error
+}
+
+// The gzip trailer is untrusted and may only describe the last member.
+// Pause at the actual expansion limit, retaining the reader so a large
+// envelope can resume without rereading the file or inflating it twice.
+func (p *preparedImport) prepare(ctx context.Context, limit int64) {
+	if p.reader == nil {
+		p.err = p.read(ctx, limit)
+		p.readAt = time.Now()
+		if p.err != nil {
+			return
 		}
-		if int64(plain.Len()) > service.SatelliteSyncBodyLimit {
-			return nil, service.ErrSatelliteSyncBodyTooLarge
+		p.reader, p.err = gzip.NewReader(bytes.NewReader(p.Raw))
+		size := len(p.Raw)
+		p.Raw = nil
+		if p.err != nil {
+			return
+		}
+		p.plain.Grow(min(4*size, parallelBatchLimit))
+	}
+	_, p.err = p.plain.ReadFrom(io.LimitReader(p.reader, limit+1-int64(p.plain.Len())))
+	p.decodedAt = time.Now()
+	if p.err == nil && int64(p.plain.Len()) > limit {
+		if limit < service.SatelliteSyncBodyLimit {
+			p.err = errExclusiveImport
+			return
+		}
+		p.err = service.ErrSatelliteSyncBodyTooLarge
+	}
+	p.reader.Close()
+	p.reader = nil
+}
+
+func (p *preparedImport) close() {
+	if p.reader != nil {
+		p.reader.Close()
+	}
+	p.file.Close()
+}
+
+func (w *importWindow) awaitPreparation(ctx context.Context, p *preparedImport) {
+	<-p.prepared
+	if errors.Is(p.err, errExclusiveImport) {
+		w.waitBelow(1)
+		if ctx.Err() == nil {
+			p.prepare(ctx, service.SatelliteSyncBodyLimit)
 		}
 	}
-	return plain.Bytes(), nil
+}
+
+// Observe receipts during the pacing interval. A failed or slow receipt
+// can postpone the next post even if its bytes have already been decoded.
+func (w *importWindow) awaitStart(ctx context.Context, ready int) bool {
+	for ctx.Err() == nil {
+		w.waitBelow(min(ready, w.control.limit))
+		select {
+		case result := <-w.done:
+			w.observe(result)
+			continue
+		default:
+		}
+		if !time.Now().Before(w.next) {
+			return ctx.Err() == nil
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case result := <-w.done:
+			w.observe(result)
+		case <-time.After(time.Until(w.next)):
+		}
+	}
+	return false
 }
 
 func (s *inbox) retryImport(ctx context.Context, b *batchClaim, err error) {
@@ -83,57 +143,71 @@ func (s *inbox) retryImport(ctx context.Context, b *batchClaim, err error) {
 	}
 }
 
-func (s *inbox) runImporter(ctx context.Context, workers int) {
-	control := newImportControl(workers)
+func (s *inbox) runImporter(ctx context.Context, workers, startsPerSecond int) {
+	control := newImportControl(workers, startsPerSecond)
 	w := &importWindow{control: control, done: make(chan importResult, control.ceiling)}
-	defer w.waitBelow(1)
-	var report time.Time
+	var pending []*preparedImport
+	defer func() {
+		// Unsent preparations are still durable and may be reclaimed immediately.
+		for _, p := range pending {
+			<-p.prepared
+			p.close()
+		}
+		w.waitBelow(1)
+	}()
+	var report, pollAt time.Time
 	for ctx.Err() == nil {
 		w.waitBelow(w.control.limit)
 		if time.Now().After(report) {
 			files, size, oldest, err := s.q.backlog()
-			log.Printf("backlog batches=%d bytes=%d oldest_unix=%d scan_ok=%t workers=%d active=%d limit=%d post_avg_ms=%d cpu_pressure=%t memory_pressure=%t", files, size, oldest, err == nil, workers, w.active, w.control.limit, w.control.latency.Milliseconds(), w.control.load.busy, w.control.load.memoryHigh)
+			log.Printf("backlog batches=%d bytes=%d oldest_unix=%d scan_ok=%t workers=%d active=%d limit=%d post_avg_ms=%d cpu_pressure=%t memory_pressure=%t starts_per_second=%d", files, size, oldest, err == nil, workers, w.active, w.control.limit, w.control.latency.Milliseconds(), w.control.load.busy, w.control.load.memoryHigh, startsPerSecond)
 			report = time.Now().Add(30 * time.Second)
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case result := <-w.done:
-			w.observe(result)
-			continue
-		case <-time.After(time.Until(w.next)):
-		}
-		started := time.Now()
-		b, err := s.q.claim(ctx)
-		if err != nil {
-			if ctx.Err() == nil {
-				log.Print("trace inbox read failed")
+		for len(pending) < min(importPrefetch, w.control.limit) && len(pending)+w.active < control.ceiling && !time.Now().Before(pollAt) {
+			started := time.Now()
+			b, err := s.q.claim(ctx)
+			if err != nil {
+				if ctx.Err() == nil {
+					log.Print("trace inbox read failed")
+				}
+				pollAt = time.Now().Add(time.Second)
+				break
 			}
-			w.next = time.Now().Add(time.Second)
+			if b == nil {
+				pollAt = time.Now().Add(300 * time.Millisecond)
+				break
+			}
+			if started.Sub(w.control.since) >= 5*time.Second {
+				w.control.adjust(started, b.ready, sampleHostLoad(w.control.load))
+			}
+			p := &preparedImport{batchClaim: b, start: started, prepared: make(chan struct{})}
+			pending = append(pending, p)
+			go func() {
+				defer close(p.prepared)
+				p.prepare(ctx, parallelBatchLimit)
+			}()
+		}
+		if len(pending) == 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case r := <-w.done:
+				w.observe(r)
+			case <-time.After(time.Until(pollAt)):
+			}
 			continue
 		}
-		if b == nil {
-			w.next = time.Now().Add(300 * time.Millisecond)
-			continue
+		// Dispatch in claim order, even if a subsequent read finishes first.
+		p := pending[0]
+		w.awaitPreparation(ctx, p)
+		if !w.awaitStart(ctx, p.ready) {
+			return
 		}
-		if started.Sub(w.control.since) >= 5*time.Second {
-			w.control.adjust(started, b.ready, sampleHostLoad(w.control.load))
-		}
-		w.waitBelow(min(b.ready, w.control.limit))
-		err = b.read(ctx)
-		readAt := time.Now()
-		var plain []byte
-		if err == nil {
-			plain, err = w.expand(b.Raw)
-		}
-		b.Raw = nil
-		if ctx.Err() != nil || time.Now().Before(w.next) {
-			b.file.Close()
-			continue
-		}
-		if err != nil {
-			s.retryImport(ctx, b, errors.New("invalid stored trace batch"))
-			b.file.Close()
+		pending[0] = nil
+		pending = pending[1:]
+		if p.err != nil {
+			s.retryImport(ctx, p.batchClaim, errors.New("invalid stored trace batch"))
+			p.close()
 			w.next = time.Now().Add(time.Second)
 			continue
 		}
@@ -144,21 +218,20 @@ func (s *inbox) runImporter(ctx context.Context, workers int) {
 			// Stop accepting new work on shutdown, but finish issued imports.
 			work, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Second)
 			defer cancel()
-			n, err := s.importBatch(work, b.Node, plain)
+			n, err := s.importBatch(work, p.Node, p.plain.Bytes())
 			posted := time.Now()
 			if err != nil {
-				s.retryImport(work, b, err)
-			} else if err = s.q.complete(work, b.ID); err != nil {
+				s.retryImport(work, p.batchClaim, err)
+			} else if err = s.q.complete(work, p.ID); err != nil {
 				log.Print("trace inbox completion deferred")
 			} else {
-				log.Printf("imported events=%d duration_ms=%d read_ms=%d decode_ms=%d post_ms=%d complete_ms=%d plain_bytes=%d", n,
-					time.Since(started).Milliseconds(), readAt.Sub(started).Milliseconds(), postAt.Sub(readAt).Milliseconds(),
-					posted.Sub(postAt).Milliseconds(), time.Since(posted).Milliseconds(), len(plain))
+				log.Printf("imported events=%d duration_ms=%d read_ms=%d decode_ms=%d post_ms=%d complete_ms=%d plain_bytes=%d wait_ms=%d", n,
+					time.Since(p.start).Milliseconds(), p.readAt.Sub(p.start).Milliseconds(), p.decodedAt.Sub(p.readAt).Milliseconds(), posted.Sub(postAt).Milliseconds(), time.Since(posted).Milliseconds(), p.plain.Len(), postAt.Sub(p.decodedAt).Milliseconds())
 			}
-			b.file.Close()
+			p.close()
 			w.done <- importResult{duration: posted.Sub(postAt), failed: err != nil}
 		}()
-		if len(plain) > parallelBatchLimit {
+		if p.plain.Len() > parallelBatchLimit {
 			w.waitBelow(1)
 		}
 	}

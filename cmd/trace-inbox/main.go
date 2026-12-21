@@ -373,7 +373,14 @@ func main() {
 			}
 		}
 		s.client.Transport = &http.Transport{MaxConnsPerHost: workers, MaxIdleConnsPerHost: workers}
-		s.runImporter(ctx, workers)
+		rate := defaultTraceStarts
+		if value := os.Getenv("TRACE_IMPORT_STARTS_PER_SECOND"); value != "" {
+			rate, err = strconv.Atoi(value)
+			if err != nil || rate < 1 || rate > maxTraceStarts {
+				log.Fatal("invalid trace importer start limit")
+			}
+		}
+		s.runImporter(ctx, workers, rate)
 		return
 	}
 	s.sending = os.Args[1] == "send"
