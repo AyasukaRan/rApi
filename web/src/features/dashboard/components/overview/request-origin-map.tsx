@@ -28,7 +28,7 @@ import {
   Orbit,
   Scan,
 } from 'lucide-react'
-import { useId, useMemo, useState, type CSSProperties } from 'react'
+import { Fragment, useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { EmptyState } from '@/components/empty-state'
@@ -363,6 +363,38 @@ function OriginMapCanvas(props: {
     locale,
     t,
   ])
+  const { flights, activityLabels } = useMemo(() => {
+    const routes = new Map<string, RequestOriginPulse>()
+    const counts = new Map<string, number>()
+    const activityLabels = new Map<string, string>()
+    if (syncOnly) return { flights: routes, activityLabels }
+    // Batches expire independently. Keep the route key stable while newer
+    // batches arrive so the moving dots never restart at the source.
+    for (const point of props.pulses) {
+      if (selected && point.location_id !== selected.location_id) continue
+      const destination = point.destination
+        ? (destinations.get(point.destination.destination_id) ??
+          point.destination)
+        : undefined
+      const key = JSON.stringify([
+        point.location_id,
+        destination?.host.trim().toLowerCase() || destination?.destination_id,
+        point.node_id,
+      ])
+      const count = (routes.get(key)?.count ?? 0) + point.count
+      routes.set(key, { ...point, destination, count })
+      counts.set(
+        point.location_id,
+        (counts.get(point.location_id) ?? 0) + point.count
+      )
+    }
+    for (const [id, count] of counts) {
+      if (count > 1) {
+        activityLabels.set(`source:${id}`, ` ×${formatNumber(count, locale)}`)
+      }
+    }
+    return { flights: routes, activityLabels }
+  }, [syncOnly, props.pulses, selected, destinations, locale])
   const visible = markers.flatMap((marker) => {
     const { x, y, visible } = globe.project(marker.location)
     if (
@@ -374,33 +406,19 @@ function OriginMapCanvas(props: {
     ) {
       return []
     }
-    return [{ ...marker, x, y }]
+    const recent = activityLabels.get(marker.id) ?? ''
+    return [
+      {
+        ...marker,
+        x,
+        y,
+        text: marker.text + recent,
+        width: marker.width + recent.length * 8,
+      },
+    ]
   })
   const labelById = new Map(visible.map((label) => [label.id, label]))
   const labels = placeRequestOriginLabels(visible, viewport, canvasSize)
-  const flights = useMemo(() => {
-    if (syncOnly) return []
-    const density = new Map<string, number>()
-    const active = props.pulses.flatMap((point) => {
-      if (selected && point.location_id !== selected.location_id) return []
-      const destination = point.destination
-        ? (destinations.get(point.destination.destination_id) ??
-          point.destination)
-        : undefined
-      const route = JSON.stringify([
-        point.location_id,
-        destination?.destination_id,
-        point.node_id,
-      ])
-      density.set(route, (density.get(route) ?? 0) + 1)
-      return [{ point, destination, route }]
-    })
-    return active.map(({ point, destination, route }) => ({
-      point,
-      destination,
-      count: density.get(route) ?? 1,
-    }))
-  }, [syncOnly, props.pulses, selected, destinations])
   const select = (id: string) =>
     props.onSelect(id === props.selected ? undefined : id)
   return (
@@ -435,6 +453,72 @@ function OriginMapCanvas(props: {
               aria-hidden='true'
             />
           ) : null
+        })}
+        {!selected && props.layer !== 'requests' && (
+          <RequestOriginSyncLayer
+            topology={props.topology}
+            primaryNodeId={props.syncPrimaryNodeId}
+            pulses={props.syncPulses}
+            globe={globe}
+            reducedMotion={props.reducedMotion}
+          />
+        )}
+        {Array.from(flights, ([key, point]) => {
+          if (point.expires_at <= Date.now()) return null
+          const source = globe.project(point)
+          const flight = point.destination
+            ? createRequestOriginPulseRoute(
+                globe,
+                point,
+                point.destination,
+                props.topology,
+                point.count,
+                point.node_id
+              )
+            : null
+          if (!flight && (!source.visible || props.reducedMotion)) return null
+          return (
+            <g
+              key={key}
+              data-origin-pulse={point.pulse_id}
+              data-origin-count={point.count}
+              aria-hidden='true'
+              className='origin-map-activity'
+            >
+              {flight ? (
+                flight.lanes.map(({ path, offset, phase }) => (
+                  <Fragment key={offset}>
+                    <path
+                      d={path}
+                      data-origin-live-route={point.pulse_id}
+                      className='origin-map-live-line'
+                    />
+                    {!props.reducedMotion && (
+                      <path
+                        d={path}
+                        pathLength='1'
+                        strokeDasharray='0 1'
+                        data-origin-dots=''
+                        className='origin-map-request-dots'
+                        style={{
+                          animationDuration: `${point.expires_at - point.started_at}ms`,
+                          // Offset new lanes without restarting older ones.
+                          animationDelay: `${-phase * (point.expires_at - point.started_at)}ms`,
+                        }}
+                      />
+                    )}
+                  </Fragment>
+                ))
+              ) : (
+                <circle
+                  cx={source.x}
+                  cy={source.y}
+                  r='8'
+                  className='origin-map-pulse'
+                />
+              )}
+            </g>
+          )
         })}
         {visible.map((marker) => {
           const { x, y } = marker
@@ -502,98 +586,6 @@ function OriginMapCanvas(props: {
             </g>
           )
         })}
-        {flights.map(({ point, destination, count }) => {
-          if (point.expires_at <= Date.now()) return null
-          const { x, y, visible } = globe.project(point)
-          const laneRank = Math.ceil(point.lane / 2)
-          const laneDirection = point.lane % 2 === 1 ? 1 : -1
-          const bendOffset = Math.sqrt(laneRank) * laneDirection * 3
-          // Separate concurrent pulses visually without changing delivery or expiry.
-          const phase = (point.lane * 317) % 977
-          const flight = destination
-            ? createRequestOriginPulseRoute(
-                globe,
-                point,
-                destination,
-                props.topology,
-                bendOffset,
-                point.node_id
-              )
-            : null
-          if ((!visible || props.reducedMotion) && !flight) return null
-          return (
-            <g
-              key={point.pulse_id}
-              aria-hidden='true'
-              data-origin-pulse={point.pulse_id}
-              data-origin-lane={point.lane}
-              opacity={Math.min(1, 2 / Math.sqrt(count))}
-              className={cn(
-                'origin-map-activity',
-                props.reducedMotion && 'origin-map-activity-reduced'
-              )}
-              style={
-                {
-                  '--origin-flight-duration': `${point.expires_at - point.started_at - phase}ms`,
-                  '--origin-flight-delay': `${phase}ms`,
-                } as CSSProperties
-              }
-            >
-              {visible && !props.reducedMotion && (
-                <g transform={`translate(${x} ${y})`}>
-                  <circle r='4' className='origin-map-pulse' />
-                </g>
-              )}
-              {flight && (
-                <>
-                  <path
-                    d={flight.path}
-                    data-origin-live-route={point.pulse_id}
-                    strokeOpacity={Math.min(1, 3 / count)}
-                    strokeWidth='1.25'
-                    className='origin-map-flight-route'
-                  />
-                  {!props.reducedMotion && (
-                    <>
-                      <path
-                        d={flight.path}
-                        pathLength='1'
-                        strokeWidth='2'
-                        className='origin-map-flight-trail'
-                      />
-                      <circle
-                        r='4'
-                        style={{ offsetPath: `path("${flight.path}")` }}
-                        className='origin-map-flight-head origin-map-flight-glow'
-                      />
-                      <circle
-                        r='1.9'
-                        style={{ offsetPath: `path("${flight.path}")` }}
-                        className='origin-map-flight-head'
-                      />
-                      {flight.arrival.visible && (
-                        <g
-                          transform={`translate(${flight.arrival.x} ${flight.arrival.y})`}
-                        >
-                          <circle r='5' className='origin-map-arrival' />
-                        </g>
-                      )}
-                    </>
-                  )}
-                </>
-              )}
-            </g>
-          )
-        })}
-        {!selected && props.layer !== 'requests' && (
-          <RequestOriginSyncLayer
-            topology={props.topology}
-            primaryNodeId={props.syncPrimaryNodeId}
-            pulses={props.syncPulses}
-            globe={globe}
-            reducedMotion={props.reducedMotion}
-          />
-        )}
         <g className='origin-map-labels'>
           {labels.map((placement, index) => {
             const label = labelById.get(placement.id)
@@ -943,6 +935,13 @@ export function RequestOriginMap(props: {
                   'Select a city to see recorded routes. Moving dots show live transfers.'
                 )}
               </p>
+              {live && (
+                <p>
+                  {t(
+                    '×N shows the request records received for this city in the last 3 seconds. At high volume, each line can represent several requests.'
+                  )}
+                </p>
+              )}
               {isAdmin && (
                 <p>
                   {t(
@@ -981,7 +980,7 @@ export function RequestOriginMap(props: {
               <span
                 className={cn(
                   'size-1.5 rounded-full bg-muted-foreground/50',
-                  status === 'live' && 'bg-emerald-500'
+                  status === 'live' && 'bg-success'
                 )}
               />
               {statusLabel}

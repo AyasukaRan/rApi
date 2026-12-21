@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import {
   CHINA_VIEW,
   PACIFIC_VIEW,
-  globeRoute,
+  globeRoutePaths,
   type GlobeProjection,
 } from './request-origin-globe'
 import type {
@@ -361,7 +361,7 @@ export function createRequestOriginPulseRoute(
   source: OriginCoordinates,
   destination: RequestOriginDestination,
   topology: RequestOriginTopology,
-  bendOffset = 0,
+  count = 1,
   processorNodeId = ''
 ) {
   const waypoints = requestOriginWaypoints(
@@ -371,8 +371,34 @@ export function createRequestOriginPulseRoute(
     processorNodeId
   )
   if (!waypoints) return null
-  const path = globeRoute(globe, waypoints, 'request', bendOffset)
-  const arrival = waypoints.at(-1)
-  if (!path || !arrival) return null
-  return { path, arrival: globe.project(arrival) }
+  const projected = waypoints.map(globe.project)
+  const arrival = projected.at(-1)
+  if (!arrival || count <= 0) return null
+  let length = 0
+  for (let i = 1; i < projected.length; i++) {
+    length = Math.max(
+      length,
+      Math.hypot(
+        projected[i].x - projected[i - 1].x,
+        projected[i].y - projected[i - 1].y
+      )
+    )
+  }
+  // Add lanes from the center out, leaving the existing trajectories in
+  // place as traffic fluctuates. A small viewport has less space to fan out.
+  const limit = Math.min(9, Math.max(2, 1 + Math.floor(length / 24)))
+  const offsets = Array.from(
+    { length: Math.min(count, limit) },
+    (_, i) => (i % 2 ? 1 : -1) * Math.ceil(i / 2) * 7
+  )
+  const paths = globeRoutePaths(globe, waypoints, 'request', offsets)
+  if (!paths.length) return null
+  return {
+    lanes: paths.map((path, i) => ({
+      path,
+      offset: offsets[i],
+      phase: (i * 0.382) % 1,
+    })),
+    arrival,
+  }
 }

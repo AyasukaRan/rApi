@@ -155,6 +155,7 @@
     "© 2025 Your Company. All rights reserved.": "© 2025 Votre entreprise. Tous droits réservés.",
     "+{{count}} more": "+{{count}} de plus",
     "+{{count}} more subscriptions": "+{{count}} autres abonnements",
+    "×N shows the request records received for this city in the last 3 seconds. At high volume, each line can represent several requests.": "Le nombre ×N indique les requêtes enregistrées pour cette ville au cours des 3 dernières secondes. En cas de trafic élevé, une ligne peut représenter plusieurs requêtes.",
     "| Based on": "| Basé sur",
     "0 = unlimited. Includes subscription and free-allowance usage. Resets at 00:00 Beijing time; in-flight requests may settle above the limit.": "0 = illimité. Inclut les abonnements et quotas gratuits. Réinitialisation à 00:00, heure de Pékin ; les requêtes en cours peuvent dépasser le plafond au règlement.",
     "0 means data is kept permanently": "0 signifie que les données sont conservées indéfiniment",

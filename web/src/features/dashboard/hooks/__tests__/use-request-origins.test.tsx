@@ -727,20 +727,17 @@ test('live animation is bounded to sixty pulses while keeping the latest request
   expect(view.result.current.pulses.at(-1)?.location_id).toBe('source-60')
 })
 
-test('concurrent requests in one aggregated route receive distinct single-request pulses and lanes', async () => {
+test('a burst on one route preserves its full count without evicting other routes', async () => {
   const view = await liveOrigins()
-  const batch = routedRequests(3)
-  await view.emit('parallel-three', batch.points, batch.extra)
-  expect(view.result.current.pulses).toHaveLength(3)
-  expect(view.result.current.pulses.map((pulse) => pulse.count)).toEqual([
-    1, 1, 1,
-  ])
-  expect(view.result.current.pulses.map((pulse) => pulse.lane)).toEqual([
-    0, 1, 2,
-  ])
+  await view.emit('quiet-city', [point('quiet')])
+  const batch = routedRequests(450)
+  await view.emit('busy-city', batch.points, batch.extra)
   expect(
-    new Set(view.result.current.pulses.map((pulse) => pulse.pulse_id)).size
-  ).toBe(3)
+    view.result.current.pulses.map((pulse) => [pulse.location_id, pulse.count])
+  ).toEqual([
+    ['quiet', 1],
+    ['shared-source', 450],
+  ])
 })
 
 test('requests sharing one Host retain distinct processor identities and pulse keys', async () => {
@@ -760,10 +757,9 @@ test('requests sharing one Host retain distinct processor identities and pulse k
   expect(
     new Set(view.result.current.pulses.map((pulse) => pulse.pulse_id)).size
   ).toBe(2)
-  expect(view.result.current.pulses.map((pulse) => pulse.lane)).toEqual([0, 0])
 })
 
-test('concurrent requests keep their lanes when later batches arrive and earlier pulses expire', async () => {
+test('a later batch on the same host keeps its own count and expiry', async () => {
   const view = await liveOrigins()
   vi.useFakeTimers()
   const initial = routedRequests(2)
@@ -772,15 +768,13 @@ test('concurrent requests keep their lanes when later batches arrive and earlier
   const sameHost = routedRequests(1, ' API.EXAMPLE.COM ', 'same-host-alias')
   await view.emit('later-one', sameHost.points, sameHost.extra)
   const survivor = view.result.current.pulses.at(-1)
-  expect(survivor?.lane).toBe(2)
+  expect(view.result.current.pulses.map((pulse) => pulse.count)).toEqual([2, 1])
   await act(async () => vi.advanceTimersByTimeAsync(2001))
-  expect(
-    view.result.current.pulses.map((pulse) => [pulse.pulse_id, pulse.lane])
-  ).toEqual([[survivor?.pulse_id, 2]])
+  expect(view.result.current.pulses).toEqual([survivor])
 
-  const next = routedRequests(1)
-  await view.emit('reuse-expired-slot', next.points, next.extra)
-  expect(view.result.current.pulses.map((pulse) => pulse.lane)).toEqual([2, 0])
+  const next = routedRequests(4)
+  await view.emit('after-expiry', next.points, next.extra)
+  expect(view.result.current.pulses.map((pulse) => pulse.count)).toEqual([1, 4])
   expect(view.result.current.pulses[0].pulse_id).toBe(survivor?.pulse_id)
 })
 
@@ -796,23 +790,12 @@ test('zero and huge aggregated counts remain bounded and unlocated sources never
 
   const large = routedRequests(Number.MAX_SAFE_INTEGER)
   await view.emit('many-requests', large.points, large.extra)
-  expect(view.result.current.pulses).toHaveLength(60)
-  expect(view.result.current.pulses.every((pulse) => pulse.count === 1)).toBe(
-    true
-  )
-  expect(
-    new Set(view.result.current.pulses.map((pulse) => pulse.lane)).size
-  ).toBe(60)
+  expect(view.result.current.pulses).toHaveLength(1)
+  expect(view.result.current.pulses[0].count).toBe(Number.MAX_SAFE_INTEGER)
 
   await view.emit('point-requests', [{ ...point('point-only'), count: 3 }])
-  const points = view.result.current.pulses.filter(
-    (pulse) => pulse.location_id === 'point-only'
-  )
-  expect(view.result.current.pulses).toHaveLength(60)
-  expect(points.map((pulse) => pulse.lane)).toEqual([0, 1, 2])
-  expect(
-    points.every(
-      (pulse) => pulse.destination === undefined && pulse.count === 1
-    )
-  ).toBe(true)
+  expect(view.result.current.pulses).toHaveLength(2)
+  const current = view.result.current.pulses[1]
+  expect(current).toMatchObject({ location_id: 'point-only', count: 3 })
+  expect(current.destination).toBeUndefined()
 })

@@ -225,16 +225,22 @@ describe('request origin map layout', () => {
     const arrival = projectRequestOrigin(processor)
     expect(flight?.arrival).toEqual(arrival)
     const entry = projectRequestOrigin(host.location)
-    expect(flight?.path).toContain(`${entry.x} ${entry.y} L `)
-    expect(flight?.path.endsWith(`${arrival.x} ${arrival.y}`)).toBe(true)
-    const parallel = [0, 12, -12].map((offset) =>
-      createRequestOriginPulseRoute(world, source, host, topology, offset)
+    expect(flight?.lanes[0].path).toContain(`${entry.x} ${entry.y} L `)
+    expect(flight?.lanes[0].path.endsWith(`${arrival.x} ${arrival.y}`)).toBe(
+      true
     )
-    expect(new Set(parallel.map((route) => route?.path)).size).toBe(3)
-    for (const route of parallel) {
-      expect(route?.arrival).toEqual(arrival)
-      expect(route?.path.split(' L ')[0]).toBe(flight?.path.split(' L ')[0])
-      expect(route?.path.endsWith(`${arrival.x} ${arrival.y}`)).toBe(true)
+    const parallel = createRequestOriginPulseRoute(
+      world,
+      source,
+      host,
+      topology,
+      3
+    )
+    expect(new Set(parallel?.lanes.map((lane) => lane.path)).size).toBe(3)
+    for (const { path } of parallel?.lanes ?? []) {
+      expect(path.split(' L ')[0]).toBe(flight?.lanes[0].path.split(' L ')[0])
+      expect(path).toContain(`${entry.x} ${entry.y} L `)
+      expect(path.endsWith(`${arrival.x} ${arrival.y}`)).toBe(true)
     }
     const unknown = createRequestOriginPulseRoute(
       world,
@@ -249,7 +255,7 @@ describe('request origin map layout', () => {
         source,
         host,
         { nodes: [], edges: [] },
-        0,
+        1,
         'unconfigured-processor'
       )?.arrival
     ).toEqual(projectRequestOrigin(host.location))
@@ -289,7 +295,7 @@ describe('request origin map layout', () => {
     })
     topology.nodes[0].locationMode = 'logical'
     expect(
-      createRequestOriginPulseRoute(world, source, host, topology, 0, 'home')
+      createRequestOriginPulseRoute(world, source, host, topology, 1, 'home')
         ?.arrival
     ).toEqual(arrival)
     expect(
@@ -298,12 +304,12 @@ describe('request origin map layout', () => {
         source,
         host,
         topology,
-        0,
+        1,
         'satellite'
       )?.arrival
     ).toEqual(projectRequestOrigin(secondProcessor))
     expect(
-      createRequestOriginPulseRoute(world, source, host, topology, 0, 'unknown')
+      createRequestOriginPulseRoute(world, source, host, topology, 1, 'unknown')
     ).toBeNull()
     topology.nodes[0].locationMode = 'auto'
 
@@ -318,7 +324,7 @@ describe('request origin map layout', () => {
       createRequestOriginPulseRoute(world, source, host, topology)?.arrival
     ).toEqual(projectRequestOrigin(host.location))
     expect(
-      createRequestOriginPulseRoute(world, source, host, topology, 0, 'home')
+      createRequestOriginPulseRoute(world, source, host, topology, 1, 'home')
     ).toBeNull()
     topology.edges.pop()
     topology.edges.push({
@@ -329,7 +335,7 @@ describe('request origin map layout', () => {
       label: '',
     })
     expect(
-      createRequestOriginPulseRoute(world, source, host, topology, 0, 'home')
+      createRequestOriginPulseRoute(world, source, host, topology, 1, 'home')
     ).toBeNull()
     topology.nodes[0].locationMode = 'logical'
     expect(
@@ -343,6 +349,54 @@ describe('request origin map layout', () => {
         { nodes: [], edges: [] }
       )
     ).toBeNull()
+  })
+
+  it('spreads a busy US route into distinct tracks and reduces the number on a phone', () => {
+    const west = { latitude: 45.52, longitude: -122.99 }
+    const texas = {
+      city: 'Dallas',
+      region: 'Texas',
+      country: 'United States',
+      country_code: 'US',
+      latitude: 32.78,
+      longitude: -96.8,
+    }
+    const host = {
+      destination_id: 'us',
+      host: 'us.example.test',
+      display_name: 'USA',
+      status: 'located' as const,
+      location_source: 'dns' as const,
+      count: 1,
+      last_seen: 1,
+      location: texas,
+    }
+    const topology = { nodes: [], edges: [] }
+    const wide = globeProjection(PACIFIC_VIEW, { width: 1600, height: 750 })
+    const phone = globeProjection(PACIFIC_VIEW, { width: 350, height: 310 })
+    const busy = createRequestOriginPulseRoute(wide, west, host, topology, 180)
+    const small = createRequestOriginPulseRoute(
+      phone,
+      west,
+      host,
+      topology,
+      180
+    )
+    expect(busy?.lanes).toHaveLength(9)
+    expect(small?.lanes.length).toBeGreaterThan(1)
+    expect(small?.lanes.length).toBeLessThan(9)
+    for (const flight of [busy, small]) {
+      if (!flight) throw new Error('Missing Dallas flight')
+      const middle = flight.lanes.map(({ path }) => {
+        const coords = path.slice(2).split(' L ')
+        return coords[Math.floor(coords.length / 2)].split(' ').map(Number)
+      })
+      for (const [i, [x, y]] of middle.entries()) {
+        for (const [otherX, otherY] of middle.slice(0, i)) {
+          expect(Math.hypot(x - otherX, y - otherY)).toBeGreaterThan(5)
+        }
+      }
+    }
   })
 
   it('separates parallel vertical routes without moving their geographic endpoints', () => {

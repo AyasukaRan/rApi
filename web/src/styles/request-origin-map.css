@@ -19,10 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 
 .origin-globe-panel {
   container-type: inline-size;
-  --origin-flow: #08715e;
-}
-.dark .origin-globe-panel {
-  --origin-flow: #89dbbb;
+  --origin-flow: color-mix(in oklch, var(--primary) 78%, var(--foreground));
+  --origin-label: color-mix(in oklch, var(--primary) 42%, var(--foreground));
 }
 .origin-globe-stage {
   height: clamp(318px, 49cqw, min(850px, 70svh));
@@ -41,7 +39,7 @@ For commercial licensing, please contact support@quantumnous.com
   border-inline-start: 1px solid var(--border);
 }
 .origin-globe-locations button[aria-pressed='true'] {
-  color: var(--origin-flow);
+  color: var(--origin-label);
   background: color-mix(in srgb, var(--origin-flow) 10%, transparent);
 }
 .origin-globe-key {
@@ -90,23 +88,17 @@ For commercial licensing, please contact support@quantumnous.com
   outline-offset: -2px;
   border-radius: var(--radius);
 }
+.origin-map-warning {
+  color: color-mix(in oklch, var(--warning) 45%, var(--foreground));
+}
 .origin-map-sync-config {
-  --origin-flow: #865b31;
+  --origin-flow: color-mix(in oklch, var(--chart-2) 80%, var(--foreground));
 }
 .origin-map-sync-logs {
-  --origin-flow: #206578;
+  --origin-flow: color-mix(in oklch, var(--chart-3) 80%, var(--foreground));
 }
 .origin-map-sync-traces {
-  --origin-flow: #ad5415;
-}
-.dark .origin-globe-panel .origin-map-sync-config {
-  --origin-flow: #d5c4ac;
-}
-.dark .origin-globe-panel .origin-map-sync-logs {
-  --origin-flow: #91c3c6;
-}
-.dark .origin-globe-panel .origin-map-sync-traces {
-  --origin-flow: #e6ad80;
+  --origin-flow: color-mix(in oklch, var(--chart-4) 80%, var(--foreground));
 }
 .origin-map-sync-swatch {
   background: var(--origin-flow);
@@ -155,7 +147,7 @@ For commercial licensing, please contact support@quantumnous.com
 
 .origin-map-label rect {
   fill: var(--card);
-  fill-opacity: 0.88;
+  fill-opacity: 0.96;
   pointer-events: auto;
 }
 .origin-map-label {
@@ -171,8 +163,9 @@ For commercial licensing, please contact support@quantumnous.com
   cursor: pointer;
 }
 .origin-map-source-label .origin-map-location-label {
-  fill: var(--origin-flow);
+  fill: var(--origin-label);
   font-weight: 580;
+  font-variant-numeric: tabular-nums;
 }
 .origin-map-gateway,
 .origin-map-topology-node {
@@ -190,86 +183,46 @@ For commercial licensing, please contact support@quantumnous.com
 .origin-map-topology-node .origin-map-dot {
   fill: var(--foreground);
 }
+.origin-map-flight-route,
+.origin-map-live-line,
+.origin-map-request-dots,
+.origin-map-pulse {
+  fill: none;
+  stroke: var(--origin-flow);
+}
 .origin-map-flight-route {
-  fill: none;
-  stroke: var(--origin-flow);
-  opacity: 0.69;
-  animation: origin-request-route var(--origin-flight-duration) linear both;
+  stroke-opacity: 0.78;
 }
-.origin-map-pulse,
-.origin-map-arrival {
-  fill: none;
-  stroke: var(--origin-flow);
+.origin-map-live-line {
+  stroke-width: 1.05;
+  stroke-opacity: 0.82;
+  stroke-linejoin: round;
+}
+.origin-map-request-dots {
+  stroke-linecap: round;
+  stroke-width: 4.5;
+  stroke: color-mix(in oklch, var(--origin-flow) 60%, var(--foreground));
+  animation: origin-request-flow linear infinite;
+}
+.origin-map-pulse {
   stroke-width: 1.4;
-  vector-effect: non-scaling-stroke;
-  animation: origin-request-pulse var(--origin-flight-duration) ease-out both;
-}
-.origin-map-arrival {
-  animation-name: origin-request-arrival;
+  animation: origin-request-pulse 1.5s ease-out infinite;
 }
 .origin-map-flight-head {
   fill: var(--origin-flow);
-  stroke: var(--origin-flow);
+  stroke: var(--card);
   stroke-width: 1;
-  vector-effect: non-scaling-stroke;
   offset-rotate: 0deg;
-  animation: origin-request-flight var(--origin-flight-duration) linear both;
-}
-.origin-map-flight-glow {
-  fill: var(--origin-flow);
-  fill-opacity: 0.3;
-  stroke: none;
-}
-.origin-map-flight-trail {
-  fill: none;
-  stroke: var(--origin-flow);
-  stroke-linecap: round;
-  stroke-dasharray: 0.075 1;
-  animation: origin-request-trail var(--origin-flight-duration) linear both;
-}
-.origin-map-activity .origin-map-flight-route,
-.origin-map-activity .origin-map-flight-head,
-.origin-map-activity .origin-map-flight-trail {
-  animation-delay: var(--origin-flight-delay, 0ms);
-}
-.origin-map-activity-reduced .origin-map-flight-route {
-  animation: none;
-}
-@keyframes origin-request-route {
-  0% {
-    opacity: 0;
-  }
-  8%,
-  75% {
-    opacity: 0.69;
-  }
-  100% {
-    opacity: 0;
-  }
+  animation: origin-request-flight var(--origin-flight-duration) linear
+    var(--origin-flight-delay, 0ms) both;
 }
 @keyframes origin-request-pulse {
-  0% {
-    r: 4;
+  from {
+    r: 5;
     opacity: 0.9;
   }
-  30%,
-  100% {
-    r: 28;
-    opacity: 0;
-  }
-}
-@keyframes origin-request-arrival {
-  0%,
-  75% {
-    r: 4;
-    opacity: 0;
-  }
-  76% {
-    r: 4;
-    opacity: 0.9;
-  }
-  100% {
-    r: 28;
+  to {
+    r: 12;
     opacity: 0;
   }
 }
@@ -278,38 +231,26 @@ For commercial licensing, please contact support@quantumnous.com
     offset-distance: 0%;
     opacity: 0;
   }
-  8%,
-  74% {
+  5%,
+  95% {
     opacity: 1;
   }
-  80%,
   100% {
     offset-distance: 100%;
     opacity: 0;
   }
 }
-@keyframes origin-request-trail {
-  0% {
-    stroke-dashoffset: 0.07;
-    opacity: 0;
+@keyframes origin-request-flow {
+  from {
+    stroke-dashoffset: 0;
   }
-  8%,
-  74% {
-    opacity: 0.8;
-  }
-  80%,
-  100% {
-    stroke-dashoffset: -0.93;
-    opacity: 0;
+  to {
+    stroke-dashoffset: -1;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .origin-map-flight-route {
-    animation: none;
-  }
   .origin-map-flight-head,
-  .origin-map-flight-trail,
-  .origin-map-arrival,
+  .origin-map-request-dots,
   .origin-map-pulse {
     display: none;
   }

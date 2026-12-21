@@ -140,6 +140,7 @@ const us: RequestOriginDestination = {
 
 beforeEach(async () => {
   vi.spyOn(Date, 'now').mockReturnValue(initialTimestamp * 1000)
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
   await i18next.changeLanguage('en')
   useAuthStore
     .getState()
@@ -544,6 +545,24 @@ it('renders independent transfer ages from one heartbeat without restarting thei
     )
   })
   expect(container.querySelectorAll('[data-origin-sync-pulse]')).toHaveLength(2)
+
+  const newer = syncSnapshot(initialTimestamp + 1)
+  newer.nodes[0].progress.config.last_transfer_at_ms = 0
+  await act(async () => {
+    streams[0].enqueue(
+      encoder.encode(`event: sync\ndata: ${JSON.stringify(newer)}\n\n`)
+    )
+  })
+  for (const kind of ['logs', 'traces']) {
+    expect(
+      container.querySelectorAll(`[data-sync-kind="${kind}"] path`)
+    ).toHaveLength(1)
+    expect(
+      container.querySelectorAll(
+        `[data-sync-kind="${kind}"] .origin-map-flight-head`
+      )
+    ).toHaveLength(2)
+  }
 })
 
 it.each(['missing edge', 'logical location', 'unknown node'] as const)(
@@ -746,7 +765,7 @@ it('keeps a source-only map when the target Host was not recorded', async () => 
   expect(container.querySelectorAll('.origin-map-gateway')).toHaveLength(0)
 })
 
-it('renders concurrent requests as separate curves while preserving destination counts and deduplicating batches', async () => {
+it('draws separated parallel lines during bursts, preserving quieter routes, counts and independent expiry', async () => {
   useAuthStore
     .getState()
     .auth.setUser({ id: 1, username: 'admin', role: 10, quota: 0 })
@@ -770,16 +789,16 @@ it('renders concurrent requests as separate curves while preserving destination 
   ).toBeInTheDocument()
   const batch = {
     cursor: 'dual-host',
-    points: [{ ...beijing, count: 4, last_seen: initialTimestamp + 1 }],
+    points: [{ ...beijing, count: 121, last_seen: initialTimestamp + 1 }],
     destinations: [
-      { ...home, count: 3, last_seen: initialTimestamp + 1 },
+      { ...home, count: 120, last_seen: initialTimestamp + 1 },
       { ...us, last_seen: initialTimestamp + 1 },
     ],
     routes: [
       {
         source_location_id: 'beijing',
         destination_id: 'home',
-        count: 3,
+        count: 120,
         last_seen: initialTimestamp + 1,
       },
       {
@@ -796,33 +815,105 @@ it('renders concurrent requests as separate curves while preserving destination 
       encoder.encode(`event: origins\ndata: ${JSON.stringify(batch)}\n\n`)
     )
   })
-  expect(container.querySelectorAll('[data-origin-pulse]')).toHaveLength(4)
+  expect(container.querySelectorAll('[data-origin-pulse]')).toHaveLength(2)
   expect(
     container.querySelector('[data-origin-destination="us"]')
   ).toHaveTextContent('US API')
   expect(
     container.querySelector('[data-origin-destination="home"] title')
   ).toHaveTextContent('5 request records')
-  expect(container.querySelectorAll('.origin-map-arrival')).toHaveLength(4)
-  const flights = [
-    ...container.querySelectorAll<SVGCircleElement>(
-      '.origin-map-flight-head:not(.origin-map-flight-glow)'
-    ),
-  ].map((element) => element.style.offsetPath)
-  expect(new Set(flights).size).toBe(4)
+  const busyRoute = container.querySelector(
+    '[data-origin-pulse][data-origin-count="120"]'
+  )
+  if (!busyRoute) throw new Error('Missing busy route')
+  const paths = Array.from(
+    busyRoute.querySelectorAll('[data-origin-live-route]'),
+    (line) => line.getAttribute('d')
+  )
+  expect(paths.length).toBeGreaterThan(1)
+  expect(paths.length).toBeLessThanOrEqual(9)
+  expect(new Set(paths).size).toBe(paths.length)
+  const dots = busyRoute.querySelectorAll<SVGElement>('[data-origin-dots]')
+  expect(dots).toHaveLength(paths.length)
+  expect(
+    new Set(Array.from(dots, (dot) => dot.style.animationDelay)).size
+  ).toBe(paths.length)
+  expect(
+    container.querySelector(
+      '.origin-map-flight-glow,.origin-map-flight-trail,.origin-map-arrival'
+    )
+  ).toBeNull()
+  expect(
+    container.querySelectorAll(
+      '[data-origin-count="1"] [data-origin-live-route]'
+    )
+  ).toHaveLength(1)
+  const label = container.querySelector(
+    '[data-origin-label="source:beijing"] text'
+  )
+  expect(label).toHaveTextContent('×121')
   await act(async () => {
     streams[0].enqueue(
       encoder.encode(`event: origins\ndata: ${JSON.stringify(batch)}\n\n`)
     )
   })
-  expect(container.querySelectorAll('[data-origin-pulse]')).toHaveLength(4)
+  expect(container.querySelectorAll('[data-origin-pulse]')).toHaveLength(2)
+  expect(busyRoute).toHaveAttribute('data-origin-count', '120')
+  await act(async () => vi.advanceTimersByTimeAsync(1000))
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(3000)
+    streams[0].enqueue(
+      encoder.encode(
+        `event: origins\ndata: ${JSON.stringify({ ...batch, cursor: 'another', routes: [{ ...batch.routes[0], count: 2 }] })}\n\n`
+      )
+    )
   })
+  expect(container.querySelectorAll('[data-origin-pulse]')).toHaveLength(2)
+  expect(busyRoute).toHaveAttribute('data-origin-count', '122')
+  expect(label).toHaveTextContent('×123')
+  await act(async () => vi.advanceTimersByTimeAsync(2001))
+  expect(container.querySelectorAll('[data-origin-live-route]')).toHaveLength(2)
+  expect(label).toHaveTextContent('×2')
+  expect(busyRoute).toHaveAttribute('data-origin-count', '2')
+  await act(async () => vi.advanceTimersByTimeAsync(1000))
   expect(container.querySelectorAll('[data-origin-pulse]')).toHaveLength(0)
+  expect(label).not.toHaveTextContent('×')
   expect(
     screen.getByRole('group', { name: 'Request origin world map' })
   ).toBeInTheDocument()
+})
+
+it('keeps the live city count distinct from historical totals when changing languages', async () => {
+  mockOrigins()
+  const { container } = renderMap()
+  await screen.findByText('Live')
+  const event = { cursor: 'burst', points: [{ ...point, count: 12345 }] }
+  await act(async () => {
+    streams[0].enqueue(
+      encoder.encode(`event: origins\ndata: ${JSON.stringify(event)}\n\n`)
+    )
+  })
+  for (const [language, display] of [
+    ['en', '12,345'],
+    ['zhCN', '12,345'],
+    ['zhTW', '12,345'],
+    ['fr', '12 345'],
+    ['ru', '12 345'],
+    ['ja', '12,345'],
+    ['vi', '12.345'],
+    ['bad_locale!', '12,345'],
+  ]) {
+    await act(async () => {
+      await i18next.changeLanguage(language)
+    })
+    expect(
+      container.querySelector('[data-origin-label="source:tokyo"] text')
+    ).toHaveTextContent(`×${display}`)
+    expect(container.querySelector('ol li button')).toHaveAttribute(
+      'title',
+      expect.stringContaining(' · 7')
+    )
+  }
+  expect(streams).toHaveLength(1)
 })
 
 it('keeps map counts in K/M/G when the interface language changes and preserves exact hover values', async () => {

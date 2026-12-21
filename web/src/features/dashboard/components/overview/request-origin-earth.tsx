@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { memo, useLayoutEffect, useRef } from 'react'
 
-import { useTheme } from '@/context/theme-provider'
+import { useThemeColor } from '@/lib/theme-color'
 
 import type { GlobeProjection } from '../../lib/request-origin-globe'
 import { worldLandDots } from '../../lib/world-land-dots'
@@ -26,7 +26,8 @@ import { worldLandDots } from '../../lib/world-land-dots'
 function drawEarth(
   ctx: CanvasRenderingContext2D,
   globe: GlobeProjection,
-  dark: boolean
+  surface: string,
+  ink: string
 ) {
   const {
     cx,
@@ -41,7 +42,11 @@ function drawEarth(
     cosLat,
   } = globe
   ctx.clearRect(0, 0, width, height)
-  // A fixed light source above the Pacific; only the land samples rotate.
+  // Use the panel's surface and ink, including theme preset overrides.
+  ctx.beginPath()
+  ctx.arc(cx, cy, r, 0, Math.PI * 2)
+  ctx.fillStyle = surface
+  ctx.fill()
   const sea = ctx.createRadialGradient(
     cx - r * 0.44,
     cy - r * 0.67,
@@ -50,17 +55,11 @@ function drawEarth(
     cy - r * 0.39,
     r * 1.38
   )
-  sea.addColorStop(0, dark ? '#41403f' : '#fafaf9')
-  sea.addColorStop(0.58, dark ? '#31302f' : '#efefec')
-  sea.addColorStop(1, dark ? '#131212' : '#d3d4d1')
-  ctx.beginPath()
-  ctx.arc(cx, cy, r, 0, Math.PI * 2)
+  sea.addColorStop(0, ink)
+  sea.addColorStop(0.65, surface)
+  sea.addColorStop(1, ink)
+  ctx.globalAlpha = 0.095
   ctx.fillStyle = sea
-  ctx.fill()
-  const rim = ctx.createRadialGradient(cx, cy, r * 0.83, cx, cy, r)
-  rim.addColorStop(0, 'transparent')
-  rim.addColorStop(1, dark ? '#e4d8bd1e' : '#8c857512')
-  ctx.fillStyle = rim
   ctx.fill()
   const edge = ctx.createLinearGradient(
     cx - r * 0.32,
@@ -68,8 +67,9 @@ function drawEarth(
     cx + r * 0.05,
     Math.min(height, cy + r)
   )
-  edge.addColorStop(0, dark ? '#efead07a' : '#9f9d944d')
+  edge.addColorStop(0, ink)
   edge.addColorStop(1, 'transparent')
+  ctx.globalAlpha = 0.33
   ctx.lineWidth = 0.9
   ctx.strokeStyle = edge
   ctx.stroke()
@@ -103,8 +103,8 @@ function drawEarth(
     group.moveTo(px + size, py)
     group.arc(px, py, size, 0, Math.PI * 2)
   }
-  ctx.fillStyle = dark ? '#ddd8cc' : '#57534e'
-  const opacity = 0.56 - 0.18 * Math.min(1, Math.max(0, globe.camera.zoom - 1))
+  ctx.fillStyle = ink
+  const opacity = 0.32 - 0.11 * Math.min(1, Math.max(0, globe.camera.zoom - 1))
   for (let i = 1; i < styles.length; i++) {
     ctx.globalAlpha = (i / 13) * opacity
     ctx.fill(styles[i])
@@ -130,10 +130,11 @@ export const RequestOriginEarth = memo(function RequestOriginEarth({
   globe: GlobeProjection
 }) {
   const canvas = useRef<HTMLCanvasElement>(null)
-  const { resolvedTheme } = useTheme()
+  const surface = useThemeColor('--card')
+  const ink = useThemeColor('--card-foreground')
   useLayoutEffect(() => {
     const element = canvas.current
-    if (!element || typeof Path2D === 'undefined') return
+    if (!element || !surface || !ink || typeof Path2D === 'undefined') return
     const ctx = element.getContext('2d')
     if (!ctx) return
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
@@ -144,8 +145,8 @@ export const RequestOriginEarth = memo(function RequestOriginEarth({
       element.height = height
     }
     ctx.setTransform(width / globe.width, 0, 0, height / globe.height, 0, 0)
-    drawEarth(ctx, globe, resolvedTheme === 'dark')
-  }, [globe, resolvedTheme])
+    drawEarth(ctx, globe, surface, ink)
+  }, [globe, surface, ink])
   return (
     <canvas
       ref={canvas}

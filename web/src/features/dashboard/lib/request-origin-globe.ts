@@ -204,7 +204,19 @@ export function globeRoute(
   lane: GlobeLane = 'request',
   offset = 0
 ) {
-  const parts: string[] = []
+  return globeRoutePaths(globe, points, lane, [offset])[0] ?? null
+}
+
+// Project each great-circle sample once. Applying spacing perpendicular to
+// the projected leg keeps parallel strokes apart even near the horizon.
+export function globeRoutePaths(
+  globe: GlobeProjection,
+  points: readonly Coordinates[],
+  lane: GlobeLane,
+  offsets: readonly number[]
+) {
+  const parts = offsets.map((): string[] => [])
+  const outer = Math.max(...offsets.map(Math.abs))
   let connected = false
   let hasSegment = false
   for (let i = 1; i < points.length; i++) {
@@ -235,12 +247,16 @@ export function globeRoute(
     const tx = ny * a[2] - nz * a[1],
       ty = nz * a[0] - nx * a[2],
       tz = nx * a[1] - ny * a[0]
-    const spread = Math.min(1, theta / 0.35)
-    const bend =
-      (ny < 0 ? -1 : 1) *
-      (laneBend[lane] * Math.min(theta, 1) + (offset / globe.radius) * spread)
+    const start = globe.position(a)
+    const end = globe.position(b)
+    const dx = end.x - start.x
+    const dy = end.y - start.y
+    // On a short final hop, constrain the outer lane to a quarter of the
+    // leg length. Never move the endpoints or an intermediate relay.
+    const scale = Math.max(1, Math.hypot(dx, dy), outer * 4)
+    const bend = (ny < 0 ? -1 : 1) * laneBend[lane] * Math.min(theta, 1)
     const lift = Math.min(lane === 'request' ? 0.06 : 0.13, theta * 0.25)
-    const steps = Math.max(12, Math.ceil(theta * 36))
+    const steps = Math.max(24, Math.ceil(theta * 36))
     for (let j = i === 1 || !connected ? 0 : 1; j <= steps; j++) {
       const t = j / steps
       const wave = Math.sin(Math.PI * t)
@@ -258,9 +274,15 @@ export function globeRoute(
         continue
       }
       if (connected) hasSegment = true
-      parts.push(`${connected ? 'L' : 'M'} ${p.x} ${p.y}`)
+      const taper = wave / scale
+      for (let k = 0; k < offsets.length; k++) {
+        const shift = offsets[k] * taper
+        const x = Math.round((p.x - dy * shift) * 100) / 100
+        const y = Math.round((p.y + dx * shift) * 100) / 100
+        parts[k].push(`${connected ? 'L' : 'M'} ${x} ${y}`)
+      }
       connected = true
     }
   }
-  return hasSegment ? parts.join(' ') : null
+  return hasSegment ? parts.map((path) => path.join(' ')) : []
 }

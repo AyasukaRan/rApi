@@ -71,6 +71,9 @@ export function RequestOriginSyncLayer(props: {
     return null
   }
 
+  // A second confirmation adds a moving dot on the same track. Keep
+  // the previous dot's clock until its own receipt ages out.
+  const tracks = new Set<string>()
   return (
     <g aria-hidden='true'>
       {props.pulses.map((pulse) => {
@@ -99,6 +102,10 @@ export function RequestOriginSyncLayer(props: {
         }
         const path = globeRoute(props.globe, points, pulse.kind)
         if (!path) return null
+        const lane = `${pulse.kind}:${pulse.node_id}`
+        const drawTrack = !tracks.has(lane)
+        tracks.add(lane)
+        if (!drawTrack && props.reducedMotion) return null
         return (
           <g
             key={pulse.pulse_id}
@@ -108,8 +115,7 @@ export function RequestOriginSyncLayer(props: {
             data-sync-target={target.nodeId}
             className={cn(
               'origin-map-activity',
-              `origin-map-sync-${pulse.kind}`,
-              props.reducedMotion && 'origin-map-activity-reduced'
+              `origin-map-sync-${pulse.kind}`
             )}
             style={
               {
@@ -118,25 +124,19 @@ export function RequestOriginSyncLayer(props: {
               } as CSSProperties
             }
           >
-            <path
-              d={path}
-              strokeWidth='1.15'
-              className='origin-map-flight-route'
-            />
+            {drawTrack && (
+              <path
+                d={path}
+                strokeWidth='1.15'
+                className='origin-map-flight-route'
+              />
+            )}
             {!props.reducedMotion && (
-              <>
-                <path
-                  d={path}
-                  pathLength='1'
-                  strokeWidth='1.9'
-                  className='origin-map-flight-trail'
-                />
-                <circle
-                  r='1.9'
-                  style={{ offsetPath: `path("${path}")` }}
-                  className='origin-map-flight-head'
-                />
-              </>
+              <circle
+                r='2.5'
+                style={{ offsetPath: `path("${path}")` }}
+                className='origin-map-flight-head'
+              />
             )}
           </g>
         )
@@ -227,7 +227,7 @@ export function RequestOriginSyncSummary(props: {
                 status = t('Connecting')
               } else if (stale) {
                 status = t('Sync report is stale.')
-                statusClass = 'text-amber-600 dark:text-amber-400'
+                statusClass = 'origin-map-warning'
               } else if (failed) {
                 status =
                   lane.error_code === 'queue_unavailable'
@@ -238,7 +238,7 @@ export function RequestOriginSyncSummary(props: {
                 status = t('Updating')
               } else if ((lane.pending_count ?? 0) > 0) {
                 status = t('Pending')
-                statusClass = 'text-amber-600 dark:text-amber-400'
+                statusClass = 'origin-map-warning'
               } else if (
                 kind !== 'config' &&
                 lane.pending_count === undefined

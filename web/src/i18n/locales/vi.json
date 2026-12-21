@@ -155,6 +155,7 @@
     "© 2025 Your Company. All rights reserved.": "© 2025 Công ty của bạn. Mọi quyền được bảo lưu.",
     "+{{count}} more": "thêm {{count}} mục",
     "+{{count}} more subscriptions": "Thêm {{count}} gói đăng ký",
+    "×N shows the request records received for this city in the last 3 seconds. At high volume, each line can represent several requests.": "×N bên cạnh tên thành phố cho biết số bản ghi yêu cầu nhận được trong 3 giây qua. Khi lưu lượng cao, một đường có thể biểu thị nhiều yêu cầu.",
     "| Based on": "| Dựa trên",
     "0 = unlimited. Includes subscription and free-allowance usage. Resets at 00:00 Beijing time; in-flight requests may settle above the limit.": "0 = không giới hạn. Bao gồm mức dùng từ gói đăng ký và hạn mức miễn phí. Đặt lại lúc 00:00 giờ Bắc Kinh; phí quyết toán của yêu cầu đang xử lý có thể vượt giới hạn.",
     "0 means data is kept permanently": "0 nghĩa là dữ liệu được giữ vĩnh viễn",

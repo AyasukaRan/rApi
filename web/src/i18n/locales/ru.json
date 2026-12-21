@@ -155,6 +155,7 @@
     "© 2025 Your Company. All rights reserved.": "© 2025 Ваша Компания. Все права защищены.",
     "+{{count}} more": "ещё {{count}}",
     "+{{count}} more subscriptions": "Ещё подписок: {{count}}",
+    "×N shows the request records received for this city in the last 3 seconds. At high volume, each line can represent several requests.": "×N рядом с городом показывает число записей о запросах, полученных за последние 3 секунды. При высокой нагрузке одна линия может обозначать несколько запросов.",
     "| Based on": "| На основе",
     "0 = unlimited. Includes subscription and free-allowance usage. Resets at 00:00 Beijing time; in-flight requests may settle above the limit.": "0 — без ограничений. Включает подписки и бесплатную квоту. Сброс в 00:00 по Пекину; окончательный расчёт текущих запросов может превысить лимит.",
     "0 means data is kept permanently": "0 означает, что данные хранятся постоянно",

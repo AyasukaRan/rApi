@@ -155,6 +155,7 @@
     "© 2025 Your Company. All rights reserved.": "© 2025 您的公司。保留所有權利。",
     "+{{count}} more": "還有 {{count}} 項",
     "+{{count}} more subscriptions": "另有 {{count}} 份訂閱",
+    "×N shows the request records received for this city in the last 3 seconds. At high volume, each line can represent several requests.": "城市旁的 ×N 表示最近 3 秒收到的請求記錄數。請求量大時，一條線可代表多筆記錄。",
     "| Based on": "| 基於",
     "0 = unlimited. Includes subscription and free-allowance usage. Resets at 00:00 Beijing time; in-flight requests may settle above the limit.": "0 為不限，包含訂閱及免費額度用量。北京時間 00:00 重設；處理中請求的最終扣費可能超出限額。",
     "0 means data is kept permanently": "0 表示永久保留數據",

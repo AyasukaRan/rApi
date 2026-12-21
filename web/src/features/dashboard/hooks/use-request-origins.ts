@@ -43,7 +43,6 @@ export interface RequestOriginPulse extends RequestOriginPoint {
   pulse_id: string
   started_at: number
   expires_at: number
-  lane: number
   destination?: RequestOriginDestination
   node_id?: string
 }
@@ -517,19 +516,9 @@ export function useRequestOrigins(options: {
               ? Number(batch.emitted_at)
               : receivedAt / 1000
             const freshAfter = emittedAt - 10
-            const pulses: Omit<RequestOriginPulse, 'lane'>[] = []
-            const appendRequestPulses = (
-              pulse: Omit<RequestOriginPulse, 'lane'>
-            ) => {
-              for (let index = 0; index < Math.min(pulse.count, 60); index++) {
-                if (pulses.length === 60) pulses.shift()
-                pulses.push({
-                  ...pulse,
-                  count: 1,
-                  pulse_id: `${pulse.pulse_id}:${index}`,
-                })
-              }
-            }
+            // Keep each SSE aggregate intact so one popular route cannot use
+            // the entire animation budget and evict quieter destinations.
+            const pulses: RequestOriginPulse[] = []
             const snapshot = latestSnapshot()
             const confirmedDestinations = new Map(
               (snapshot?.destinations ?? []).map((destination) => [
@@ -573,14 +562,14 @@ export function useRequestOrigins(options: {
               const destination = destinations.get(route.destination_id)
               if (!source || !destination) continue
               routedSources.add(source.location_id)
-              if (route.last_seen < freshAfter) continue
+              if (route.count <= 0 || route.last_seen < freshAfter) continue
               const key = JSON.stringify([
                 batch.cursor,
                 route.source_location_id,
                 route.destination_id,
                 route.node_id ?? '',
               ])
-              appendRequestPulses({
+              pulses.push({
                 ...source,
                 count: route.count,
                 last_seen: route.last_seen,
@@ -592,10 +581,10 @@ export function useRequestOrigins(options: {
               })
             }
             for (const point of batch.points) {
-              if (point.last_seen < freshAfter) continue
+              if (point.count <= 0 || point.last_seen < freshAfter) continue
               const key = `${batch.cursor}:${point.location_id}`
               if (!routedSources.has(point.location_id)) {
-                appendRequestPulses({
+                pulses.push({
                   ...point,
                   pulse_id: key,
                   started_at: receivedAt,
@@ -639,36 +628,12 @@ export function useRequestOrigins(options: {
                       (pulse) => pulse.expires_at > receivedAt
                     )
                   : []
-              const occupied = new Map<string, Set<number>>()
-              for (const pulse of activePulses) {
-                const path = JSON.stringify([
-                  pulse.location_id,
-                  pulse.destination?.host.trim().toLowerCase() ?? null,
-                  pulse.node_id ?? null,
-                ])
-                const lanes = occupied.get(path) ?? new Set<number>()
-                lanes.add(pulse.lane)
-                occupied.set(path, lanes)
-              }
-              const additions = pulses.map((pulse) => {
-                const path = JSON.stringify([
-                  pulse.location_id,
-                  pulse.destination?.host.trim().toLowerCase() ?? null,
-                  pulse.node_id ?? null,
-                ])
-                const lanes = occupied.get(path) ?? new Set<number>()
-                let lane = 0
-                while (lanes.has(lane)) lane++
-                lanes.add(lane)
-                occupied.set(path, lanes)
-                return { ...pulse, lane }
-              })
               return {
                 scope,
                 status: 'live',
                 pendingInternational: current.pendingInternational,
                 destinations: current.destinations,
-                pulses: [...activePulses, ...additions].slice(-60),
+                pulses: [...activePulses, ...pulses].slice(-60),
               }
             })
             if (
