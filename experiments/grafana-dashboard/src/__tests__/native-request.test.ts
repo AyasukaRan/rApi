@@ -735,14 +735,19 @@ describe("retained Grafana runRequest", () => {
         {
           refId: "C",
           metric: official,
-          labels: third,
+          labels: { ...third, target_weight: "200" },
           points: [{ ts: 0, value: null, unconfirmed_count: 1 }],
         },
-        { refId: "C", metric: official, labels: second, points: [{ ts: 0, value: 1.87654 }] },
         {
           refId: "C",
           metric: official,
-          labels: first,
+          labels: { ...second, target_weight: "700" },
+          points: [{ ts: 0, value: 1.87654 }],
+        },
+        {
+          refId: "C",
+          metric: official,
+          labels: { ...first, target_weight: "100" },
           points: [{ ts: 0, value: null, partial_value: 0.12346, unconfirmed_count: 2 }],
         },
         {
@@ -799,6 +804,28 @@ describe("retained Grafana runRequest", () => {
         i18n.t("Unconfirmed: {{requests}}", { requests: 3 }),
       ]);
       expect(field("Note").values[2]).toBe("");
+      // The pair has a 30% target. Its interval share is 6.173% of
+      // confirmed official cost, independent of the 75% balance decrease.
+      const comparison = table.meta?.custom?.routingComparison;
+      expect(comparison).toHaveLength(1);
+      expect(comparison[0].unconfirmed).toBe(3);
+      expect(comparison[0].items).toHaveLength(2);
+      expect(comparison[0].items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: "Key #1,3",
+            target: 30,
+            actual: expect.closeTo(6.173, 3),
+            delta: expect.closeTo(-23.827, 3),
+          }),
+          expect.objectContaining({
+            name: "Key #2",
+            target: 70,
+            actual: expect.closeTo(93.827, 3),
+            delta: expect.closeTo(23.827, 3),
+          }),
+        ]),
+      );
       expect(JSON.stringify(table)).not.toContain("sk-");
       expect(field("Official cost").config.decimals).toBe(2);
       expect(field("Balance decrease").config.decimals).toBe(2);

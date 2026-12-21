@@ -3,6 +3,7 @@ import { config, setPluginImportUtils } from "@grafana/runtime";
 import i18n from "@/i18n/config";
 import { createElement } from "react";
 import { PanelDataState } from "./panel-notices";
+import { ChannelKeyComparisonPanel } from "../panels/channel-key-comparison";
 
 import timeseriesMetadata from "../../vendor/grafana/public/app/plugins/panel/timeseries/plugin.json";
 import statMetadata from "../../vendor/grafana/public/app/plugins/panel/stat/plugin.json";
@@ -80,11 +81,24 @@ export function loadNativePanelPlugin(id: string): Promise<PanelPlugin> {
       plugin.meta = nativePanelMetadata[id];
       const NativePanel: PanelPlugin["panel"] = plugin.panel;
       if (NativePanel && id !== "sankey")
-        plugin.panel = (props: PanelProps) =>
-          createElement(PanelDataState, {
+        plugin.panel = (props: PanelProps) => {
+          const frame = props.data.series[0];
+          const groups =
+            id === "table" && props.data.series.length === 1 && frame.name === "channel_key_usage"
+              ? frame.meta?.custom?.routingComparison
+              : undefined;
+          return createElement(PanelDataState, {
             data: props.data,
-            children: createElement(NativePanel, props),
+            children:
+              Array.isArray(groups) && groups.length
+                ? createElement(ChannelKeyComparisonPanel, {
+                    groups,
+                    native: NativePanel,
+                    options: props,
+                  })
+                : createElement(NativePanel, props),
           });
+        };
       cache.set(id, plugin);
       return plugin;
     })

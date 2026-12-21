@@ -1096,6 +1096,25 @@ test('missing historical key usage is an empty state rather than zero spending',
   expect(screen.queryByText('$0')).not.toBeInTheDocument()
 })
 
+test('the first monitor response can show balances without inventing zero usage', () => {
+  render(
+    <ChannelMonitoringContent
+      data={{
+        used_quota: 150,
+        balance: complete,
+        balance_history: [],
+        monitoring_refreshing: true,
+      }}
+    />
+  )
+  expect(screen.getByText('$7')).toBeVisible()
+  expect(screen.getByText('Preparing channel statistics…')).toBeVisible()
+  expect(
+    screen.queryByText('No key usage recorded yet')
+  ).not.toBeInTheDocument()
+  expect(screen.queryByText('Request attempts')).not.toBeInTheDocument()
+})
+
 test('24h monitoring uses older balance readings for daily averages without expanding the chart period', async () => {
   const user = userEvent.setup()
   const now = 200000

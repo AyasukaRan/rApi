@@ -101,7 +101,7 @@ export function ChannelKeyUsageMonitoring(props: {
       <h3 className='text-sm font-medium'>{t('Key usage statistics')}</h3>
       <p className='text-muted-foreground text-xs'>
         {t(
-          'Rolling usage statistics cover this node only. Weights and target shares reflect the current channel configuration.'
+          'Rolling usage includes synced node records. Targets reflect current channel weights.'
         )}
       </p>
       {data?.error && (

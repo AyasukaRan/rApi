@@ -440,6 +440,8 @@ export interface ChannelKeyUsageMonitoring {
 }
 
 export interface ChannelMonitoring {
+  monitoring_as_of?: number
+  monitoring_refreshing?: boolean
   used_quota: number
   balance: ChannelBalanceMonitor | null
   balance_history: ChannelBalanceSample[]
@@ -450,7 +452,7 @@ export interface ChannelMonitoring {
   key_usage?: ChannelKeyUsageMonitoring
   daily_balance_weighting?: { enabled: boolean } | null
   daily_balance_weights?: ChannelDailyWeightResult | null
-  usage: {
+  usage?: {
     channel_id: number
     hours: number
     request_count: number

@@ -73,38 +73,40 @@ export function ChannelMonitoringContent(props: {
     multiKey ||
     data.balance_history.some((sample) => sample.key_balances.length > 1)
   const usage = data.usage
-  const stats = [
-    {
-      label: t('Request attempts'),
-      value: formatNumber(usage.request_count, locale),
-    },
-    {
-      label: t('Request success rate'),
-      value:
-        usage.success_rate == null
-          ? t('No Data')
-          : `${usage.success_rate.toFixed(1)}%`,
-    },
-    {
-      label: t('Input / output tokens'),
-      value: `${formatNumber(usage.recorded_input_tokens, locale)} / ${formatNumber(usage.recorded_output_tokens, locale)}`,
-    },
-    {
-      label: t('Usage in this period'),
-      value: formatQuotaWithCurrency(usage.recorded_used_quota),
-    },
-    {
-      label: t('Cumulative usage'),
-      value: formatQuotaWithCurrency(data.used_quota),
-    },
-    {
-      label: t('Availability'),
-      value:
-        usage.availability_rate == null
-          ? t('Not monitored')
-          : `${usage.availability_rate.toFixed(1)}%`,
-    },
-  ]
+  const stats = usage
+    ? [
+        {
+          label: t('Request attempts'),
+          value: formatNumber(usage.request_count, locale),
+        },
+        {
+          label: t('Request success rate'),
+          value:
+            usage.success_rate == null
+              ? t('No Data')
+              : `${usage.success_rate.toFixed(1)}%`,
+        },
+        {
+          label: t('Input / output tokens'),
+          value: `${formatNumber(usage.recorded_input_tokens, locale)} / ${formatNumber(usage.recorded_output_tokens, locale)}`,
+        },
+        {
+          label: t('Usage in this period'),
+          value: formatQuotaWithCurrency(usage.recorded_used_quota),
+        },
+        {
+          label: t('Cumulative usage'),
+          value: formatQuotaWithCurrency(data.used_quota),
+        },
+        {
+          label: t('Availability'),
+          value:
+            usage.availability_rate == null
+              ? t('Not monitored')
+              : `${usage.availability_rate.toFixed(1)}%`,
+        },
+      ]
+    : []
   const chartData = getKeyBalanceHistory(
     data.balance_history,
     null,
@@ -115,21 +117,40 @@ export function ChannelMonitoringContent(props: {
   }))
   return (
     <div className='space-y-5'>
-      <div className='grid grid-cols-2 gap-3'>
-        {stats.map((stat) => (
-          <div key={stat.label} className='min-w-0 rounded-lg border p-3'>
-            <p className='text-muted-foreground text-xs'>{stat.label}</p>
-            <p className='mt-1 text-lg font-semibold break-words tabular-nums'>
-              {stat.value}
-            </p>
+      {usage ? (
+        <>
+          <div className='grid grid-cols-2 gap-3'>
+            {stats.map((stat) => (
+              <div key={stat.label} className='min-w-0 rounded-lg border p-3'>
+                <p className='text-muted-foreground text-xs'>{stat.label}</p>
+                <p className='mt-1 text-lg font-semibold break-words tabular-nums'>
+                  {stat.value}
+                </p>
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
-      <p className='text-muted-foreground text-xs'>
-        {t(
-          'Request attempts include retries. Usage comes from retained billing records, including refunds. Health checks are excluded.'
-        )}
-      </p>
+          <p className='text-muted-foreground text-xs'>
+            {t(
+              'Request attempts include retries. Usage comes from retained billing records, including refunds. Health checks are excluded.'
+            )}
+          </p>
+          {data.monitoring_as_of && (
+            <p
+              className='text-muted-foreground text-xs tabular-nums'
+              role='status'
+            >
+              {t('Statistics as of {{time}}', {
+                time: formatTimestampToDate(data.monitoring_as_of),
+              })}
+              {data.monitoring_refreshing && (
+                <span className='ms-2'>{t('Updating')}</span>
+              )}
+            </p>
+          )}
+        </>
+      ) : (
+        <LoadingState message={t('Preparing channel statistics…')} />
+      )}
       <ChannelBalanceSummary
         balanceRechargeMultiplier={multiplier}
         detail={data.balance_detail}
@@ -138,10 +159,12 @@ export function ChannelMonitoringContent(props: {
         history={data.balance_daily_history ?? data.balance_history}
         queryDisabled={props.balanceQueryDisabled}
       />
-      <ChannelKeyUsageMonitoring
-        data={data}
-        balanceRechargeMultiplier={multiplier}
-      />
+      {usage && (
+        <ChannelKeyUsageMonitoring
+          data={data}
+          balanceRechargeMultiplier={multiplier}
+        />
+      )}
       {data.balance_history.length === 0 ? (
         <EmptyState
           className='min-h-32'
@@ -309,7 +332,10 @@ export function ChannelMonitoringDialog(props: {
       return getChannelMonitoring(currentRow.id, hours)
     },
     enabled: props.open && !!currentRow && sensitiveVisible,
-    refetchInterval: props.open ? 60000 : false,
+    refetchInterval: (query) => {
+      if (!props.open) return false
+      return query.state.data?.monitoring_refreshing ? 3000 : 60000
+    },
   })
   if (!currentRow) return null
   let content: ReactNode = <LoadingState />

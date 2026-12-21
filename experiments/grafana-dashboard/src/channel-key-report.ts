@@ -46,9 +46,21 @@ interface ReportRow {
   channel: string;
   labels: Record<string, string>;
   sharedAccount?: string;
+  targetWeight?: number;
   tokens?: Amount;
   cost?: Amount;
   balance?: Amount;
+}
+
+export interface RoutingComparison {
+  channel: string;
+  unconfirmed: number;
+  items: Array<{
+    name: string;
+    target: number | null;
+    actual: number | null;
+    delta: number | null;
+  }>;
 }
 
 interface ChannelRows {
@@ -138,6 +150,9 @@ function rowsForChannel({ total, keys, accounts }: ChannelRows): ReportRow[] {
       channel: total.channel,
       name,
       labels,
+      targetWeight: members.every((member) => member.targetWeight !== undefined)
+        ? members.reduce((sum, member) => sum + member.targetWeight!, 0)
+        : undefined,
       tokens: accountAmount(
         members.map((member) => member.tokens),
         total.tokens,
@@ -186,15 +201,53 @@ export function channelKeyReportFrame(
           labels: { channel_id: id, key_identity: identity },
         };
         if (keyId && row.labels.shared_account) key.sharedAccount = row.labels.shared_account;
+        if (
+          kind === "cost" &&
+          keyId &&
+          /^(?:0|[1-9]\d{0,2}|1000)$/.test(row.labels.target_weight ?? "")
+        ) {
+          key.targetWeight = Number(row.labels.target_weight);
+        }
         key[kind] = row;
         channel.keys.set(identity, key);
       }
     }
   }
   if (!channels.size) return undefined;
+  const routingComparison: RoutingComparison[] = [];
   const rows = [...channels.entries()]
     .sort(([a], [b]) => Number(a) - Number(b))
-    .flatMap(([, channel]) => rowsForChannel(channel));
+    .flatMap(([, channel]) => {
+      const grouped = rowsForChannel(channel);
+      // An old account may have no current weight. Its confirmed spend
+      // remains part of the channel denominator, never an implicit zero.
+      const weight = [...channel.keys.values()].reduce(
+        (sum, key) => sum + (key.targetWeight ?? 0),
+        0,
+      );
+      if (weight > 0) {
+        const items = grouped
+          .slice(1)
+          .filter((row) => row.cost || row.targetWeight !== undefined)
+          .map((row) => {
+            const target = row.targetWeight == null ? null : (row.targetWeight / weight) * 100;
+            const actual = row.cost?.share ?? null;
+            return {
+              name: row.name,
+              target,
+              actual,
+              delta: actual !== null && target !== null ? actual - target : null,
+            };
+          })
+          .sort((a, b) => (b.target ?? -1) - (a.target ?? -1));
+        routingComparison.push({
+          channel: channel.total.channel,
+          unconfirmed: channel.total.cost?.unconfirmed ?? 0,
+          items,
+        });
+      }
+      return grouped;
+    });
   const fields: Field[] = [];
   if (channels.size > 1) {
     fields.push({
@@ -292,6 +345,9 @@ export function channelKeyReportFrame(
     refId,
     fields,
     length: rows.length,
-    meta: { notices, custom: { coverage, identities: rows.map((row) => row.labels) } },
+    meta: {
+      notices,
+      custom: { coverage, identities: rows.map((row) => row.labels), routingComparison },
+    },
   };
 }

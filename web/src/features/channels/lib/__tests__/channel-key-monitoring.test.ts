@@ -115,7 +115,15 @@ test('single-channel history retains complete-only balance semantics and disconn
   expect(result.map((point) => point.balance)).toEqual([5, null, null, 5])
 })
 
-test('usage trends keep zero cost distinct from unknown cost and aggregate daily tokens for longer windows', () => {
+test('usage trends keep zero cost distinct from unknown cost and aggregate daily tokens for longer windows', ({
+  onTestFinished,
+}) => {
+  // This fixture's epoch day boundaries are UTC. The Shanghai midnight
+  // case below independently verifies local-day grouping.
+  vi.stubEnv('TZ', 'UTC')
+  onTestFinished(() => {
+    vi.unstubAllEnvs()
+  })
   const row = {
     key_identity: 'a',
     input_tokens: 10,
