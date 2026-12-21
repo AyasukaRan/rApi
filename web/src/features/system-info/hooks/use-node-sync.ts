@@ -31,9 +31,10 @@ const IDLE_INTERVAL_MS = 30_000
  * Which nodes have loaded the latest change of each topic. Refetches every
  * 3 s while an online node has not loaded a watched topic (every topic
  * without a list), otherwise every 30 s and when the window gets focus.
+ * The instance panel follows a live trace queue every five seconds.
  * Only the root user can read it.
  */
-export function useNodeSync(topics?: string[]) {
+export function useNodeSync(topics?: string[], watchImports = false) {
   const isRoot = useAuthStore(
     (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
   )
@@ -52,7 +53,14 @@ export function useNodeSync(topics?: string[]) {
         (node) =>
           node.online && watched.some((topic) => !node.topics[topic]?.synced)
       )
-      return updating ? UPDATING_INTERVAL_MS : IDLE_INTERVAL_MS
+      if (updating) return UPDATING_INTERVAL_MS
+      if (
+        watchImports &&
+        sync.nodes.some((node) => node.online && node.trace_inbox)
+      ) {
+        return 5_000
+      }
+      return IDLE_INTERVAL_MS
     },
   })
 }

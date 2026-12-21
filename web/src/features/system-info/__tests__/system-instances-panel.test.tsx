@@ -108,8 +108,10 @@ const sync: NodeSync = {
 }
 
 let responseInstances = instances
+let responseSync = sync
 
 beforeEach(() => {
+  responseSync = sync
   responseInstances = instances
   vi.spyOn(Date, 'now').mockReturnValue(1730650000 * 1000)
   vi.spyOn(globalThis, 'fetch').mockImplementation(
@@ -126,7 +128,7 @@ beforeEach(() => {
       return { data: { success: true, message: '', data: responseInstances } }
     }
     if (url === '/api/system-info/sync') {
-      return { data: { success: true, message: '', data: sync } }
+      return { data: { success: true, message: '', data: responseSync } }
     }
     throw new Error(`Unexpected GET ${url}`)
   })
@@ -174,6 +176,110 @@ test('the sync column shows each online node as synced, updating or failed', asy
   expect(cells['node-a']).toHaveTextContent('Synced')
   expect(cells['node-b']).toHaveTextContent('Updating')
   expect(cells['node-c']).toHaveTextContent('Update failed')
+})
+
+const received = {
+  started_at: 1730649200,
+  updated_at: 1730650000,
+  last_success_at: 1730649999,
+  last_failure_at: 0,
+  batches: 240,
+  events: 0,
+  window_seconds: 5,
+  window_batches: 15,
+  window_events: 0,
+  failed: false,
+}
+
+test('a synced configuration does not hide a primary trace import backlog', async () => {
+  const user = userEvent.setup()
+  const queue = {
+    batches: 23280,
+    bytes: 20_000_000_000,
+    max_bytes: 80_000_000_000,
+    oldest_at: 1730646400,
+  }
+  responseSync = {
+    ...sync,
+    nodes: sync.nodes.map((node) =>
+      node.node_name === 'node-a'
+        ? {
+            ...node,
+            trace_inbox: {
+              receive: received,
+              import: {
+                ...received,
+                window_batches: 31,
+                window_events: 670,
+                batches: 562,
+                events: 17500,
+                queue,
+              },
+            },
+          }
+        : node
+    ),
+  }
+  renderPanel()
+  const cells = await syncCells()
+  const primary = within(cells['node-a'])
+  expect(primary.getByText('Configuration sync')).toBeInTheDocument()
+  const status = primary.getByRole('button', { name: 'Trace import progress' })
+  expect(status).toHaveTextContent('23,280')
+  expect(status).toHaveTextContent('3 batches/s')
+  expect(status).toHaveTextContent('6.2 batches/s')
+  expect(cells['node-b']).not.toHaveTextContent('Pending batches')
+  await user.click(status)
+  const details = within(
+    screen.getByRole('dialog', { name: 'Trace import progress' })
+  )
+  expect(details.getByText('Oldest pending batch')).toBeInTheDocument()
+  expect(details.getByText('20 GB / 80 GB')).toBeInTheDocument()
+  expect(
+    details.getByRole('progressbar', { name: 'Queue storage' })
+  ).toHaveAttribute('aria-valuenow', '25')
+  expect(
+    details.getByRole('region', { name: 'Trace import' })
+  ).toHaveTextContent('17,500 · 134 events/s')
+  expect(
+    details.getByRole('region', { name: 'Trace reception' })
+  ).toHaveTextContent('240')
+})
+
+test('unavailable, stale and stalled primary import reports never show an empty queue', async () => {
+  responseSync = {
+    ...sync,
+    nodes: sync.nodes.map((node, i) => ({
+      ...node,
+      trace_inbox: {
+        receive: received,
+        import:
+          i === 0
+            ? undefined
+            : {
+                ...received,
+                updated_at: i === 1 ? 1730649950 : 1730650000,
+                last_success_at: 1730649670,
+                window_batches: 0,
+                queue: {
+                  batches: i === 1 ? 0 : 7,
+                  bytes: i === 1 ? 0 : 7300,
+                  max_bytes: 8000,
+                  oldest_at: i === 1 ? 0 : 1730649600,
+                },
+              },
+      },
+    })),
+  }
+  renderPanel()
+  const cells = await syncCells()
+  expect(cells['node-a']).toHaveTextContent('Not reported')
+  expect(cells['node-b']).toHaveTextContent('Sync report is stale.')
+  expect(cells['node-b']).not.toHaveTextContent('0 batches/s')
+  expect(cells['node-c']).toHaveTextContent('No recent imports')
+  for (const name of ['node-a', 'node-b', 'node-c']) {
+    expect(cells[name]).not.toHaveTextContent('No pending batches')
+  }
 })
 
 test('an offline node or one that reports no sync shows a dash', async () => {

@@ -243,9 +243,10 @@ type NodeSyncNodeTopic struct {
 }
 
 type NodeSyncNode struct {
-	NodeName string                       `json:"node_name"`
-	Online   bool                         `json:"online"`
-	Topics   map[string]NodeSyncNodeTopic `json:"topics"`
+	TraceInbox *TraceInboxProgress          `json:"trace_inbox,omitempty"`
+	NodeName   string                       `json:"node_name"`
+	Online     bool                         `json:"online"`
+	Topics     map[string]NodeSyncNodeTopic `json:"topics"`
 }
 
 type NodeSyncStatus struct {
@@ -322,6 +323,9 @@ func GetNodeSyncStatus() (NodeSyncStatus, error) {
 			NodeName: instance.NodeName,
 			Online:   now-instance.LastSeenAt <= model.SystemInstanceStaleAfterSeconds,
 			Topics:   make(map[string]NodeSyncNodeTopic, len(topics)),
+		}
+		if common.IsMasterNode && !common.IsSatellite() && node.NodeName == common.NodeName {
+			node.TraceInbox = localTraceInboxProgress(now)
 		}
 		for _, topic := range status.Topics {
 			state, kept := applied[index][topic.Topic]

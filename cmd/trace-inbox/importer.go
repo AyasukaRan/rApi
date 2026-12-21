@@ -39,7 +39,7 @@ func (w *importWindow) observe(r importResult) {
 	w.active--
 	w.inflightBytes -= r.plainBytes
 	w.control.observe(r)
-	if r.failed || r.duration >= 3*time.Second {
+	if w.control.stalled(r) {
 		w.serialUntil = time.Now().Add(30 * time.Second)
 	}
 	if r.failed {
@@ -216,6 +216,7 @@ func (s *inbox) runImporter(ctx context.Context, workers, startsPerSecond int) {
 		pending[0] = nil
 		pending = pending[1:]
 		if p.err != nil {
+			s.progress.record(0, p.err)
 			s.retryImport(ctx, p.batchClaim, errors.New("invalid stored trace batch"))
 			p.close()
 			w.next = time.Now().Add(time.Second)
@@ -239,6 +240,7 @@ func (s *inbox) runImporter(ctx context.Context, workers, startsPerSecond int) {
 				log.Printf("imported events=%d duration_ms=%d read_ms=%d decode_ms=%d post_ms=%d complete_ms=%d plain_bytes=%d wait_ms=%d", n,
 					time.Since(p.start).Milliseconds(), p.readAt.Sub(p.start).Milliseconds(), p.decodedAt.Sub(p.readAt).Milliseconds(), posted.Sub(postAt).Milliseconds(), time.Since(posted).Milliseconds(), p.plain.Len(), postAt.Sub(p.decodedAt).Milliseconds())
 			}
+			s.progress.record(n, err)
 			p.close()
 			w.done <- importResult{plainBytes: size, duration: posted.Sub(postAt), failed: err != nil}
 		}()

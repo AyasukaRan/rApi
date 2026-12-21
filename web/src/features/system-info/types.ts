@@ -168,7 +168,32 @@ export type NodeSyncTopicState = {
   errors: Record<string, string>
 }
 
+export type TraceInboxStage = {
+  started_at: number
+  updated_at: number
+  last_success_at: number
+  last_failure_at: number
+  failed: boolean
+  batches: number
+  events: number
+  window_seconds: number
+  window_batches: number
+  window_events: number
+  queue?: {
+    batches: number
+    bytes: number
+    max_bytes: number
+    oldest_at: number
+  }
+}
+
+export type TraceInboxProgress = {
+  receive?: TraceInboxStage
+  import?: TraceInboxStage
+}
+
 export type NodeSyncNode = {
+  trace_inbox?: TraceInboxProgress
   node_name: string
   online: boolean
   topics: Record<string, NodeSyncTopicState>

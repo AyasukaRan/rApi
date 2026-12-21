@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -27,6 +28,7 @@ import (
 )
 
 type inbox struct {
+	progress     inboxProgress
 	q            *diskQueue
 	peers        map[string]string
 	target       string
@@ -210,10 +212,12 @@ func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
+		s.progress.record(0, err)
 		log.Printf("trace storage unavailable capacity=%t", errors.Is(err, errQueueFull))
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	s.progress.record(0, nil)
 	if mode == "2" {
 		s.cache.remember(plain)
 	}
@@ -363,7 +367,12 @@ func main() {
 	s := &inbox{q: q, peers: peers, slots: make(chan struct{}, 6), large: make(chan struct{}, 1), target: fmt.Sprintf("http://127.0.0.1:%d%s", port, service.SatelliteSyncPath),
 		client: &http.Client{Transport: &http.Transport{MaxConnsPerHost: 2}, Timeout: 90 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	var reports sync.WaitGroup
+	defer reports.Wait()
 	defer cancel()
+	if dir := os.Getenv("TRACE_INBOX_PROGRESS_DIR"); dir != "" && q != nil {
+		reports.Go(func() { s.reportProgress(ctx, dir, os.Args[1]) })
+	}
 	if os.Args[1] == "import" {
 		workers := maxImportWorkers
 		if value := os.Getenv("TRACE_IMPORT_WORKERS"); value != "" {

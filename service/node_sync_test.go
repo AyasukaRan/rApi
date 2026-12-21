@@ -8,6 +8,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -393,6 +395,44 @@ func TestNodeSyncAppliesAnOptionAnotherNodeWrote(t *testing.T) {
 // Each node is judged by the topics it keeps: the status lists those of this
 // node and of every online node, and a node that reports other topics but not
 // one reads that data straight from the database, so it is synced.
+func TestOnlyLocalMasterReportsTraceImport(t *testing.T) {
+	useNodeSync(t)
+	previous := common.IsMasterNode
+	t.Cleanup(func() { common.IsMasterNode = previous })
+	common.IsMasterNode = true
+	common.NodeName = "home"
+	t.Setenv("SATELLITE_ROLE", "primary")
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0700))
+	t.Setenv("TRACE_INBOX_PROGRESS_DIR", dir)
+	now := common.GetTimestamp()
+	for _, name := range []string{"home", "worker"} {
+		require.NoError(t, model.UpsertSystemInstance(name, map[string]any{"schema_version": 1}, now, now))
+	}
+	raw, err := common.Marshal(map[string]any{"started_at": now - 150, "updated_at": now - 42, "queue": TraceInboxQueue{Batches: 6, Bytes: 8192, MaxBytes: 16384, OldestAt: now - 60}, "extra": "private"})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "import.json"), raw, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "receive.json"), []byte("broken"), 0600))
+	status, err := GetNodeSyncStatus()
+	require.NoError(t, err)
+	require.Len(t, status.Nodes, 2)
+	progress := status.Nodes[0].TraceInbox
+	require.NotNil(t, progress)
+	require.NotNil(t, progress.Import)
+	assert.Equal(t, now-42, progress.Import.UpdatedAt)
+	require.NotNil(t, progress.Import.Queue)
+	assert.Equal(t, 6, progress.Import.Queue.Batches)
+	assert.Nil(t, progress.Receive)
+	assert.Nil(t, status.Nodes[1].TraceInbox)
+	data, err := common.Marshal(progress)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "private")
+	common.IsMasterNode = false
+	status, err = GetNodeSyncStatus()
+	require.NoError(t, err)
+	assert.Nil(t, status.Nodes[0].TraceInbox)
+}
+
 func TestNodeSyncStatusComparesEveryNodeWithTheLatestRevision(t *testing.T) {
 	useNodeSync(t)
 	noop := func(context.Context) error { return nil }

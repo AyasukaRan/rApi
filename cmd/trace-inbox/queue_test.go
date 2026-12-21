@@ -937,6 +937,9 @@ func TestParallelImportDrainsSignedBatchesAndRetainsFailures(t *testing.T) {
 		count, _, _, err := q.backlog()
 		require.NoError(t, err)
 		assert.Equal(t, 6, count)
+		assert.EqualValues(t, 2, s.progress.current.Batches)
+		assert.EqualValues(t, 2, s.progress.current.Events)
+		assert.NotZero(t, s.progress.current.LastFailureAt)
 		head, err := q.next(t.Context())
 		require.NoError(t, err)
 		require.NotNil(t, head)
@@ -1133,6 +1136,9 @@ func TestTraceAdmissionRespondsToLoadAndReceipts(t *testing.T) {
 	dedicated.adjust(at.Add(5*time.Second), 40, hostLoad{})
 	assert.Greater(t, dedicated.limit, 3)
 	dedicated.observe(importResult{duration: 3 * time.Second})
+	dedicated.adjust(at.Add(10*time.Second), 40, hostLoad{})
+	assert.Equal(t, 2, dedicated.limit)
+	dedicated.observe(importResult{duration: 6 * time.Second})
 	assert.Equal(t, 1, dedicated.limit)
 	for _, load := range []hostLoad{{busy: true}, {memoryHigh: true}} {
 		throttled := c
@@ -1188,4 +1194,59 @@ func TestTraceCutoverPreservesReceiptsAndReplayProtection(t *testing.T) {
 	count, _, _, err := q.backlog()
 	require.NoError(t, err)
 	assert.Equal(t, 3, count)
+}
+
+// Stored batches and committed events are separate milestones. Merely
+// claiming a batch does not count as a successful database import.
+func TestTraceProgressReportsDurableAndPendingBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q, err := newDiskQueue(t.TempDir(), 4096, 8)
+		require.NoError(t, err)
+		defer q.Close()
+		dir := t.TempDir()
+		receiver := &inbox{q: q, peers: map[string]string{"node": testInboxSecret}, slots: make(chan struct{}, 1)}
+		worker := &inbox{q: q}
+		ctx, cancel := context.WithCancel(t.Context())
+		var reporters sync.WaitGroup
+		defer reporters.Wait()
+		defer cancel()
+		reporters.Go(func() { worker.reportProgress(ctx, dir, "import") })
+		reporters.Go(func() { receiver.reportProgress(ctx, dir, "receive") })
+		synctest.Wait()
+		raw := testQueueGzip(t)
+		for _, status := range []int{http.StatusOK, http.StatusConflict} {
+			req := testInboxRequest(raw, strings.Repeat("1a", 24), time.Now().Unix())
+			rr := httptest.NewRecorder()
+			receiver.ServeHTTP(rr, req)
+			require.Equal(t, status, rr.Code)
+		}
+		claim, err := q.claim(ctx)
+		require.NoError(t, err)
+		require.NotNil(t, claim)
+		defer claim.file.Close()
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		read := func(mode string) service.TraceInboxStage {
+			t.Helper()
+			data, err := os.ReadFile(filepath.Join(dir, mode+".json"))
+			require.NoError(t, err)
+			assert.NotContains(t, string(data), testInboxSecret)
+			assert.NotContains(t, string(data), claim.ID)
+			var stage service.TraceInboxStage
+			require.NoError(t, common.Unmarshal(data, &stage))
+			return stage
+		}
+		r := read("receive")
+		assert.EqualValues(t, 1, r.Batches)
+		assert.EqualValues(t, 1, r.WindowBatches)
+		assert.EqualValues(t, 5, r.WindowSeconds)
+		assert.False(t, r.Failed)
+		i := read("import")
+		require.NotNil(t, i.Queue)
+		assert.Equal(t, 1, i.Queue.Batches)
+		assert.EqualValues(t, len(raw), i.Queue.Bytes)
+		assert.EqualValues(t, 4096, i.Queue.MaxBytes)
+		assert.Equal(t, time.Now().Unix()-5, i.Queue.OldestAt)
+		assert.Zero(t, i.Batches)
+	})
 }

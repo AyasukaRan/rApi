@@ -22,16 +22,23 @@ import { useTranslation } from 'react-i18next'
 import { Dialog } from '@/components/dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Progress } from '@/components/ui/progress'
 import { Spinner } from '@/components/ui/spinner'
 import { toIntlLocale } from '@/i18n/languages'
 import {
+  formatBytes,
   formatNumber,
   formatTimestampRelative,
   formatTimestampToDate,
 } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
-import type { SatelliteSyncLane, SystemInstance } from '../types'
+import type {
+  SatelliteSyncLane,
+  SystemInstance,
+  TraceInboxStage,
+  TraceInboxProgress,
+} from '../types'
 import {
   SatelliteDailyQuotaProgressView,
   SatelliteLaneProgress,
@@ -284,5 +291,253 @@ export function SatelliteSyncDialog(props: { instance: SystemInstance }) {
         compact
       />
     </div>
+  )
+}
+
+const TRACE_INBOX_STALE_SECONDS = 20
+
+function stageIsStale(stage?: TraceInboxStage) {
+  return Boolean(
+    stage && Date.now() / 1000 - stage.updated_at > TRACE_INBOX_STALE_SECONDS
+  )
+}
+
+export function PrimaryTraceProgress({
+  progress,
+  nodeName,
+}: {
+  progress: TraceInboxProgress
+  nodeName: string
+}) {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const input = progress.receive
+  const output = progress.import
+  const queue = output?.queue
+  const stale = stageIsStale(input) || stageIsStale(output)
+  const missing = !input || !output || !queue
+  const failed = input?.failed || output?.failed
+  const pending = queue?.batches
+  const stalled = Boolean(
+    queue?.batches &&
+    output &&
+    Date.now() / 1000 -
+      Math.max(queue.oldest_at, output.last_success_at || output.started_at) >
+      60
+  )
+  let status = t('No pending batches')
+  if (stale) status = t('Sync report is stale.')
+  else if (failed) status = t('Sync failed')
+  else if (missing) status = t('Not reported')
+  else if (stalled) status = t('No recent imports')
+  else if (pending) status = t('Awaiting import')
+  function throughput(stage?: TraceInboxStage) {
+    if (!stage?.window_seconds || stage.failed || stageIsStale(stage)) {
+      return '—'
+    }
+    return t('{{rate}} batches/s', {
+      rate: formatNumber(stage.window_batches / stage.window_seconds, locale),
+    })
+  }
+  const usage = queue ? (queue.bytes / queue.max_bytes) * 100 : 0
+  const stages = [
+    {
+      kind: 'receive',
+      label: t('Trace reception'),
+      compact: t('Receive rate'),
+      stage: input,
+    },
+    {
+      kind: 'import',
+      label: t('Trace import'),
+      compact: t('Import rate'),
+      stage: output,
+    },
+  ]
+  return (
+    <Dialog
+      title={t('Trace import progress')}
+      description={nodeName}
+      contentClassName='sm:max-w-xl'
+      trigger={
+        <Button
+          variant='ghost'
+          size='sm'
+          className='h-auto w-full flex-col items-stretch gap-1 px-0 text-xs font-normal whitespace-normal'
+          aria-label={t('Trace import progress')}
+        >
+          <span className='flex items-center justify-between gap-2'>
+            <span>{t('Request Trace')}</span>
+            <span
+              className={cn(
+                'ml-auto inline-flex items-center gap-1 tabular-nums',
+                stale || missing || stalled || pending
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-emerald-600 dark:text-emerald-400',
+                failed && 'text-destructive dark:text-destructive'
+              )}
+            >
+              {pending !== undefined && pending > 0 && !stageIsStale(output) ? (
+                <>
+                  {t('Pending batches')} {formatNumber(pending, locale)}
+                </>
+              ) : (
+                status
+              )}
+              <ChevronRight className='size-3.5' aria-hidden='true' />
+            </span>
+          </span>
+          {(stale || missing || stalled || failed) &&
+            Boolean(pending) &&
+            !stageIsStale(output) && (
+              <span className='text-muted-foreground text-end'>{status}</span>
+            )}
+          <span className='grid grid-cols-2 gap-4 text-left tabular-nums'>
+            {stages.map(({ label, compact, stage }) => (
+              <span key={label} className='flex min-w-0 flex-col gap-0.5'>
+                <span className='text-muted-foreground'>{compact}</span>
+                <span>{throughput(stage)}</span>
+              </span>
+            ))}
+          </span>
+        </Button>
+      }
+    >
+      <div className='space-y-4 text-sm'>
+        <section className='space-y-2' aria-label={t('Trace queue')}>
+          <div className='flex flex-wrap items-baseline justify-between gap-2'>
+            <h3 className='font-medium'>{t('Trace queue')}</h3>
+            <Badge variant={failed ? 'destructive' : 'secondary'}>
+              {status}
+            </Badge>
+          </div>
+          {queue ? (
+            <>
+              <dl className='grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs tabular-nums'>
+                <dt className='text-muted-foreground'>
+                  {t('Pending batches')}
+                </dt>
+                <dd className='text-end'>
+                  {formatNumber(queue.batches, locale)}
+                </dd>
+                <dt className='text-muted-foreground'>
+                  {t('Oldest pending batch')}
+                </dt>
+                <dd
+                  className='text-end'
+                  title={formatTimestampToDate(queue.oldest_at)}
+                >
+                  {formatTimestampRelative(queue.oldest_at, 'seconds', locale)}
+                </dd>
+                <dt className='text-muted-foreground'>{t('Queue storage')}</dt>
+                <dd className='text-end'>
+                  {formatBytes(queue.bytes, locale)} /{' '}
+                  {formatBytes(queue.max_bytes, locale)}
+                </dd>
+              </dl>
+              <Progress
+                aria-label={t('Queue storage')}
+                value={Math.min(100, usage)}
+                className={cn(
+                  usage >= 80 &&
+                    '[&_[data-slot=progress-indicator]]:bg-amber-500'
+                )}
+              />
+            </>
+          ) : (
+            <p className='text-muted-foreground text-xs'>
+              {t('Sync queue unavailable')}
+            </p>
+          )}
+        </section>
+        <div className='grid gap-3 sm:grid-cols-2'>
+          {stages.map(({ kind, label, stage }) => (
+            <section
+              key={label}
+              aria-label={label}
+              className='min-w-0 space-y-2 rounded-lg border p-3 text-xs'
+            >
+              <h3 className='text-sm font-medium'>{label}</h3>
+              {!stage ? (
+                <p className='text-muted-foreground'>{t('Not reported')}</p>
+              ) : (
+                <>
+                  <div className='text-base font-medium tabular-nums'>
+                    {throughput(stage)}
+                  </div>
+                  {stageIsStale(stage) ? (
+                    <div className='text-amber-600 dark:text-amber-400'>
+                      {t('Sync report is stale.')}
+                    </div>
+                  ) : (
+                    stage.failed && (
+                      <div className='text-destructive'>{t('Sync failed')}</div>
+                    )
+                  )}
+                  <dl className='space-y-2 tabular-nums'>
+                    <div>
+                      <dt className='text-muted-foreground'>
+                        {t('Batches since start')}
+                      </dt>
+                      <dd>{formatNumber(stage.batches, locale)}</dd>
+                    </div>
+                    {kind === 'import' && (
+                      <div>
+                        <dt className='text-muted-foreground'>
+                          {t('Imported events')}
+                        </dt>
+                        <dd>
+                          {formatNumber(stage.events, locale)}
+                          {stage.window_seconds > 0 &&
+                            !stage.failed &&
+                            !stageIsStale(stage) && (
+                              <span className='text-muted-foreground'>
+                                {' · '}
+                                {t('{{rate}} events/s', {
+                                  rate: formatNumber(
+                                    stage.window_events / stage.window_seconds,
+                                    locale
+                                  ),
+                                })}
+                              </span>
+                            )}
+                        </dd>
+                      </div>
+                    )}
+                    <div>
+                      <dt className='text-muted-foreground'>
+                        {kind === 'receive'
+                          ? t('Last received')
+                          : t('Last successful import')}
+                      </dt>
+                      <dd>{formatTimestampToDate(stage.last_success_at)}</dd>
+                    </div>
+                    {stage.last_failure_at > 0 && (
+                      <div>
+                        <dt className='text-muted-foreground'>
+                          {t('Last failed sync')}
+                        </dt>
+                        <dd>{formatTimestampToDate(stage.last_failure_at)}</dd>
+                      </div>
+                    )}
+                    <div>
+                      <dt className='text-muted-foreground'>
+                        {t('Last check time')}
+                      </dt>
+                      <dd>{formatTimestampToDate(stage.updated_at)}</dd>
+                    </div>
+                  </dl>
+                </>
+              )}
+            </section>
+          ))}
+        </div>
+        <p className='text-muted-foreground text-xs'>
+          {t(
+            'Received batches are saved to disk. Imports count only after the database confirms them.'
+          )}
+        </p>
+      </div>
+    </Dialog>
   )
 }

@@ -93,11 +93,18 @@ func newImportControl(maximum, startsPerSecond int) importControl {
 		starts: make([]time.Time, min(maxTraceStarts, max(1, startsPerSecond)))}
 }
 
+// On a dedicated receiver, one large successful transaction should reduce
+// concurrency for a sample window, not stop every worker for the retry period.
+// Shared receivers keep their original conservative three-second boundary.
+func (c *importControl) stalled(r importResult) bool {
+	return r.failed || r.duration >= 6*time.Second || (r.duration >= 3*time.Second && len(c.starts) <= defaultTraceStarts)
+}
+
 func (c *importControl) observe(r importResult) {
 	c.count++
 	c.elapsed += r.duration
 	c.slowest = max(c.slowest, r.duration)
-	if r.failed || r.duration >= 3*time.Second {
+	if c.stalled(r) {
 		c.limit = 1
 		c.slowest = max(c.slowest, 3*time.Second)
 	}
@@ -111,8 +118,8 @@ func (c *importControl) adjust(now time.Time, ready int, load hostLoad) {
 		c.latency = c.elapsed / time.Duration(samples)
 	}
 	// A dedicated receiver commonly needs a second to commit a full batch.
-	// Keep capacity for those batches without relaxing the hard stop on
-	// failed receipts, host pressure or a three-second stall.
+	// Keep capacity for those batches. Any slow sample still halves the
+	// next window, and failed receipts immediately stop parallel work.
 	grow, shrink, halve := 750*time.Millisecond, 900*time.Millisecond, 1500*time.Millisecond
 	if len(c.starts) > defaultTraceStarts {
 		grow, shrink, halve = 1250*time.Millisecond, 1600*time.Millisecond, 2100*time.Millisecond

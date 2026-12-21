@@ -83,7 +83,10 @@ import {
   SatelliteComponents,
   WebReleaseInfo,
 } from './component-release-status'
-import { SatelliteSyncDialog } from './satellite-sync-dialog'
+import {
+  PrimaryTraceProgress,
+  SatelliteSyncDialog,
+} from './satellite-sync-dialog'
 
 const INSTANCE_POLL_INTERVAL_MS = 30_000
 const INSTANCE_SKELETON_KEYS = [
@@ -270,7 +273,10 @@ function SyncCell(props: SyncCellProps) {
   const node = props.sync?.nodes.find(
     (item) => item.node_name === props.instance.node_name
   )
-  if (!props.sync || !node || !props.instance.info?.sync) {
+  if (!props.sync || !node) {
+    return <span className='text-muted-foreground text-xs'>-</span>
+  }
+  if (!props.instance.info?.sync && !node.trace_inbox) {
     return <span className='text-muted-foreground text-xs'>-</span>
   }
   const stateText: Record<NodeSyncState, string> = {
@@ -281,7 +287,7 @@ function SyncCell(props: SyncCellProps) {
   const topics = registeredSyncTopics(props.sync)
   const state = nodeSyncState(node, topics)
 
-  return (
+  const configuration = (
     <TooltipProvider delay={100}>
       <Tooltip>
         <TooltipTrigger className='inline-flex shrink-0 rounded-full focus-visible:ring-2 focus-visible:outline-none'>
@@ -332,6 +338,19 @@ function SyncCell(props: SyncCellProps) {
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>
+  )
+  if (!node.trace_inbox) return configuration
+  return (
+    <div className='w-64 space-y-1 whitespace-normal'>
+      <div className='flex items-center justify-between gap-2 text-xs'>
+        <span className='text-muted-foreground'>{t('Configuration sync')}</span>
+        {props.instance.info?.sync ? configuration : t('Not reported')}
+      </div>
+      <PrimaryTraceProgress
+        progress={node.trace_inbox}
+        nodeName={node.node_name}
+      />
+    </div>
   )
 }
 
@@ -716,7 +735,7 @@ export function SystemInstancesPanel() {
     staleTime: INSTANCE_POLL_INTERVAL_MS,
     refetchInterval: INSTANCE_POLL_INTERVAL_MS,
   })
-  const syncQuery = useNodeSync()
+  const syncQuery = useNodeSync(undefined, true)
 
   const instances = instancesQuery.data ?? []
   const hasComponents = instances.some(
