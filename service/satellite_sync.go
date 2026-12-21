@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -69,6 +70,57 @@ func SatelliteEndpointSignature(secret, purpose, endpoint, nodeID, timestamp, no
 	mac := hmac.New(sha256.New, []byte(secret))
 	fmt.Fprintf(mac, "%s\n%s\n%s\n%s\n%s\n%x", purpose, endpoint, nodeID, timestamp, nonce, hash)
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// SatelliteAdmissionKey selects one credential for admission, payload and
+// reply. The peer must already be registered. During a rolling cutover only,
+// a private file can authorize that peer's previous key for at most one hour.
+// Reopen on fallback so unlinking the file revokes it without a restart.
+func SatelliteAdmissionKey(primary, purpose, endpoint, nodeID, timestamp, nonce, signature string) (string, bool) {
+	if len(primary) < 32 || !ValidSatelliteNodeID(nodeID) || len(signature) != sha256.Size*2 {
+		return "", false
+	}
+	expected := SatelliteEndpointSignature(primary, purpose, endpoint, nodeID, timestamp, nonce, nil)
+	if hmac.Equal([]byte(expected), []byte(signature)) {
+		return primary, true
+	}
+	path := os.Getenv("SATELLITE_SYNC_PREVIOUS_FILE")
+	if !filepath.IsAbs(path) {
+		return "", false
+	}
+	const maxFileBytes = 4096
+	meta, err := os.Lstat(path)
+	if err != nil || !meta.Mode().IsRegular() || meta.Mode().Perm()&0077 != 0 || meta.Size() > maxFileBytes {
+		return "", false
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(meta, opened) || opened.Mode().Perm()&0077 != 0 {
+		return "", false
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, maxFileBytes+1))
+	var previous struct {
+		Node   string `json:"node"`
+		Secret string `json:"secret"`
+		From   int64  `json:"from"`
+		Until  int64  `json:"until"`
+	}
+	if err != nil || len(raw) > maxFileBytes || common.Unmarshal(raw, &previous) != nil || previous.Node != nodeID || len(previous.Secret) < 32 {
+		return "", false
+	}
+	now := time.Now().Unix()
+	if previous.From <= 0 || previous.From > now || previous.Until <= now || previous.Until-previous.From > 3600 {
+		return "", false
+	}
+	expected = SatelliteEndpointSignature(previous.Secret, purpose, endpoint, nodeID, timestamp, nonce, nil)
+	if !hmac.Equal([]byte(expected), []byte(signature)) {
+		return "", false
+	}
+	return previous.Secret, true
 }
 
 func ValidateSatelliteSyncConfiguration() error {

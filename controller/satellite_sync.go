@@ -55,8 +55,8 @@ func SatelliteSync(c *gin.Context) {
 		c.Status(http.StatusUnauthorized)
 		return
 	}
-	admission := service.SatelliteEndpointSignature(secret, "admission", endpoint, nodeID, timestamp, nonce, nil)
-	if !hmac.Equal([]byte(admission), []byte(c.GetHeader("X-Satellite-Authorization"))) {
+	secret, authorized := service.SatelliteAdmissionKey(secret, "admission", endpoint, nodeID, timestamp, nonce, c.GetHeader("X-Satellite-Authorization"))
+	if !authorized {
 		c.Status(http.StatusUnauthorized)
 		return
 	}

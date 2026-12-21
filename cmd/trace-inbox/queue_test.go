@@ -1145,3 +1145,47 @@ func TestTraceAdmissionRespondsToLoadAndReceipts(t *testing.T) {
 	c.observe(importResult{failed: true})
 	assert.Equal(t, 1, c.limit)
 }
+
+// A new egress can relay both generations of signed envelopes while the
+// original sender drains. Deleting the file must revoke the previous key.
+func TestTraceCutoverPreservesReceiptsAndReplayProtection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "previous")
+	t.Setenv("SATELLITE_SYNC_PREVIOUS_FILE", path)
+	now := time.Now().Unix()
+	prev, err := common.Marshal(map[string]any{"node": "node", "secret": testInboxSecret, "from": now - 5, "until": now + 600})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, prev, 0600))
+	current := strings.Repeat("new-fixture-", 4)
+	peers := map[string]string{"node": current}
+	q, err := newDiskQueue(t.TempDir(), 4096, 4)
+	require.NoError(t, err)
+	defer q.Close()
+	receiver := &inbox{q: q, peers: peers, slots: make(chan struct{}, 1)}
+	server := httptest.NewServer(receiver)
+	defer server.Close()
+	out := &inbox{sending: true, peers: peers, slots: make(chan struct{}, 1), target: server.URL + service.SatelliteSyncPath, client: server.Client()}
+	raw := testQueueGzip(t)
+	send := func(key string, id int, want int) {
+		t.Helper()
+		nonce := fmt.Sprintf("%048x", id)
+		req := testInboxRequest(raw, nonce, now)
+		stamp := req.Header.Get("X-Satellite-Time")
+		req.Header.Set("X-Satellite-Authorization", service.SatelliteSyncSignature(key, "trace-admission", "node", stamp, nonce, nil))
+		req.Header.Set("X-Satellite-Signature", service.SatelliteSyncSignature(key, "trace-gzip", "node", stamp, nonce, raw))
+		rr := httptest.NewRecorder()
+		out.ServeHTTP(rr, req)
+		require.Equal(t, want, rr.Code)
+		if want == http.StatusOK {
+			assert.Equal(t, service.SatelliteSyncSignature(key, "trace-receipt", "node", stamp, nonce, rr.Body.Bytes()), rr.Header().Get("X-Satellite-Signature"))
+		}
+	}
+	send(testInboxSecret, 1, http.StatusOK)
+	send(current, 1, http.StatusConflict)
+	send(current, 2, http.StatusOK)
+	require.NoError(t, os.Remove(path))
+	send(testInboxSecret, 3, http.StatusUnauthorized)
+	send(current, 3, http.StatusOK)
+	count, _, _, err := q.backlog()
+	require.NoError(t, err)
+	assert.Equal(t, 3, count)
+}

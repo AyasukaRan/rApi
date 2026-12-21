@@ -19,6 +19,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -980,6 +982,75 @@ func TestSatelliteSyncRequiresScopedFreshSignedRequests(t *testing.T) {
 			}
 		})
 	}
+}
+
+// One peer may rotate without splitting its nonce domain or weakening other
+// peers. A reply must always use the exact key that authenticated the body.
+func TestSatelliteSyncRotationWindow(t *testing.T) {
+	setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.SatelliteSyncNonce{}))
+	t.Setenv("SATELLITE_ROLE", "primary")
+	const node = "test-us2b"
+	previous, current := strings.Repeat("old-test-", 5), strings.Repeat("new-test-", 5)
+	peers, err := common.Marshal(map[string]string{node: current, "another": current})
+	require.NoError(t, err)
+	t.Setenv("SATELLITE_SYNC_NODES", string(peers))
+	path := filepath.Join(t.TempDir(), "prior")
+	t.Setenv("SATELLITE_SYNC_PREVIOUS_FILE", path)
+	now := time.Now().Unix()
+	writeKey := func(from, until int64, id string) {
+		t.Helper()
+		raw, err := common.Marshal(map[string]any{"node": id, "secret": previous, "from": from, "until": until})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, raw, 0600))
+	}
+	router := gin.New()
+	router.POST(service.SatelliteSyncPath, SatelliteSync)
+	send := func(id, admission, bodyKey string, n int, want int) {
+		t.Helper()
+		stamp, nonce := fmt.Sprint(now), fmt.Sprintf("%048x", n)
+		body := []byte(`{"version":1,"mode":"logs"}`)
+		request := httptest.NewRequest(http.MethodPost, service.SatelliteSyncPath, bytes.NewReader(body))
+		request.Header.Set("X-Satellite-Node", id)
+		request.Header.Set("X-Satellite-Time", stamp)
+		request.Header.Set("X-Satellite-Nonce", nonce)
+		request.Header.Set("X-Satellite-Authorization", service.SatelliteSyncSignature(admission, "admission", id, stamp, nonce, nil))
+		request.Header.Set("X-Satellite-Signature", service.SatelliteSyncSignature(bodyKey, "request", id, stamp, nonce, body))
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, request)
+		require.Equal(t, want, rr.Code)
+		assert.NotContains(t, rr.Body.String(), previous)
+		assert.NotContains(t, rr.Body.String(), current)
+		if want == http.StatusOK {
+			assert.Equal(t, service.SatelliteSyncSignature(bodyKey, "response", id, stamp, nonce, rr.Body.Bytes()), rr.Header().Get("X-Satellite-Signature"))
+		}
+	}
+	send(node, previous, previous, 1, http.StatusUnauthorized)
+	writeKey(now-1, now+600, node)
+	send("another", previous, previous, 1, http.StatusUnauthorized)
+	send(node, current, previous, 1, http.StatusUnauthorized)
+	send(node, previous, current, 1, http.StatusUnauthorized)
+	send(node, previous, previous, 1, http.StatusOK)
+	send(node, current, current, 1, http.StatusConflict)
+	send(node, current, current, 2, http.StatusOK)
+	writeKey(now-10, now-1, node)
+	send(node, previous, previous, 3, http.StatusUnauthorized)
+	writeKey(now+60, now+600, node)
+	send(node, previous, previous, 3, http.StatusUnauthorized)
+	writeKey(now-1, now+3600, node)
+	send(node, previous, previous, 3, http.StatusUnauthorized)
+	writeKey(now-1, now+600, "unregistered")
+	send("unregistered", previous, previous, 3, http.StatusUnauthorized)
+	writeKey(now-1, now+600, node)
+	require.NoError(t, os.Chmod(path, 0644))
+	send(node, previous, previous, 3, http.StatusUnauthorized)
+	require.NoError(t, os.Chmod(path, 0600))
+	require.NoError(t, os.Rename(path, path+".disabled"))
+	require.NoError(t, os.Symlink(path+".disabled", path))
+	send(node, previous, previous, 3, http.StatusUnauthorized)
+	require.NoError(t, os.Remove(path))
+	send(node, previous, previous, 3, http.StatusUnauthorized)
+	send(node, current, current, 3, http.StatusOK)
 }
 
 func TestSatelliteSyncCompressedQueues(t *testing.T) {

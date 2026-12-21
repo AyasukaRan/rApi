@@ -67,8 +67,8 @@ func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if mode == "" {
 		purpose = "admission"
 	}
-	auth := service.SatelliteSyncSignature(secret, purpose, node, stamp, nonce, nil)
-	if !hmac.Equal([]byte(auth), []byte(r.Header.Get("X-Satellite-Authorization"))) {
+	secret, authorized := service.SatelliteAdmissionKey(secret, purpose, service.SatelliteSyncPath, node, stamp, nonce, r.Header.Get("X-Satellite-Authorization"))
+	if !authorized {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
