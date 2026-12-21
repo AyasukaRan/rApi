@@ -1026,6 +1026,7 @@ func TestDashboardQueryDatabaseMatrix(t *testing.T) {
 					require.NoError(t, db.Create(&test).Error)
 					daily := &model.ChannelDailyWeightResult{
 						Source: "calendar_day", Status: "ready", StartedAt: hour - 86400, EndedAt: hour, CheckedAt: hour + 30,
+						Weights: map[string]int{keys[0].KeyIdentity: 900, keys[1].KeyIdentity: 100},
 						Accounts: []model.ChannelDailyAccountUsage{{
 							Account: "1", Status: "ready", KeyIdentities: []string{keys[1].KeyIdentity, keys[0].KeyIdentity},
 							StartBalance: "800", EndBalance: "700", GatewayUsage: "50",
@@ -1049,6 +1050,12 @@ func TestDashboardQueryDatabaseMatrix(t *testing.T) {
 							assert.NotEqual(t, "channel_account_balance_decrease", item.Metric)
 							require.Len(t, item.Points, 1)
 							require.NotNil(t, item.Points[0].Value)
+							if item.Metric == "channel_key_official_cost" {
+								want := map[string]string{keys[0].KeyIdentity: "900", keys[1].KeyIdentity: "100"}
+								assert.Equal(t, want[item.Labels["key_identity"]], item.Labels["target_weight"])
+							} else {
+								assert.NotContains(t, item.Labels, "target_weight")
+							}
 							if grouped {
 								assert.NotEmpty(t, item.Labels["shared_account"])
 								assert.Equal(t, result.Series[0].Labels["shared_account"], item.Labels["shared_account"])

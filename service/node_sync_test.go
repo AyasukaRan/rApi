@@ -25,10 +25,13 @@ import (
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/go-redis/redis/v8"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -852,6 +855,79 @@ func TestSatelliteInstanceHeartbeatPreservesIdentityAndNewestProcess(t *testing.
 	assert.Equal(t, now+21, stored.LastSeenAt)
 	require.NoError(t, common.UnmarshalJsonStr(stored.Info, &received))
 	assert.Equal(t, "new", received.Runtime.Version)
+}
+
+func TestChannelMonitoringSnapshots(t *testing.T) {
+	for _, kind := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
+		t.Run(string(kind), func(t *testing.T) {
+			var driver gorm.Dialector = sqlite.Open(":memory:")
+			if kind != common.DatabaseTypeSQLite {
+				dsn := os.Getenv("TEST_" + strings.ToUpper(string(kind)) + "_DSN")
+				if dsn == "" {
+					t.Skip("isolated database is not configured")
+				}
+				if kind == common.DatabaseTypeMySQL {
+					driver = mysql.Open(dsn)
+				} else {
+					driver = postgres.Open(dsn)
+				}
+			}
+			db, err := gorm.Open(driver)
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			defer sqlDB.Close()
+			tables := []any{&model.ChannelPerfMetric{}, &model.KeyUsageArchive{}, &model.KeyUsageBucketVersion{}, &model.Log{}}
+			for _, table := range tables {
+				require.False(t, db.Migrator().HasTable(table), "requires a clean isolated database")
+			}
+			require.NoError(t, db.AutoMigrate(tables...))
+			defer func() { assert.NoError(t, db.Migrator().DropTable(tables...)) }()
+			before, logs := model.DB, model.LOG_DB
+			m, l := common.MainDatabaseType(), common.LogDatabaseType()
+			redisBefore, enabled := common.RDB, common.RedisEnabled
+			t.Setenv("SATELLITE_ROLE", "primary")
+			common.SetDatabaseTypes(kind, kind)
+			model.DB, model.LOG_DB = db, db
+			common.RDB, common.RedisEnabled = redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()}), true
+			defer func() {
+				assert.NoError(t, common.RDB.Close())
+				common.RDB, common.RedisEnabled = redisBefore, enabled
+				model.DB, model.LOG_DB = before, logs
+				common.SetDatabaseTypes(m, l)
+			}()
+			now := time.Now().Add(-2 * time.Hour).Unix()
+			require.NoError(t, db.Create(&[]model.Log{
+				{Type: model.LogTypeConsume, CreatedAt: now, ChannelId: 2, Quota: 110, PromptTokens: 100, CompletionTokens: 7},
+				{Type: model.LogTypeRefund, CreatedAt: now, ChannelId: 2, Quota: 20},
+				{Type: model.LogTypeConsume, CreatedAt: now, ChannelId: 3, Quota: 900},
+			}).Error)
+			require.NoError(t, db.Create(&model.KeyUsageArchive{Identity: "event", SourceNode: "test", ReservationID: "sample", StartedAt: now * 1000, ChannelID: 2, KeyIdentity: strings.Repeat("a", 64), Status: "finished", InputTokens: 100, OutputTokens: 7}).Error)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var reports channelMonitoringReports
+			reports.start(ctx)
+			first, ready, managed := reports.request(2, 720, false)
+			require.True(t, managed)
+			require.Nil(t, first)
+			require.NotNil(t, ready)
+			<-ready
+			snapshot, pending, ok := reports.request(2, 720, false)
+			require.True(t, ok)
+			require.Nil(t, pending)
+			require.NotNil(t, snapshot)
+			require.NoError(t, snapshot.UsageErr)
+			require.NoError(t, snapshot.ReportErr)
+			assert.EqualValues(t, 90, snapshot.Usage.RecordedUsedQuota)
+			assert.EqualValues(t, 7, snapshot.Usage.RecordedOutputTokens)
+			require.Len(t, snapshot.Report.Keys, 1)
+			assert.EqualValues(t, 1, snapshot.Report.Keys[0].RequestCount)
+			assert.EqualValues(t, 100, snapshot.Report.Keys[0].InputTokens)
+			_, _, managed = reports.request(2, 23, false)
+			assert.False(t, managed)
+		})
+	}
 }
 
 func TestKeyUsageRoutingSnapshotAcrossNodes(t *testing.T) {

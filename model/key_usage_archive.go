@@ -12,6 +12,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/keyusage"
+	"github.com/samber/hot"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -281,10 +282,12 @@ func (KeyUsageHistoryStore) Query(ctx context.Context, channelID int, fromMS, to
 	}
 	query = query.Where("started_at > ? AND started_at <= ?", fromMS, toMS)
 	if after.ID != "" {
-		query = query.Where("started_at > ? OR (started_at = ? AND "+idColumn+" > ?)", after.StartedAt, after.StartedAt, after.ID)
+		// An explicit lower bound keeps the time index at the cursor even
+		// when the database cannot turn the OR into an index condition.
+		query = query.Where("started_at >= ?", after.StartedAt).Where("started_at > ? OR (started_at = ? AND "+idColumn+" > ?)", after.StartedAt, after.StartedAt, after.ID)
 	}
 	var rows []KeyUsageArchive
-	if err := query.Order("started_at").Order(idColumn).Limit(limit + 1).Find(&rows).Error; err != nil {
+	if err := query.Select("reservation_id,key_identity,started_at,status,input_tokens,output_tokens,cost_usd,cost_actual,tokens_estimated,revision").Order("started_at").Order(idColumn).Limit(limit + 1).Find(&rows).Error; err != nil {
 		return page, err
 	}
 	page.Done = len(rows) <= limit
@@ -294,6 +297,21 @@ func (KeyUsageHistoryStore) Query(ctx context.Context, channelID int, fromMS, to
 	}
 	return page, nil
 }
+
+// These aggregates belong only to the channel monitor. One hour spans
+// twelve independently invalidated five-minute slots. Keys include the DB
+// and channel so a reconnect or a different site cannot reuse other totals.
+type keyUsageReportInterval struct {
+	db          *gorm.DB
+	channel     int
+	start, step int64
+}
+type keyUsageReportBucket struct {
+	versions [12]string
+	rows     []keyusage.SatelliteBucket
+}
+
+var keyUsageReportBuckets = hot.NewHotCache[keyUsageReportInterval, keyUsageReportBucket](hot.LRU, 4096).WithTTL(2 * time.Hour).Build()
 
 // The local history cursor intentionally excludes satellite rows. Aggregate
 // them separately at chart resolution, so a month of traffic never crosses
@@ -312,20 +330,85 @@ func (KeyUsageHistoryStore) SatelliteUsageBuckets(ctx context.Context, channelID
 		return nil, errors.New("invalid key usage report interval")
 	}
 	const maxBuckets = 100000
-	var rows []keyusage.SatelliteBucket
-	err := DB.WithContext(ctx).Model(&KeyUsageArchive{}).
-		Select("MIN(started_at) AS first, key_identity, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, "+
-			"COUNT(*) AS request_count, SUM(cost_usd) AS cost_usd, COUNT(*) - COUNT(cost_usd) AS unknown_cost_requests, "+
-			"SUM(CASE WHEN cost_actual THEN 1 ELSE 0 END) AS actual_cost_requests, "+
-			"SUM(CASE WHEN cost_usd IS NOT NULL AND NOT cost_actual THEN 1 ELSE 0 END) AS estimated_cost_requests, "+
-			"SUM(CASE WHEN tokens_estimated THEN 1 ELSE 0 END) AS tokens_estimated_requests").
-		Where("channel_id = ? AND source_node <> ? AND started_at > ? AND started_at <= ?", channelID, "primary", fromMS, toMS).
-		Group("key_identity, " + bucket).Limit(maxBuckets + 1).Scan(&rows).Error
+	db := DB
+	tx := db.WithContext(ctx)
+	stamps, err := keyUsageBucketStamps(tx)
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) > maxBuckets {
+	step := bucketSeconds * 1000
+	first := (fromMS + 1) / step * step
+	last := toMS / step * step
+	if (last-first)/step > 30*24*12 {
 		return nil, keyusage.ErrLimit
+	}
+	// A routing correction, a delayed import or a replay changes the stamp
+	// in the same commit. Never reuse partially observed edge buckets.
+	cached := make(map[int64]keyUsageReportBucket)
+	versions := make(map[int64][12]string)
+	for at := first; at <= last; at += step {
+		if at <= fromMS || at+step-1 > toMS {
+			continue
+		}
+		var v [12]string
+		for i := range step / keyUsageBucketMS {
+			v[i] = stamps[(at/keyUsageBucketMS+i)%keyUsageVersionSlots]
+		}
+		versions[at] = v
+		if saved, ok, _ := keyUsageReportBuckets.Get(keyUsageReportInterval{db, channelID, at, step}); ok && saved.versions == v {
+			cached[at] = saved
+		}
+	}
+	var rows []keyusage.SatelliteBucket
+	for at := first; at <= last; {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if saved, ok := cached[at]; ok {
+			rows = append(rows, saved.rows...)
+			if len(rows) > maxBuckets {
+				return nil, keyusage.ErrLimit
+			}
+			at += step
+			continue
+		}
+		// Keep cold reads selective and retain completed intervals even
+		// when a caller leaves halfway through a month of history.
+		stop := at + step
+		for stop <= last && stop-at < 2*time.Hour.Milliseconds() {
+			if _, ok := cached[stop]; ok {
+				break
+			}
+			stop += step
+		}
+		var batch []keyusage.SatelliteBucket
+		err := tx.Model(&KeyUsageArchive{}).
+			Select("MIN(started_at) AS first, key_identity, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, "+
+				"COUNT(*) AS request_count, SUM(cost_usd) AS cost_usd, COUNT(*) - COUNT(cost_usd) AS unknown_cost_requests, "+
+				"SUM(CASE WHEN cost_actual THEN 1 ELSE 0 END) AS actual_cost_requests, "+
+				"SUM(CASE WHEN cost_usd IS NOT NULL AND NOT cost_actual THEN 1 ELSE 0 END) AS estimated_cost_requests, "+
+				"SUM(CASE WHEN tokens_estimated THEN 1 ELSE 0 END) AS tokens_estimated_requests").
+			Where("channel_id = ? AND source_node <> ? AND started_at > ? AND started_at <= ?", channelID, "primary", max(fromMS, at-1), min(toMS, stop-1)).
+			Group("key_identity, " + bucket).Limit(maxBuckets + 1).Scan(&batch).Error
+		if err != nil {
+			return nil, err
+		}
+		if len(rows)+len(batch) > maxBuckets {
+			return nil, keyusage.ErrLimit
+		}
+		byTime := make(map[int64][]keyusage.SatelliteBucket)
+		for _, row := range batch {
+			t := row.First / step * step
+			byTime[t] = append(byTime[t], row)
+		}
+		for t := at; t < stop; t += step {
+			group := byTime[t]
+			if v, full := versions[t]; full && len(group) <= 32 {
+				keyUsageReportBuckets.Set(keyUsageReportInterval{db, channelID, t, step}, keyUsageReportBucket{v, group})
+			}
+		}
+		rows = append(rows, batch...)
+		at = stop
 	}
 	return rows, nil
 }

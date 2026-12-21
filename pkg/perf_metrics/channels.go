@@ -229,6 +229,10 @@ func ratePointer(value counters) *float64 {
 }
 
 func QueryChannelUsage(channelID, hours int) (ChannelUsageResult, error) {
+	return QueryChannelUsageContext(context.Background(), channelID, hours)
+}
+
+func QueryChannelUsageContext(ctx context.Context, channelID, hours int) (ChannelUsageResult, error) {
 	if hours <= 0 {
 		hours = 24
 	}
@@ -240,7 +244,7 @@ func QueryChannelUsage(channelID, hours int) (ChannelUsageResult, error) {
 		return ChannelUsageResult{}, err
 	}
 	endTs := time.Now().Unix()
-	recorded, err := model.GetChannelRecordedUsage(channelID, endTs-int64(hours)*3600, endTs)
+	recorded, err := model.GetChannelRecordedUsageContext(ctx, channelID, endTs-int64(hours)*3600, endTs)
 	if err != nil {
 		return ChannelUsageResult{}, err
 	}

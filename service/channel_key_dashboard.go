@@ -69,6 +69,7 @@ type channelKeyDashboardHour struct {
 	balances       []model.ChannelBalanceSample
 	balanceIDs     map[string]string
 	sharedAccounts map[string]string
+	targetWeights  map[string]int
 }
 type channelKeyDashboardEntry struct {
 	used, checked, detailUsed time.Time
@@ -285,6 +286,19 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 			return false, err
 		}
 		work = &channelKeyDashboardHour{builtAt: time.Now(), source: source, channelType: channel.Type, labels: map[string]string{}, amounts: map[string]channelKeyDashboardAmount{}, flow: map[channelKeyFlowRoute]channelKeyFlowAmount{}, detailed: detailed}
+		// Configuration belongs to this read, never to the historical
+		// usage snapshot. Disabled members keep their past consumption.
+		if channel.Type == constant.ChannelTypeDeepSeek && channel.ChannelInfo.IsMultiKey && channel.ChannelInfo.MultiKeyMode == constant.MultiKeyModeWeightedUsage {
+			work.targetWeights = make(map[string]int, len(views))
+			keys := channel.GetKeys()
+			for _, view := range views {
+				if view.Status == common.ChannelStatusEnabled {
+					work.targetWeights[view.KeyIdentity] = channel.EffectiveRoutingWeightForKey(keys[view.KeyIndex])
+				} else {
+					work.targetWeights[view.KeyIdentity] = 0
+				}
+			}
+		}
 		for _, view := range views {
 			work.labels[view.KeyIdentity] = fmt.Sprintf("Key #%d · %s", view.KeyIndex+1, view.KeyPreview)
 		}
@@ -862,6 +876,9 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 			// Group numbers are local to one reconciliation. Use exactly one
 			// snapshot for the entire channel, even across a midnight boundary.
 			latest := hours[ordered[len(ordered)-1]]
+			if weight, ok := latest.targetWeights[id]; ok && target.Metric == "channel_key_official_cost" {
+				item.Labels["target_weight"] = strconv.Itoa(weight)
+			}
 			if group := latest.sharedAccounts[id]; group != "" && latest.labels[id] != "" {
 				item.Labels["shared_account"] = group
 			}

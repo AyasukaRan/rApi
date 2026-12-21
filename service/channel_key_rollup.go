@@ -111,7 +111,12 @@ func StartChannelKeyDashboard(ctx context.Context) {
 	if !common.IsMasterNode || !common.ComponentEnabled(common.ComponentJobs) || common.IsSatellite() || !model.DashboardFinanceRollupEnabled() {
 		return
 	}
-	channelKeyDashboardCache.once.Do(func() { go channelKeyDashboardWorker(ctx, true) })
+	channelKeyDashboardCache.once.Do(func() {
+		if common.RedisEnabled && common.RDB != nil {
+			monitoringReports.start(ctx)
+		}
+		go channelKeyDashboardWorker(ctx, true)
+	})
 }
 
 func warmChannelKeyHours(ctx context.Context, now time.Time, history bool) {
@@ -123,6 +128,9 @@ func warmChannelKeyHours(ctx context.Context, now time.Time, history bool) {
 	}
 	current := now.Unix() / 3600 * 3600
 	for _, id := range ids {
+		for _, hours := range []int{24, 168, 720} {
+			monitoringReports.request(id, hours, true)
+		}
 		// The current calendar day always ends in a partial hour. Build its
 		// seconds up front so a moving end time does not invalidate the rest.
 		channelKeyDashboardHours(id, current, current+1)

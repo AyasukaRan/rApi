@@ -103,6 +103,15 @@ func TestKeyUsageArchiveDatabaseMatrix(t *testing.T) {
 				observed, err := SatelliteRoutingTotals(ctx, now)
 				require.NoError(t, err)
 				assert.Equal(t, keyusage.RoutingTotal{Attempts: 3, Tokens: 14, Unknown: 3}, observed.Channels[channel.Id][base.KeyIdentity])
+				for _, step := range []int64{300, 3600} {
+					original, err := store.SatelliteUsageBuckets(ctx, channel.Id, cutoff, now+90000, step)
+					require.NoError(t, err)
+					var attempts int64
+					for _, b := range original {
+						attempts += b.RequestCount
+					}
+					assert.EqualValues(t, 3, attempts)
+				}
 				next, err := SatelliteRoutingTotals(ctx, now+300000)
 				require.NoError(t, err)
 				assert.Equal(t, keyusage.RoutingTotal{Attempts: 3, Tokens: 28, Unknown: 3}, next.Channels[channel.Id][base.KeyIdentity])
@@ -121,6 +130,28 @@ func TestKeyUsageArchiveDatabaseMatrix(t *testing.T) {
 				latest, err := SatelliteRoutingTotals(ctx, now+300002)
 				require.NoError(t, err)
 				assert.Equal(t, keyusage.RoutingTotal{Attempts: 4, Tokens: 178, Unknown: 3, CostUSD: 1.5}, latest.Channels[channel.Id][base.KeyIdentity])
+				// Both an empty interior hour and an existing cost changed. The
+				// edges now include the next millisecond at each end.
+				for _, step := range []int64{300, 3600} {
+					for range 2 {
+						refreshed, err := store.SatelliteUsageBuckets(ctx, channel.Id, cutoff-1, now+90001, step)
+						require.NoError(t, err)
+						var attempts, inputs, unknown int64
+						var cost float64
+						for _, b := range refreshed {
+							attempts += b.RequestCount
+							inputs += b.InputTokens
+							unknown += b.UnknownCostRequests
+							if b.CostUSD != nil {
+								cost += *b.CostUSD
+							}
+						}
+						assert.EqualValues(t, 6, attempts)
+						assert.EqualValues(t, 161, inputs)
+						assert.EqualValues(t, 5, unknown)
+						assert.Equal(t, 1.5, cost)
+					}
+				}
 			})
 
 			t.Run("revision replay and authoritative corrections", func(t *testing.T) {

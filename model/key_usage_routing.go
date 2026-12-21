@@ -44,6 +44,21 @@ func invalidateKeyUsageBuckets(tx *gorm.DB, rows []KeyUsageArchive) error {
 	}).Create(&versions).Error
 }
 
+func keyUsageBucketStamps(tx *gorm.DB) ([keyUsageVersionSlots]string, error) {
+	var stamps [keyUsageVersionSlots]string
+	var versions []KeyUsageBucketVersion
+	if err := tx.Find(&versions).Error; err != nil {
+		return stamps, err
+	}
+	for _, version := range versions {
+		if version.Slot < 0 || version.Slot >= keyUsageVersionSlots || version.Stamp == "" {
+			return stamps, keyusage.ErrConflict
+		}
+		stamps[version.Slot] = version.Stamp
+	}
+	return stamps, nil
+}
+
 type keyUsageRoutingRow struct {
 	Bucket      int64
 	ChannelID   int
@@ -83,16 +98,9 @@ func SatelliteRoutingTotals(ctx context.Context, now int64) (*keyusage.RoutingSn
 	for _, channel := range channels {
 		snapshot.Channels[channel] = make(map[string]keyusage.RoutingTotal)
 	}
-	var versions []KeyUsageBucketVersion
-	if err := tx.Find(&versions).Error; err != nil {
+	stamps, err := keyUsageBucketStamps(tx)
+	if err != nil {
 		return nil, err
-	}
-	var stamps [keyUsageVersionSlots]string
-	for _, version := range versions {
-		if version.Slot < 0 || version.Slot >= keyUsageVersionSlots || version.Stamp == "" {
-			return nil, keyusage.ErrConflict
-		}
-		stamps[version.Slot] = version.Stamp
 	}
 
 	from, until := now-(24*time.Hour).Milliseconds()+1, now+90_001

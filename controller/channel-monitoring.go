@@ -8,9 +8,11 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/keyusage"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -61,14 +63,28 @@ func GetChannelMonitoring(c *gin.Context) {
 			history = append(history, dailyHistory[i])
 		}
 	}
-	usage, err := perfmetrics.QueryChannelUsage(id, hours)
-	if err != nil {
-		common.ApiError(c, err)
+	var snapshot *service.ChannelMonitoringSnapshot
+	var refreshing bool
+	if channel.Type == constant.ChannelTypeDeepSeek {
+		snapshot, refreshing = service.ChannelMonitoringWindow(c.Request.Context(), id, hours, c.Query("progressive") == "true")
+	}
+	pending := snapshot == nil && refreshing
+	if snapshot == nil {
+		snapshot = &service.ChannelMonitoringSnapshot{}
+		if !pending {
+			snapshot.Usage, snapshot.UsageErr = perfmetrics.QueryChannelUsageContext(c.Request.Context(), id, hours)
+			if snapshot.UsageErr == nil {
+				ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+				defer cancel()
+				snapshot.Report, snapshot.ReportErr = keyusage.QueryCluster(ctx, id, hours, model.KeyUsageHistoryStore{})
+			}
+		}
+	}
+	if snapshot.UsageErr != nil {
+		common.ApiError(c, snapshot.UsageErr)
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
-	defer cancel()
-	report, reportErr := keyusage.QueryCluster(ctx, id, hours, model.KeyUsageHistoryStore{})
+	report, reportErr := snapshot.Report, snapshot.ReportErr
 	keyReport := channelKeyUsageReport{WindowStart: report.WindowStart, WindowEnd: report.WindowEnd, ObservedSince: report.ObservedSince, Keys: []channelKeyUsageView{}, Series: report.Series}
 	if keyReport.Series == nil {
 		keyReport.Series = []keyusage.SeriesPoint{}
@@ -120,7 +136,18 @@ func GetChannelMonitoring(c *gin.Context) {
 	if configured := channel.GetSetting().BalanceRechargeMultiplier; configured != nil && *configured > 0 && !math.IsNaN(*configured) && !math.IsInf(*configured, 0) {
 		multiplier = *configured
 	}
-	common.ApiSuccess(c, gin.H{"balance": channel.BalanceMonitor, "balance_history": history, "balance_daily_history": dailyHistory, "usage": usage, "used_quota": channel.UsedQuota, "key_usage": keyReport, "balance_currency": channelBalanceUnit(channel), "balance_recharge_multiplier": multiplier, "balance_detail": channel.GetBalanceDetail(), "daily_balance_weighting": channel.ChannelInfo.DailyBalanceWeighting, "daily_balance_weights": channel.ChannelInfo.DailyBalanceWeights})
+	data := gin.H{"balance": channel.BalanceMonitor, "balance_history": history, "balance_daily_history": dailyHistory, "used_quota": channel.UsedQuota, "balance_currency": channelBalanceUnit(channel), "balance_recharge_multiplier": multiplier, "balance_detail": channel.GetBalanceDetail(), "daily_balance_weighting": channel.ChannelInfo.DailyBalanceWeighting, "daily_balance_weights": channel.ChannelInfo.DailyBalanceWeights}
+	if !pending {
+		data["usage"] = snapshot.Usage
+		data["key_usage"] = keyReport
+	}
+	if refreshing {
+		data["monitoring_refreshing"] = true
+	}
+	if snapshot.StartedAt > 0 {
+		data["monitoring_as_of"] = snapshot.StartedAt
+	}
+	common.ApiSuccess(c, data)
 }
 
 type channelKeyUsageView struct {

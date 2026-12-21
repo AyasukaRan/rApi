@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"time"
 
 	"gorm.io/gorm"
@@ -243,11 +244,15 @@ type ChannelRecordedUsage struct {
 }
 
 func GetChannelRecordedUsage(channelID int, startTs, endTs int64) (ChannelRecordedUsage, error) {
+	return GetChannelRecordedUsageContext(context.Background(), channelID, startTs, endTs)
+}
+
+func GetChannelRecordedUsageContext(ctx context.Context, channelID int, startTs, endTs int64) (ChannelRecordedUsage, error) {
 	var usage ChannelRecordedUsage
 	if channelID <= 0 {
 		return usage, nil
 	}
-	err := applyLogSourceFilter(LOG_DB.Model(&Log{})).
+	err := applyLogSourceFilter(LOG_DB.WithContext(ctx).Model(&Log{})).
 		Select("COUNT(*) AS billing_record_count, COALESCE(SUM(CASE WHEN type = ? THEN -quota ELSE quota END), 0) AS recorded_used_quota, COALESCE(SUM(prompt_tokens), 0) AS recorded_input_tokens, COALESCE(SUM(completion_tokens), 0) AS recorded_output_tokens", LogTypeRefund).
 		Where("channel_id = ? AND created_at >= ? AND created_at <= ? AND type IN ?", channelID, startTs, endTs, []int{LogTypeConsume, LogTypeRefund}).
 		Scan(&usage).Error

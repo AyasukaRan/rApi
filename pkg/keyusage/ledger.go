@@ -175,7 +175,13 @@ func QueryCluster(ctx context.Context, channelID, hours int, remote SatelliteRep
 	if hours < 1 || hours > 30*24 {
 		return report, errors.New("key usage window must be between 1 and 720 hours")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	limit := 30 * time.Second
+	if remote != nil {
+		// The explicitly requested cluster view can span 720 hours on
+		// a cold database. Foreground callers still impose their own limit.
+		limit = 90 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	state := reportAccumulator{keys: make(map[string]*KeyStats), buckets: make(map[int64]map[string]*KeyStats), bucketSeconds: 3600}
 	if hours <= 24 {
