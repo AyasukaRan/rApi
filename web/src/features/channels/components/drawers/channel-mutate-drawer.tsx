@@ -175,6 +175,7 @@ import {
   CHANNEL_FORM_DEFAULT_VALUES,
   CHANNEL_TYPE_ADVANCED_CUSTOM,
   channelFormSchema,
+  maxHttp2ConnectionShards,
   channelsQueryKeys,
   refreshChannelStatusQueries,
   getAdvancedCustomStats,
@@ -996,6 +997,13 @@ export function ChannelMutateDrawer({
       }
       const selectedType =
         target.kind === 'plugin' ? CHANNEL_TYPE_TASK_PLUGIN : target.type
+      const shardLimit = maxHttp2ConnectionShards(selectedType)
+      if ((form.getValues('http2_connection_shards') ?? 1) > shardLimit) {
+        form.setValue('http2_connection_shards', shardLimit, {
+          shouldDirty: true,
+          shouldValidate: true,
+        })
+      }
       if (
         WEIGHTED_USAGE_UNSUPPORTED_CHANNEL_TYPES.includes(selectedType) &&
         form.getValues('multi_key_type') === 'weighted_usage'
@@ -2386,10 +2394,21 @@ export function ChannelMutateDrawer({
       name='http2_connection_shards'
       render={({ field }) => {
         const http1Selected = currentHttpProtocol === 'http1'
-        const shardItems = Array.from({ length: 8 }, (_, index) => {
-          const value = String(index + 1)
-          return { value, label: value }
-        })
+        const shardItems = Array.from(
+          { length: maxHttp2ConnectionShards(currentType) },
+          (_, index) => {
+            const value = String(index + 1)
+            return { value, label: value }
+          }
+        )
+        const shardDescription =
+          currentType === 43
+            ? t(
+                'DeepSeek distributes requests across 1–32 HTTP/2 connection pools, preferring the least busy pool.'
+              )
+            : t(
+                'Spread HTTP/2 traffic across multiple reusable connections to the same upstream origin (1-8).'
+              )
         return (
           <FormItem>
             <FormLabel>{t('HTTP/2 Connection Shards')}</FormLabel>
@@ -2421,9 +2440,7 @@ export function ChannelMutateDrawer({
                 ? t(
                     'HTTP/2 connection shards are unavailable when HTTP/1.1 is selected.'
                   )
-                : t(
-                    'Spread HTTP/2 traffic across multiple reusable connections to the same upstream origin (1-8).'
-                  )}
+                : shardDescription}
             </FormDescription>
             <FormMessage />
           </FormItem>

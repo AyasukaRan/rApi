@@ -368,6 +368,8 @@ export const ERROR_MESSAGES = {
   INVALID_HTTP_PROTOCOL: 'HTTP protocol must be Auto or HTTP/1.1',
   INVALID_HTTP2_CONNECTION_SHARDS:
     'HTTP/2 connection shards must be between 1 and 8',
+  INVALID_DEEPSEEK_HTTP2_CONNECTION_SHARDS:
+    'DeepSeek HTTP/2 connection shards must be between 1 and 32',
   INVALID_HTTP1_WITH_SHARDS:
     'HTTP/2 connection shards must be 1 when HTTP/1.1 is selected',
   INVALID_BATCH_BASE_URL: 'Batch base URL must start with http:// or https://',

@@ -110,6 +110,10 @@ export const HTTP_PROTOCOL_AUTO = 'auto'
 export const HTTP_PROTOCOL_HTTP1 = 'http1'
 export const MAX_HTTP2_CONNECTION_SHARDS = 8
 
+export function maxHttp2ConnectionShards(channelType?: number): number {
+  return channelType === 43 ? 32 : MAX_HTTP2_CONNECTION_SHARDS
+}
+
 export function normalizeHttpProtocol(
   value: string | undefined | null
 ): 'auto' | 'http1' {
@@ -123,7 +127,8 @@ export function normalizeHttpProtocol(
 }
 
 export function normalizeHttp2ConnectionShards(
-  value: number | undefined | null
+  value: number | undefined | null,
+  channelType?: number
 ): number {
   if (value == null || Number.isNaN(value) || value === 0) {
     return 1
@@ -131,10 +136,7 @@ export function normalizeHttp2ConnectionShards(
   if (value < 1) {
     return 1
   }
-  if (value > MAX_HTTP2_CONNECTION_SHARDS) {
-    return MAX_HTTP2_CONNECTION_SHARDS
-  }
-  return value
+  return Math.min(value, maxHttp2ConnectionShards(channelType))
 }
 
 function parseOptionalJson(value: string | undefined): unknown {
@@ -587,11 +589,13 @@ export const channelFormSchema = z
 
     const protocol = normalizeHttpProtocol(data.http_protocol)
     const shards = data.http2_connection_shards ?? 1
-    if (shards < 1 || shards > MAX_HTTP2_CONNECTION_SHARDS) {
+    if (shards < 1 || shards > maxHttp2ConnectionShards(data.type)) {
       addRequiredIssue(
         ctx,
         'http2_connection_shards',
-        ERROR_MESSAGES.INVALID_HTTP2_CONNECTION_SHARDS
+        data.type === 43
+          ? ERROR_MESSAGES.INVALID_DEEPSEEK_HTTP2_CONNECTION_SHARDS
+          : ERROR_MESSAGES.INVALID_HTTP2_CONNECTION_SHARDS
       )
     }
     if (protocol === HTTP_PROTOCOL_HTTP1 && shards > 1) {
@@ -739,7 +743,8 @@ export function transformChannelToFormDefaults(
       const parsed = JSON.parse(channel.setting)
       const protocol = normalizeHttpProtocol(parsed.http_protocol)
       const shards = normalizeHttp2ConnectionShards(
-        parsed.http2_connection_shards
+        parsed.http2_connection_shards,
+        channel.type
       )
       extraSettings = {
         endpoint_mode:
@@ -990,7 +995,10 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
   const shards =
     protocol === HTTP_PROTOCOL_HTTP1
       ? 1
-      : normalizeHttp2ConnectionShards(formData.http2_connection_shards)
+      : normalizeHttp2ConnectionShards(
+          formData.http2_connection_shards,
+          formData.type
+        )
 
   // Omit defaults so unchanged channels keep equivalent JSON.
   if (protocol === HTTP_PROTOCOL_HTTP1) {

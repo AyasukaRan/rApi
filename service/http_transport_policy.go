@@ -15,7 +15,7 @@ import (
 // for a channel. Unknown or out-of-range stored values are clamped safely.
 type HTTPTransportPolicy struct {
 	Protocol                     string // dto.HTTPProtocolAuto or dto.HTTPProtocolHTTP1
-	Shards                       int    // 1..dto.MaxHTTP2ConnectionShards
+	Shards                       int    // bounded by dto.HTTP2ConnectionShardLimit
 	TLSInsecureSkipVerify        bool
 	ResponseHeaderTimeoutSeconds int  // positive values cap the global header timeout
 	DeepSeek                     bool // separate HTTP/2 health checks and connection pools
@@ -33,7 +33,13 @@ func defaultHTTPTransportPolicy() HTTPTransportPolicy {
 // NormalizeHTTPTransportPolicy converts channel settings into a safe runtime policy.
 // Invalid stored values never panic; they clamp to defaults and warn once per bad value.
 func NormalizeHTTPTransportPolicy(settings dto.ChannelSettings) HTTPTransportPolicy {
+	return NormalizeRelayHTTPTransportPolicy(settings, false)
+}
+
+// NormalizeRelayHTTPTransportPolicy applies the provider limit before selecting a cached client.
+func NormalizeRelayHTTPTransportPolicy(settings dto.ChannelSettings, deepSeek bool) HTTPTransportPolicy {
 	policy := defaultHTTPTransportPolicy()
+	policy.DeepSeek = deepSeek
 	policy.TLSInsecureSkipVerify = settings.TLSInsecureSkipVerify
 
 	protocol := strings.ToLower(strings.TrimSpace(settings.HTTPProtocol))
@@ -48,15 +54,16 @@ func NormalizeHTTPTransportPolicy(settings dto.ChannelSettings) HTTPTransportPol
 	}
 
 	shards := settings.HTTP2ConnectionShards
+	limit := dto.HTTP2ConnectionShardLimit(deepSeek)
 	switch {
 	case shards == 0:
 		policy.Shards = 1
 	case shards < 1:
 		warnHTTPTransportPolicyOnce("http2_connection_shards", fmt.Sprintf("%d", shards))
 		policy.Shards = 1
-	case shards > dto.MaxHTTP2ConnectionShards:
+	case shards > limit:
 		warnHTTPTransportPolicyOnce("http2_connection_shards", fmt.Sprintf("%d", shards))
-		policy.Shards = dto.MaxHTTP2ConnectionShards
+		policy.Shards = limit
 	default:
 		policy.Shards = shards
 	}

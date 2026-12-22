@@ -44,7 +44,7 @@ type ChannelSettings struct {
 	// Accepted values: "", "auto" (default), "http1".
 	HTTPProtocol string `json:"http_protocol,omitempty"`
 	// HTTP2ConnectionShards spreads HTTP/2 traffic across N independent transports
-	// (1-8). Zero/unset means 1. Ignored when HTTPProtocol is "http1".
+	// (1-8, or 1-32 for DeepSeek). Zero/unset means 1. Ignored for HTTP/1.1.
 	HTTP2ConnectionShards int `json:"http2_connection_shards,omitempty"`
 	// BalanceQueryDisabled stops manual and scheduled balance checks while
 	// preserving the last recorded balance. Existing configurations allow checks.
@@ -219,13 +219,27 @@ func (s ChannelSettings) TaskPluginBindings() []string {
 }
 
 const (
-	HTTPProtocolAuto         = "auto"
-	HTTPProtocolHTTP1        = "http1"
-	MaxHTTP2ConnectionShards = 8
+	HTTPProtocolAuto                 = "auto"
+	HTTPProtocolHTTP1                = "http1"
+	MaxHTTP2ConnectionShards         = 8
+	MaxDeepSeekHTTP2ConnectionShards = 32
 )
+
+// HTTP2ConnectionShardLimit keeps provider-specific limits out of the wire format.
+func HTTP2ConnectionShardLimit(deepSeek bool) int {
+	if deepSeek {
+		return MaxDeepSeekHTTP2ConnectionShards
+	}
+	return MaxHTTP2ConnectionShards
+}
 
 // ValidateHTTPTransport validates save-time HTTP transport channel settings.
 func (s *ChannelSettings) ValidateHTTPTransport() error {
+	return s.ValidateHTTPTransportForChannel(false)
+}
+
+// ValidateHTTPTransportForChannel takes the provider from the host, never a request field.
+func (s *ChannelSettings) ValidateHTTPTransportForChannel(deepSeek bool) error {
 	if s == nil {
 		return nil
 	}
@@ -235,7 +249,7 @@ func (s *ChannelSettings) ValidateHTTPTransport() error {
 	default:
 		return fmt.Errorf("invalid http_protocol: %s", s.HTTPProtocol)
 	}
-	if s.HTTP2ConnectionShards < 0 || s.HTTP2ConnectionShards > MaxHTTP2ConnectionShards {
+	if s.HTTP2ConnectionShards < 0 || s.HTTP2ConnectionShards > HTTP2ConnectionShardLimit(deepSeek) {
 		return fmt.Errorf("invalid http2_connection_shards: %d", s.HTTP2ConnectionShards)
 	}
 	if protocol == HTTPProtocolHTTP1 && s.HTTP2ConnectionShards > 1 {

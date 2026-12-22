@@ -204,10 +204,27 @@ func TestChannelBalanceRechargeMultiplier(t *testing.T) {
 
 func TestChannelValidateSettingsRejectsInvalidHTTPTransport(t *testing.T) {
 	tests := []struct {
-		name    string
-		setting dto.ChannelSettings
-		wantErr string
+		name        string
+		channelType int
+		setting     dto.ChannelSettings
+		wantErr     string
 	}{
+		{
+			name: "DeepSeek accepts 32 shards", channelType: constant.ChannelTypeDeepSeek,
+			setting: dto.ChannelSettings{HTTP2ConnectionShards: 32},
+		},
+		{
+			name: "DeepSeek rejects more than 32 shards", channelType: constant.ChannelTypeDeepSeek,
+			setting: dto.ChannelSettings{HTTP2ConnectionShards: 33}, wantErr: "http2_connection_shards",
+		},
+		{
+			name: "other providers retain the eight shard limit", channelType: constant.ChannelTypeOpenAI,
+			setting: dto.ChannelSettings{HTTP2ConnectionShards: 9}, wantErr: "http2_connection_shards",
+		},
+		{
+			name: "forced HTTP1 disables DeepSeek sharding", channelType: constant.ChannelTypeDeepSeek,
+			setting: dto.ChannelSettings{HTTPProtocol: "http1", HTTP2ConnectionShards: 16}, wantErr: "http2_connection_shards",
+		},
 		{
 			name:    "auto with shards is valid",
 			setting: dto.ChannelSettings{HTTPProtocol: "auto", HTTP2ConnectionShards: 4},
@@ -221,7 +238,7 @@ func TestChannelValidateSettingsRejectsInvalidHTTPTransport(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			channel := &Channel{}
+			channel := &Channel{Type: tt.channelType}
 			channel.SetSetting(tt.setting)
 			err := channel.ValidateSettings()
 			if tt.wantErr == "" {

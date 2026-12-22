@@ -570,8 +570,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		// carry their deadline; failover and buffered generation stop with the client.
 		req = req.WithContext(c.Request.Context())
 	}
-	policy := service.NormalizeHTTPTransportPolicy(info.ChannelSetting)
-	policy.DeepSeek = deepSeek
+	policy := service.NormalizeRelayHTTPTransportPolicy(info.ChannelSetting, deepSeek)
 	if keyFailover && common2.MultiKeyFailoverResponseHeaderTimeout > 0 {
 		policy.ResponseHeaderTimeoutSeconds = common2.MultiKeyFailoverResponseHeaderTimeout
 	}

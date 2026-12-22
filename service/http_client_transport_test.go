@@ -13,7 +13,9 @@ import (
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -276,6 +278,146 @@ func TestDeepSeekRetrySkipsTimedOutSocketsWithoutAffectingOtherRequests(t *testi
 	AvoidTimedOutDeepSeekShard(c, 2)
 	assert.Equal(t, first, request(c, 3), "a full round skips the most recent timeout")
 	assert.Equal(t, first, request(other, 0), "the normal cursor still advances exactly once per attempt")
+}
+
+func TestDeepSeekBalancesWhileWaitingForHeaders(t *testing.T) {
+	withRelayHTTPTransportSettings(t)
+	const shards = 16
+	waiting := make(chan string, shards)
+	release := make(chan struct{})
+	server := startHTTP2TLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Peer", r.RemoteAddr)
+		if r.URL.Path == "/wait" {
+			waiting <- r.RemoteAddr
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	policy := NormalizeRelayHTTPTransportPolicy(dto.ChannelSettings{HTTP2ConnectionShards: shards}, true)
+	client := newHTTPClientWithPolicyAndTLS(policy, testTLSClientConfig(t, server))
+	t.Cleanup(client.CloseIdleConnections)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(release)
+	for range shards - 1 {
+		wg.Go(func() {
+			res, err := client.Get(server.URL + "/wait")
+			if !assert.NoError(t, err) {
+				waiting <- ""
+				return
+			}
+			assert.NoError(t, res.Body.Close())
+		})
+	}
+	busy := make(map[string]bool)
+	for range shards - 1 {
+		peer := <-waiting
+		require.NotEmpty(t, peer)
+		require.False(t, busy[peer], "each pending request must reserve a distinct free pool")
+		busy[peer] = true
+	}
+	// The remaining pool must stay available even as the cursor wraps.
+	for range 2 {
+		resp, err := client.Get(server.URL + "/ready")
+		require.NoError(t, err)
+		drainClose(t, resp)
+		assert.False(t, busy[resp.Header.Get("Peer")])
+	}
+}
+
+func TestDeepSeekShardsCountStreamsUntilEOFOrClose(t *testing.T) {
+	withRelayHTTPTransportSettings(t)
+	server := startHTTP2TLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Peer", r.RemoteAddr)
+		_, _ = io.WriteString(w, "data: one\n\n")
+		if r.URL.Path == "/stream" {
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		}
+	}))
+	client := newHTTPClientWithPolicyAndTLS(HTTPTransportPolicy{Protocol: dto.HTTPProtocolAuto, Shards: 2, DeepSeek: true}, testTLSClientConfig(t, server))
+	t.Cleanup(client.CloseIdleConnections)
+	get := func(path string) *http.Response {
+		resp, err := client.Get(server.URL + path)
+		require.NoError(t, err)
+		require.Equal(t, 2, resp.ProtoMajor)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+	first := get("/stream")
+	second := get("/short")
+	require.NotEqual(t, first.Header.Get("Peer"), second.Header.Get("Peer"))
+	_, err := io.ReadAll(second.Body)
+	require.NoError(t, err)
+	// The cursor points at the first connection, but only the second is free.
+	third := get("/stream")
+	assert.Equal(t, second.Header.Get("Peer"), third.Header.Get("Peer"))
+	require.NoError(t, first.Body.Close())
+	require.NoError(t, second.Body.Close())
+	fourth := get("/short")
+	assert.Equal(t, first.Header.Get("Peer"), fourth.Header.Get("Peer"))
+}
+
+type deepSeekTestShard int
+
+func (s deepSeekTestShard) RoundTrip(r *http.Request) (*http.Response, error) {
+	var body io.Reader = bytes.NewBufferString("ok")
+	switch r.URL.Path {
+	case "/headers":
+		return nil, fmt.Errorf("read headers: %w", syscall.ECONNRESET)
+	case "/write":
+		return nil, fmt.Errorf("write: %w", syscall.EPIPE)
+	case "/body":
+		body = iotest.ErrReader(fmt.Errorf("read: %w", syscall.ECONNRESET))
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Shard": {fmt.Sprint(int(s))}}, Body: io.NopCloser(body)}, nil
+}
+
+func TestDeepSeekResetRetryAvoidsEvenTheLastShard(t *testing.T) {
+	for _, path := range []string{"headers", "body", "write"} {
+		t.Run(path, func(t *testing.T) {
+			const n = 32
+			pool := &shardedRoundTripper{n: n, policy: HTTPTransportPolicy{DeepSeek: true, Shards: n}}
+			for i := range n {
+				pool.shards = append(pool.shards, deepSeekTestShard(i))
+			}
+			request := func(c *gin.Context, path string, attempt int) (*http.Response, error) {
+				req := httptest.NewRequest(http.MethodGet, "https://ds.example"+path, nil)
+				return DeepSeekAttemptTransport(c, req, pool, attempt).RoundTrip(req)
+			}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			other, _ := gin.CreateTestContext(httptest.NewRecorder())
+			for i := range n - 1 {
+				res, err := request(other, "/", 0)
+				require.NoError(t, err)
+				require.Equal(t, fmt.Sprint(i), res.Header.Get("Shard"))
+				t.Cleanup(func() { _ = res.Body.Close() })
+			}
+			resp, err := request(c, "/"+path, 0)
+			if path == "body" {
+				require.NoError(t, err)
+				_, err = io.ReadAll(resp.Body)
+				require.NoError(t, resp.Body.Close())
+			}
+			if path == "write" {
+				require.ErrorIs(t, err, syscall.EPIPE)
+			} else {
+				require.ErrorIs(t, err, syscall.ECONNRESET)
+			}
+			// Another logical request can use the empty slot. This retry cannot.
+			independent, err := request(other, "/", 0)
+			require.NoError(t, err)
+			assert.Equal(t, "31", independent.Header.Get("Shard"))
+			drainClose(t, independent)
+			retry, err := request(c, "/", 1)
+			require.NoError(t, err)
+			assert.NotEqual(t, "31", retry.Header.Get("Shard"))
+			drainClose(t, retry)
+		})
+	}
 }
 
 func TestForcedHTTP1AgainstHTTP2Server(t *testing.T) {
@@ -833,6 +975,9 @@ func TestCloseIdleConnectionsRedialsHTTP2(t *testing.T) {
 }
 
 func TestNormalizeHTTPTransportPolicyClampsWithoutPanic(t *testing.T) {
+	assert.Equal(t, 32, NormalizeRelayHTTPTransportPolicy(dto.ChannelSettings{HTTP2ConnectionShards: 32}, true).Shards)
+	assert.Equal(t, 32, NormalizeRelayHTTPTransportPolicy(dto.ChannelSettings{HTTP2ConnectionShards: 99}, true).Shards)
+	assert.Equal(t, 1, NormalizeRelayHTTPTransportPolicy(dto.ChannelSettings{HTTPProtocol: "http1", HTTP2ConnectionShards: 16}, true).Shards)
 	assert.Equal(t, defaultHTTPTransportPolicy(), NormalizeHTTPTransportPolicy(dto.ChannelSettings{}))
 	assert.Equal(t, HTTPTransportPolicy{Protocol: dto.HTTPProtocolAuto, Shards: 1}, NormalizeHTTPTransportPolicy(dto.ChannelSettings{HTTPProtocol: "AUTO"}))
 	assert.Equal(t, HTTPTransportPolicy{Protocol: dto.HTTPProtocolHTTP1, Shards: 1}, NormalizeHTTPTransportPolicy(dto.ChannelSettings{HTTPProtocol: "HTTP1", HTTP2ConnectionShards: 8}))

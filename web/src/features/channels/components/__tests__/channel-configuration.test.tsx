@@ -2020,6 +2020,56 @@ test('an Ollama channel marks a saved OpenAI-compatible chat setting in Request 
   })
 })
 
+test('DeepSeek keeps larger HTTP/2 pools on edit and saves a new shard count', async () => {
+  editingChannel = {
+    ...editingChannel,
+    type: 43,
+    setting: '{"http2_connection_shards":16}',
+  }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Other Settings/ }))
+  const select = screen.getByRole('combobox', {
+    name: 'HTTP/2 Connection Shards',
+  })
+  expect(select).toHaveTextContent('16')
+  await user.click(select)
+  await user.click(await screen.findByRole('option', { name: '32' }))
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1] as { setting: string }
+  expect(JSON.parse(payload.setting).http2_connection_shards).toBe(32)
+})
+
+test('only DeepSeek in auto mode accepts more than eight HTTP/2 shards', () => {
+  const defaults = transformChannelToFormDefaults(editingChannel)
+  const values = { ...defaults, type: 43, http2_connection_shards: 32 }
+  expect(channelFormSchema.safeParse(values).success).toBe(true)
+  const payload = transformFormDataToCreatePayload(values)
+  expect(
+    JSON.parse(payload.channel.setting || '{}').http2_connection_shards
+  ).toBe(32)
+  for (const change of [
+    { type: 1, http2_connection_shards: 9 },
+    { http2_connection_shards: 33 },
+    { http_protocol: 'http1' },
+  ]) {
+    expect(channelFormSchema.safeParse({ ...values, ...change }).success).toBe(
+      false
+    )
+  }
+  expect(
+    JSON.parse(buildSettingJSON({ ...values, type: 1 })).http2_connection_shards
+  ).toBe(8)
+  expect(
+    JSON.parse(buildSettingJSON({ ...values, http_protocol: 'http1' }))
+  ).not.toHaveProperty('http2_connection_shards')
+})
+
 test('a saved upstream TLS verification skip marks Other Settings and turning it off saves the setting without it', async () => {
   editingChannel = {
     ...editingChannel,

@@ -1750,7 +1750,7 @@ func (channel *Channel) ValidateSettings() error {
 	if _, err := common.ParseProxyURLStrict(channelParams.Proxy); err != nil {
 		return fmt.Errorf("invalid channel proxy: %w", err)
 	}
-	if err := channelParams.ValidateHTTPTransport(); err != nil {
+	if err := channelParams.ValidateHTTPTransportForChannel(channel.Type == constant.ChannelTypeDeepSeek); err != nil {
 		return err
 	}
 	if _, err := channelParams.EndpointURLs(channel.GetBaseURL()); err != nil {
