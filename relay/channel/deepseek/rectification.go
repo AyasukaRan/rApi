@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -20,6 +22,50 @@ import (
 // of the conversation or the size of an earlier tool result.
 const maxChatContentParts = 4096
 const jsonInstruction = "\n\nRespond with a JSON object."
+
+// One audit decision per matching rule, even for a long replay. Matching in
+// observe mode must not change a payload, fetch an image or retry a request.
+type rectificationPass struct {
+	service.RectificationStats
+	policy model.RectificationPolicy
+	hits   [model.RectificationRuleCount]bool
+}
+
+func newRectificationPass(c *gin.Context, path string) rectificationPass {
+	pass := rectificationPass{RectificationStats: service.RectificationStats{Path: path}}
+	if c == nil {
+		pass.policy = model.CurrentRectificationPolicy()
+	} else {
+		pass.policy = service.RequestPolicy(c).Rectification
+	}
+	return pass
+}
+
+func (p *rectificationPass) match(rule model.RectificationRule) bool {
+	p.hits[rule] = p.policy[rule] != model.RectificationOff
+	return p.policy[rule] == model.RectificationApply
+}
+
+func (p *rectificationPass) recordRules(c *gin.Context, channelID int, applied bool) {
+	if c == nil {
+		return
+	}
+	for i, hit := range p.hits {
+		if !hit {
+			continue
+		}
+		action := "observe"
+		if p.policy[i] == model.RectificationApply {
+			if !applied {
+				continue
+			}
+			action = "rectify"
+		}
+		name := model.RectificationRule(i).Name()
+		service.RequestPolicy(c).AddEvent(service.PolicyEvent{ChannelID: channelID, Rule: name,
+			Decision: service.PolicyDecision{Action: action, Reason: name, Source: "deepseek_rectifier_v1"}})
+	}
+}
 
 // A conversation references the private DTO for this attempt. An outbound
 // hook may supply different turns, which have a separate lossless adapter.
@@ -109,7 +155,7 @@ type textBlock struct {
 	Text string `json:"text"`
 }
 
-func (v conversation) edits(stats *service.RectificationStats) []turnEdit {
+func (v conversation) edits(stats *rectificationPass) []turnEdit {
 	var edits []turnEdit
 	jsonMode := v.jsonMode
 	target, partIndex := -1, -1
@@ -155,7 +201,8 @@ func (v conversation) edits(stats *service.RectificationStats) []turnEdit {
 		summaryIndex := -1
 		for j, part := range parts {
 			b := describeBlock(part)
-			if !v.promptOnly && (b.bare || v.claude == nil && role == "assistant" && len(parts) == 1 && b.emptyText) {
+			if !v.promptOnly && (b.bare && stats.match(model.RectifyStringContent) ||
+				v.claude == nil && role == "assistant" && len(parts) == 1 && b.emptyText && stats.match(model.RectifyEmptyText)) {
 				if updated == nil {
 					updated = slices.Clone(parts)
 				}
@@ -170,7 +217,7 @@ func (v conversation) edits(stats *service.RectificationStats) []turnEdit {
 					stats.EmptyText++
 				}
 			}
-			if jsonMode && instruction && b.kind == "text" && b.hasText && !(v.promptOnly && b.bare) {
+			if jsonMode && instruction && b.kind == "text" && b.hasText && (!b.bare || !v.promptOnly && stats.policy[model.RectifyStringContent] == model.RectificationApply) {
 				jsonMode = !containsJSONKeyword(b.text)
 				target, partIndex, prompt = i, j, b.text
 				promptContent = parts
@@ -187,18 +234,20 @@ func (v conversation) edits(stats *service.RectificationStats) []turnEdit {
 		if summaryIndex == -2 {
 			stats.Preserved++
 		}
-		if summaryIndex >= 0 {
+		if summaryIndex >= 0 && stats.match(model.RectifySummary) {
 			if updated == nil {
 				updated = slices.Clone(parts)
 			}
 			updated = slices.Delete(updated, summaryIndex, summaryIndex+1)
 			stats.Summaries++
+		} else {
+			summary = nil
 		}
 		if updated != nil {
 			edits = append(edits, turnEdit{index: i, content: updated, summary: summary})
 		}
 	}
-	if !jsonMode || target < 0 {
+	if !jsonMode || target < 0 || !stats.match(model.RectifyJSONPrompt) {
 		return edits
 	}
 	// Append to the last user or system text, retaining any earlier repairs
@@ -250,6 +299,86 @@ func (v conversation) apply(edits []turnEdit) {
 	}
 }
 
+// Accept a single delayed result separated by exactly one user message.
+// Never move a result across a different tool, a system instruction or an
+// ambiguous ID. The common, already ordered case never parses tool payloads.
+func (v conversation) delayedChatResults(stats *rectificationPass) []int {
+	if v.promptOnly || len(v.chat) < 3 || stats.policy[model.RectifyChatOrder] == model.RectificationOff {
+		return nil
+	}
+	var candidates []int
+	for i := 1; i+1 < len(v.chat); i++ {
+		user, call, result := &v.chat[i], &v.chat[i-1], &v.chat[i+1]
+		if user.Role != "user" || call.Role != "assistant" || result.Role != "tool" ||
+			len(call.ToolCalls) == 0 || call.ToolCallId != "" || len(call.ServerToolCalls) != 0 || len(user.ToolCalls) != 0 ||
+			user.ToolCallId != "" || len(user.ServerToolCalls) != 0 || len(result.ToolCalls) != 0 ||
+			len(result.ServerToolCalls) != 0 || strings.TrimSpace(result.ToolCallId) == "" || result.Content == nil ||
+			(i+2 < len(v.chat) && v.chat[i+2].Role == "tool") {
+			continue
+		}
+		if _, ok := user.Content.(string); !ok && len(messageParts(user.Content)) == 0 {
+			continue
+		}
+		candidates = append(candidates, i)
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	uses := make(map[string]int, len(candidates))
+	for _, i := range candidates {
+		uses[v.chat[i+1].ToolCallId] = 0
+	}
+	paired := candidates[:0]
+	next := 0
+	for i := range v.chat {
+		m := &v.chat[i]
+		if _, target := uses[m.ToolCallId]; target {
+			uses[m.ToolCallId]++
+		}
+		if len(m.ToolCalls) == 0 {
+			continue
+		}
+		tools := ojson.GetBytesNoCopy(m.ToolCalls, "@this")
+		if !tools.IsArray() {
+			return nil
+		}
+		candidate := next < len(candidates) && candidates[next] == i+1
+		count, valid := 0, false
+		for item := range tools.Values() {
+			if !rectificationObject(item.Raw) {
+				return nil
+			}
+			id := item.Get("id")
+			if id.Type != ojson.String || id.Str == "" {
+				return nil
+			}
+			count++
+			if _, target := uses[id.Str]; target {
+				uses[id.Str]++
+			}
+			if candidate && count == 1 && id.Str == v.chat[i+2].ToolCallId && item.Get("type").Str == "function" {
+				fn := item.Get("function")
+				valid = rectificationObject(item.Raw, "id", "type", "function") &&
+					rectificationObject(fn.Raw, "name", "arguments") &&
+					strings.TrimSpace(fn.Get("name").Str) != "" && fn.Get("arguments").Type == ojson.String
+			}
+		}
+		if candidate {
+			if count == 1 && valid {
+				paired = append(paired, i+1)
+			}
+			next++
+		}
+	}
+	swaps := paired[:0]
+	for _, i := range paired {
+		if uses[v.chat[i+1].ToolCallId] == 2 && stats.match(model.RectifyChatOrder) {
+			swaps = append(swaps, i)
+		}
+	}
+	return swaps
+}
+
 // RectifyChatMessages acts on the converted private request before marshaling.
 func RectifyChatMessages(c *gin.Context, info *relaycommon.RelayInfo, req *dto.GeneralOpenAIRequest) bool {
 	if req == nil {
@@ -270,13 +399,13 @@ func rectifyConversation(c *gin.Context, info *relaycommon.RelayInfo, v conversa
 		return false
 	}
 	started := time.Now()
-	stats := service.RectificationStats{Path: "messages"}
+	stats := newRectificationPass(c, "messages")
 	if v.claude != nil {
 		stats.Path = "claude_messages"
 	}
 	defer func() {
 		if recover() != nil {
-			stats = service.RectificationStats{Path: stats.Path, SkipReason: "internal_error"}
+			stats = rectificationPass{RectificationStats: service.RectificationStats{Path: stats.Path, SkipReason: "internal_error"}}
 		}
 		recordRectification(c, info.ChannelId, started, stats)
 	}()
@@ -284,7 +413,12 @@ func rectifyConversation(c *gin.Context, info *relaycommon.RelayInfo, v conversa
 		stats.SkipReason = "canceled"
 		return true
 	}
-	v.apply(v.edits(&stats))
+	edits := v.edits(&stats)
+	swaps := v.delayedChatResults(&stats)
+	v.apply(edits)
+	for _, i := range swaps {
+		v.chat[i], v.chat[i+1] = v.chat[i+1], v.chat[i]
+	}
 	return true
 }
 
@@ -308,7 +442,7 @@ func chatReasoningSummary(block map[string]any) (string, bool) {
 	return text, len(part) == 2
 }
 
-func recordRectification(c *gin.Context, channelID int, started time.Time, stats service.RectificationStats) {
+func recordRectification(c *gin.Context, channelID int, started time.Time, stats rectificationPass) {
 	if c == nil {
 		return
 	}
@@ -316,21 +450,9 @@ func recordRectification(c *gin.Context, channelID int, started time.Time, stats
 		stats.SkipReason = "ambiguous_or_protected"
 	}
 	stats.DurationUS = time.Since(started).Microseconds()
-	state := service.RequestPolicy(c)
-	state.RecordRectification(stats)
-	for _, rule := range []struct {
-		name  string
-		count int
-	}{
-		{"deepseek_plain_reasoning_summary", stats.Summaries},
-		{"deepseek_string_content", stats.Strings},
-		{"deepseek_empty_assistant_text", stats.EmptyText},
-	} {
-		if rule.count == 0 {
-			continue
-		}
-		state.AddEvent(service.PolicyEvent{ChannelID: channelID, Rule: rule.name,
-			Decision: service.PolicyDecision{Action: "rectify", Reason: rule.name, Source: "deepseek_rectifier_v1"}})
+	service.RequestPolicy(c).RecordRectification(stats.RectificationStats)
+	if stats.SkipReason == "" || stats.SkipReason == "ambiguous_or_protected" {
+		stats.recordRules(c, channelID, true)
 	}
 }
 
@@ -434,7 +556,7 @@ func RectifyPatchedMessages(c *gin.Context, info *relaycommon.RelayInfo, convert
 	}
 	result = body
 	started := time.Now()
-	stats := service.RectificationStats{Path: "messages"}
+	stats := newRectificationPass(c, "messages")
 	claude := format == types.RelayFormatClaude
 	if claude {
 		stats.Path = "claude_messages"
@@ -459,10 +581,11 @@ func RectifyPatchedMessages(c *gin.Context, info *relaycommon.RelayInfo, convert
 // CompleteJSONModePrompt is also used by callers with a standalone Chat
 // payload. Limit these edits to the JSON instruction.
 func CompleteJSONModePrompt(body []byte) []byte {
-	return patchConversation(nil, nil, body, false, true, &service.RectificationStats{})
+	stats := newRectificationPass(nil, "messages")
+	return patchConversation(nil, nil, body, false, true, &stats)
 }
 
-func patchConversation(converted any, before, body []byte, claude, promptOnly bool, stats *service.RectificationStats) []byte {
+func patchConversation(converted any, before, body []byte, claude, promptOnly bool, stats *rectificationPass) []byte {
 	var fields [2]ojson.Result
 	ojson.GetManyBytesNoCopy(fields[:], body, "messages", "response_format")
 	messages, output := fields[0], fields[1]
@@ -512,10 +635,12 @@ func patchConversation(converted any, before, body []byte, claude, promptOnly bo
 				}
 			}
 			if !turn.IsObject() {
+				stats.policy[model.RectifyChatOrder] = model.RectificationOff
 				continue
 			}
 			var role string
-			var content ojson.Result
+			var content, toolCalls ojson.Result
+			var toolID string
 			var protected, duplicate bool
 			seen := make(map[string]bool)
 			for key, value := range turn.All() {
@@ -529,6 +654,10 @@ func patchConversation(converted any, before, body []byte, claude, promptOnly bo
 					role = value.Str
 				case "content":
 					content = value
+				case "tool_calls":
+					toolCalls = value
+				case "tool_call_id":
+					toolID = value.Str
 				case "reasoning":
 					protected = true
 				case "reasoning_content":
@@ -537,18 +666,26 @@ func patchConversation(converted any, before, body []byte, claude, promptOnly bo
 			}
 			if duplicate {
 				v.jsonMode = false
+				stats.policy[model.RectifyChatOrder] = model.RectificationOff
 				continue
 			}
 			parts, ok := readPatchedContent(content)
 			if !ok {
 				v.jsonMode = false
+				stats.policy[model.RectifyChatOrder] = model.RectificationOff
 				stats.Preserved++
 				continue
 			}
 			if claude {
 				v.claude[i] = dto.ClaudeMessage{Role: role, Content: parts}
 			} else {
-				v.chat[i] = dto.Message{Role: role, Content: parts}
+				v.chat[i] = dto.Message{Role: role, Content: parts, ToolCallId: toolID}
+				if toolCalls.Exists() {
+					v.chat[i].ToolCalls = body[toolCalls.Index : toolCalls.Index+len(toolCalls.Raw)]
+				}
+				if seen["server_tool_calls"] || seen["signature"] {
+					stats.policy[model.RectifyChatOrder] = model.RectificationOff
+				}
 				if protected {
 					v.chat[i].Reasoning = common.GetPointer("")
 				}
@@ -556,7 +693,8 @@ func patchConversation(converted any, before, body []byte, claude, promptOnly bo
 		}
 	}
 	edits := v.edits(stats)
-	if len(edits) == 0 {
+	swaps := v.delayedChatResults(stats)
+	if len(edits) == 0 && len(swaps) == 0 {
 		return body
 	}
 	if !ojson.ValidBytes(body) || !rectificationObject(ojson.GetBytesNoCopy(body, "@this").Raw) {
@@ -566,9 +704,7 @@ func patchConversation(converted any, before, body []byte, claude, promptOnly bo
 	if unchanged {
 		turns = messages.Array()
 	}
-	var out bytes.Buffer
-	out.Grow(len(body))
-	last := 0
+	rewrites := make(map[int]string, len(edits)+2*len(swaps))
 	for _, e := range edits {
 		turn := turns[e.index]
 		content, err := common.Marshal(e.content)
@@ -585,12 +721,27 @@ func patchConversation(converted any, before, body []byte, claude, promptOnly bo
 			stats.SkipReason = "edit_failed"
 			return body
 		}
-		out.Write(body[last:turn.Index])
-		if _, err := doc.WriteTo(&out); err != nil {
-			stats.SkipReason = "edit_failed"
-			return body
+		rewrites[e.index] = doc.String()
+	}
+	for _, i := range swaps {
+		user, result := rewrites[i], rewrites[i+1]
+		if user == "" {
+			user = turns[i].Raw
 		}
-		last = turn.Index + len(turn.Raw)
+		if result == "" {
+			result = turns[i+1].Raw
+		}
+		rewrites[i], rewrites[i+1] = result, user
+	}
+	var out bytes.Buffer
+	out.Grow(len(body))
+	last := 0
+	for i, turn := range turns {
+		if replaced, ok := rewrites[i]; ok {
+			out.Write(body[last:turn.Index])
+			out.WriteString(replaced)
+			last = turn.Index + len(turn.Raw)
+		}
 	}
 	out.Write(body[last:])
 	return out.Bytes()

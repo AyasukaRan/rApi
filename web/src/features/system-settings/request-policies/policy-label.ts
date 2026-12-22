@@ -1,3 +1,5 @@
+import { ruleNames } from '@/features/request-rectification/rules'
+
 // Labels for the decision events recorded by the backend request policy state
 // (reasons, sources and health), the session behaviors, and the auto-disable
 // sources reported by the channel operations summary.
@@ -6,7 +8,11 @@ export function policyLabel(
   value: string,
   unknownLabel = value
 ): string {
+  const ruleTitle = ruleNames.get(value)
+  if (ruleTitle) return t(ruleTitle)
   switch (value) {
+    case 'deepseek_rectifier_v1':
+      return t('DeepSeek request rectification')
     case 'upstream_failure':
       return t('Upstream request failed')
     case 'request_failed':

@@ -3,15 +3,16 @@ package deepseek
 import (
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -28,6 +29,7 @@ func (a *Adaptor) FinalizeResponsesObject(c *gin.Context, info *relaycommon.Rela
 	}
 	r := responseRequest{
 		model: req.Model, effort: effort,
+		stateful: req.PreviousResponseID != "" || len(req.Conversation) != 0 || len(req.Store) > 0 && string(req.Store) != "false",
 		input:    ojson.GetBytesNoCopy(req.Input, "@this"),
 		tools:    ojson.GetBytesNoCopy(req.Tools, "@this"),
 		jsonMode: requestsJSONObject(ojson.GetBytesNoCopy(req.Text, "@this")),
@@ -64,6 +66,7 @@ type responseRequest struct {
 	model, effort              string
 	input, tools, instructions ojson.Result
 	jsonMode                   bool
+	stateful                   bool
 }
 
 type responseEdits struct {
@@ -93,6 +96,10 @@ func rectifyResponsesBody(c *gin.Context, info *relaycommon.RelayInfo, body []by
 		switch key.Str {
 		case "model":
 			r.model = field.Str
+		case "previous_response_id", "conversation":
+			r.stateful = true
+		case "store":
+			r.stateful = r.stateful || field.Type != ojson.False
 		case "input":
 			r.input = field
 		case "reasoning":
@@ -184,6 +191,7 @@ type responseMessage struct {
 	kind, role, callID              string
 	duplicate, duplicateID          bool
 	user, emptyAssistant, hasOutput bool
+	assistantText, plainTool        bool
 }
 
 type jsonPromptTarget struct {
@@ -228,7 +236,7 @@ func replayFields(raw string) string {
 	// The edit shrank a real field. Only elide strings and arrays, never
 	// turn an invalid result (such as an object) into a usable tool output.
 	index := ojson.Get(fields, field).Index
-	if raw[index] != '"' && raw[index] != '[' {
+	if raw[index] != '"' && !(field == "output" && raw[index] == '[') {
 		return raw
 	}
 	return fields
@@ -244,11 +252,14 @@ func moveReplayItem(items []responseMessage, from, to int) {
 func (r responseRequest) rectify(c *gin.Context, info *relaycommon.RelayInfo, path string, full bool) (edits responseEdits, err error) {
 	repair := info.GetChannelType() == constant.ChannelTypeDeepSeek && !info.ChannelSetting.PassThroughBodyEnabled
 	started := time.Now()
-	stats := service.RectificationStats{Path: path}
+	stats := newRectificationPass(c, path)
 	defer func() {
 		if recover() != nil {
 			stats.SkipReason = "internal_error"
 			edits, err = responseEdits{}, nil
+		}
+		if err != nil {
+			stats.SkipReason = "edit_failed"
 		}
 		if repair {
 			recordRectification(c, info.ChannelId, started, stats)
@@ -273,7 +284,7 @@ func (r responseRequest) rectify(c *gin.Context, info *relaycommon.RelayInfo, pa
 	target.consider(-1, r.instructions)
 	if r.input.Type == ojson.String {
 		target.consider(0, r.input)
-		if target.enabled {
+		if target.enabled && stats.match(model.RectifyJSONPrompt) {
 			edits.input, err = common.Marshal(target.text.Str + jsonInstruction)
 		}
 		return edits, err
@@ -281,9 +292,10 @@ func (r responseRequest) rectify(c *gin.Context, info *relaycommon.RelayInfo, pa
 	if !r.input.IsArray() {
 		return edits, nil
 	}
-	var items []responseMessage
+	items := make([]responseMessage, 0, 8)
 	prev := 1
-	changed, hasTools := false, false
+	changed, hasTools, interrupted := false, false, false
+	numberedCalls := 0
 	for value := range r.input.Values() {
 		if !value.IsObject() {
 			return edits, nil
@@ -294,12 +306,24 @@ func (r responseRequest) rectify(c *gin.Context, info *relaycommon.RelayInfo, pa
 		if item.decode(len(items), &target, thinking) {
 			changed = true
 		}
-		if item.kind == "function_call" || item.kind == "custom_tool_call" {
+		switch item.kind {
+		case "function_call":
 			hasTools = true
+			if strings.HasPrefix(item.callID, "tool-call-") {
+				numberedCalls++
+			}
+		case "custom_tool_call":
+			hasTools = true
+		case "item_reference":
+			r.stateful = true
+		default:
+			if (item.user || item.emptyAssistant || item.assistantText) && len(items) > 0 && items[len(items)-1].kind == "function_call" {
+				interrupted = true
+			}
 		}
 		items = append(items, item)
 	}
-	if target.enabled && target.text.Exists() {
+	if target.enabled && target.text.Exists() && stats.match(model.RectifyJSONPrompt) {
 		text := target.text.Str + jsonInstruction
 		if target.item == -1 {
 			edits.instructions, err = common.Marshal(text)
@@ -313,11 +337,15 @@ func (r responseRequest) rectify(c *gin.Context, info *relaycommon.RelayInfo, pa
 		}
 	}
 	var moved, removed bool
-	if repair && hasTools {
-		moved, removed = rectifyInterruptedTools(items)
+	if repair && interrupted {
+		moved, removed = rectifyInterruptedTools(items, &stats, r.stateful)
 		if removed {
 			items = slices.DeleteFunc(items, func(m responseMessage) bool { return m.raw == "" })
 		}
+	}
+	if repair && numberedCalls > 1 && !r.stateful && stats.policy[model.RectifyRepeatedCallID] != model.RectificationOff &&
+		rectifyRepeatedCallIDs(items, &stats) {
+		changed = true
 	}
 	if thinking {
 		if !hasTools {
@@ -346,18 +374,6 @@ func (r responseRequest) rectify(c *gin.Context, info *relaycommon.RelayInfo, pa
 		data = append(data, item.raw...)
 	}
 	edits.input = append(data, r.input.Raw[prev:]...)
-	if c != nil && (moved || removed) {
-		for _, rule := range []struct {
-			name    string
-			applied bool
-		}{
-			{"deepseek_empty_tool_separator", removed}, {"deepseek_tool_output_order", moved},
-		} {
-			if rule.applied {
-				service.RequestPolicy(c).AddEvent(service.PolicyEvent{ChannelID: info.ChannelId, Rule: rule.name, Decision: service.PolicyDecision{Action: "rectify", Reason: rule.name, Source: "deepseek_rectifier_v1"}})
-			}
-		}
-	}
 	return edits, nil
 }
 
@@ -368,6 +384,7 @@ func (m *responseMessage) decode(index int, target *jsonPromptTarget, thinking b
 	var content ojson.Result
 	seen := make(map[string]bool)
 	onlyMessageFields := true
+	var named, arguments, completed bool
 	for key, v := range ojson.Parse(fields).All() {
 		if seen[key.Str] {
 			m.duplicate = true
@@ -389,6 +406,12 @@ func (m *responseMessage) decode(index int, target *jsonPromptTarget, thinking b
 			switch key.Str {
 			case "call_id":
 				m.callID = v.Str
+			case "name":
+				named = v.Type == ojson.String && strings.TrimSpace(v.Str) != ""
+			case "arguments":
+				arguments = v.Type == ojson.String
+			case "status":
+				completed = v.Str == "completed"
 			case "output":
 				m.hasOutput = v.Type == ojson.String || v.IsArray()
 			}
@@ -405,21 +428,35 @@ func (m *responseMessage) decode(index int, target *jsonPromptTarget, thinking b
 		return m.fillReasoning(content)
 	}
 	if seen["type"] && m.kind != "message" {
+		// Limit new ordering and ID changes to complete, unreferenced
+		// calls. Unknown members may carry provider-specific state.
+		fields := len(seen)
+		if completed {
+			fields--
+		}
+		m.plainTool = m.callID != "" && ((m.kind == "function_call" && named && arguments && fields == 4) ||
+			(m.kind == "function_call_output" && m.hasOutput && fields == 3))
 		return false
 	}
 	m.user = m.role == "user" && (content.Type == ojson.String || content.IsArray())
 	if m.role == "assistant" && onlyMessageFields {
 		m.emptyAssistant = content.Type == ojson.String && content.Str == ""
 		if content.IsArray() {
+			parts := 0
 			m.emptyAssistant = true
 			for part := range content.Values() {
+				parts++
+				if parts > 1 && !m.emptyAssistant {
+					m.assistantText = false
+					break
+				}
 				if !rectificationObject(part.Raw, "type", "text") || part.Get("type").Str != "output_text" {
 					m.emptyAssistant = false
 					break
 				}
 				if text := part.Get("text"); text.Type != ojson.String || text.Str != "" {
 					m.emptyAssistant = false
-					break
+					m.assistantText = parts == 1 && m.kind == "message" && len(seen) == 3 && text.Type == ojson.String && strings.TrimSpace(text.Str) != ""
 				}
 			}
 		}
@@ -514,9 +551,34 @@ func (m *responseMessage) fillReasoning(content ojson.Result) bool {
 	return true
 }
 
-// A user interruption can precede the result of the canceled tool. Never
-// infer an absent result or cross another role, reasoning or parallel calls.
-func rectifyInterruptedTools(items []responseMessage) (moved, removed bool) {
+// Pair a complete group in linear time without assuming output order.
+// A missing, additional or ambiguous result invalidates the entire group.
+func toolOutputIndexes(calls, outputs []responseMessage) map[string]int {
+	if len(calls) == 0 || len(calls) != len(outputs) {
+		return nil
+	}
+	positions := make(map[string]int, len(calls))
+	for _, call := range calls {
+		if !call.plainTool || strings.TrimSpace(call.callID) == "" || positions[call.callID] == -1 {
+			return nil
+		}
+		positions[call.callID] = -1
+	}
+	for i, output := range outputs {
+		if !output.plainTool || positions[output.callID] != -1 {
+			return nil
+		}
+		positions[output.callID] = i
+	}
+	return positions
+}
+
+func rectifyInterruptedTools(items []responseMessage, stats *rectificationPass, stateful bool) (moved, removed bool) {
+	// Keep the wider, ID-checked assistant case separate from the older
+	// single-call rules for user interruptions and empty assistant items.
+	if !stateful && stats.policy[model.RectifyAssistantOrder] != model.RectificationOff {
+		moved = rectifyAssistantComments(items, stats)
+	}
 	type pair struct {
 		id            string
 		start, output int
@@ -549,7 +611,7 @@ func rectifyInterruptedTools(items []responseMessage) (moved, removed bool) {
 		pairs = append(pairs, pair{call.callID, first, last, empty})
 	}
 	if len(pairs) == 0 {
-		return false, false
+		return moved, false
 	}
 	uses := make(map[string]int, len(pairs))
 	for _, p := range pairs {
@@ -557,7 +619,7 @@ func rectifyInterruptedTools(items []responseMessage) (moved, removed bool) {
 	}
 	for i := range items {
 		if items[i].duplicateID {
-			return false, false
+			return moved, false
 		}
 		if id := items[i].callID; id != "" {
 			if _, found := uses[id]; found {
@@ -570,15 +632,140 @@ func rectifyInterruptedTools(items []responseMessage) (moved, removed bool) {
 			continue
 		}
 		if p.empty {
+			if !stats.match(model.RectifyEmptySeparator) {
+				continue
+			}
 			items[p.output].prefix = items[p.start].prefix
 			items[p.start] = responseMessage{}
 			removed = true
 		} else {
+			if !stats.match(model.RectifyOutputOrder) {
+				continue
+			}
 			moveReplayItem(items, p.output, p.start)
 			moved = true
 		}
 	}
 	return moved, removed
+}
+
+func rectifyAssistantComments(items []responseMessage, stats *rectificationPass) bool {
+	var uses map[string]int
+	changed := false
+	for mid := 1; mid+1 < len(items); mid++ {
+		if !items[mid].assistantText || items[mid-1].kind != "function_call" || items[mid+1].kind != "function_call_output" {
+			continue
+		}
+		first := mid - 1
+		for first > 0 && items[first-1].kind == "function_call" {
+			first--
+		}
+		end := mid + 1
+		for end < len(items) && items[end].kind == "function_call_output" {
+			end++
+		}
+		if (first > 0 && items[first-1].kind == "custom_tool_call") || (end < len(items) && items[end].kind == "custom_tool_call_output") {
+			continue
+		}
+		calls := items[first:mid]
+		if toolOutputIndexes(calls, items[mid+1:end]) == nil {
+			continue
+		}
+		if uses == nil {
+			uses = make(map[string]int)
+			for i := range items {
+				if items[i].duplicateID {
+					return false
+				}
+				if id := items[i].callID; id != "" {
+					uses[id]++
+				}
+			}
+		}
+		unique := true
+		for _, call := range calls {
+			if uses[call.callID] != 2 {
+				unique = false
+				break
+			}
+		}
+		if unique && stats.match(model.RectifyAssistantOrder) {
+			moveReplayItem(items, mid, first)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// Some clients number calls from zero on each turn. Only disambiguate a
+// number reused in two independently closed, stateless groups. Never guess
+// a mapping for overlaps, missing outputs, references or custom tools.
+func rectifyRepeatedCallIDs(items []responseMessage, stats *rectificationPass) bool {
+	uses := make(map[string]int)
+	repeated := false
+	for i := range items {
+		if items[i].duplicateID {
+			return false
+		}
+		if id := items[i].callID; strings.HasPrefix(id, "tool-call-") {
+			uses[id]++
+			if uses[id] == 4 {
+				repeated = true
+			}
+		}
+	}
+	if !repeated {
+		return false
+	}
+	seen := make(map[string]bool)
+	changed := false
+	for i := 0; i < len(items); {
+		if items[i].kind != "function_call" {
+			i++
+			continue
+		}
+		start := i
+		for i < len(items) && items[i].kind == "function_call" {
+			i++
+		}
+		mid := i
+		for i < len(items) && items[i].kind == "function_call_output" {
+			i++
+		}
+		if (start > 0 && items[start-1].kind == "custom_tool_call") || (i < len(items) && items[i].kind == "custom_tool_call_output") {
+			continue
+		}
+		outputs := toolOutputIndexes(items[start:mid], items[mid:i])
+		if outputs == nil {
+			continue
+		}
+		for idx := start; idx < mid; idx++ {
+			id := items[idx].callID
+			suffix, ok := strings.CutPrefix(id, "tool-call-")
+			if !ok || uses[id] != 4 {
+				continue
+			}
+			if _, err := strconv.ParseUint(suffix, 10, 32); err != nil {
+				continue
+			}
+			if !seen[id] {
+				seen[id] = true
+				continue
+			}
+			updated := id + "-replay-" + strconv.Itoa(idx)
+			if uses[updated] != 0 || !stats.match(model.RectifyRepeatedCallID) {
+				continue
+			}
+			out := mid + outputs[id]
+			for _, n := range []int{idx, out} {
+				key := ojson.Get(items[n].raw, "call_id")
+				items[n].raw = replaceJSONString(items[n].raw, key.Index, len(key.Raw), updated)
+				items[n].callID = updated
+			}
+			changed = true
+		}
+	}
+	return changed
 }
 
 // DeepSeek's stateless Responses API requires plaintext reasoning before an

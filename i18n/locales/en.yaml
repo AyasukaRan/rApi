@@ -4,6 +4,7 @@
 file.reference_limit: "At most {{.Max}} file references are allowed"
 relay.deepseek_stream_interrupted: "The upstream stream ended before the response completed."
 relay.deepseek_image_unsupported: "This DeepSeek channel does not support image generation or editing."
+relay.deepseek_transcription_unsupported: "This DeepSeek channel does not support audio transcription or translation."
 file.invalid_document: "Provide PDF or DOCX attachments with matching file names and content. Use at most 20 documents totaling up to 100 MiB."
 file.document_unavailable: "Document processing is temporarily unavailable."
 file.document_account: "Files in one request must belong to the same upstream account."

@@ -73,6 +73,31 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			})
 			require.NoError(t, db.AutoMigrate(&Option{}))
 			require.NoError(t, db.AutoMigrate(&Option{}))
+			t.Run("rectification activity from log database", func(t *testing.T) {
+				previousLog, logType := LOG_DB, common.LogDatabaseType()
+				LOG_DB = db
+				common.SetLogDatabaseType(common.DatabaseType(dialect))
+				t.Cleanup(func() {
+					LOG_DB = previousLog
+					common.SetLogDatabaseType(logType)
+					require.NoError(t, db.Migrator().DropTable(&Log{}))
+				})
+				require.NoError(t, db.AutoMigrate(&Log{}))
+				const event = `{"decision":{"source":"deepseek_rectifier_v1","action":"rectify"},"rule":"deepseek_chat_tool_order"}`
+				now := common.GetTimestamp()
+				require.NoError(t, db.Create(&[]Log{
+					{CreatedAt: now - 7, Type: LogTypeConsume, Other: `{"admin_info":{"request_policy":[{"rectification":{"duration_us":420}},` + event + `,` + event + `]}}`},
+					{CreatedAt: now - 1, Type: LogTypeError, Other: `{"admin_info":{"request_policy":[{"rectification":{"duration_us":760}}]}}`},
+					{CreatedAt: now - 2, Type: LogTypeManage, Other: `{"admin_info":{"request_policy":[` + event + `]}}`},
+				}).Error)
+				report, err := RecentRectificationActivity(t.Context())
+				require.NoError(t, err)
+				assert.Equal(t, 2, report.Scanned)
+				assert.Equal(t, 1, report.Matched)
+				require.NotNil(t, report.P95US)
+				assert.Equal(t, int64(760), *report.P95US)
+				assert.Equal(t, RectificationCounts{Applied: 1, LastAt: now - 7}, report.Rules["deepseek_chat_tool_order"])
+			})
 			var version string
 			query := "SELECT version()"
 			if dialect == "sqlite" {
@@ -89,6 +114,21 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			}).Error)
 			require.NoError(t, LoadOptionsFromDatabase())
 			require.NoError(t, LoadOptionsFromDatabase())
+			const order = "rectification.deepseek_assistant_tool_order"
+			assert.Equal(t, "apply", CurrentRequestPolicy().Options[order])
+			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{order: "observe"}))
+			first := CurrentRequestPolicy()
+			require.NoError(t, LoadOptionsFromDatabase())
+			assert.Equal(t, "observe", CurrentRequestPolicy().Options[order])
+			require.Error(t, UpdateRequestPolicyOptions(map[string]string{order: "off", "rectification.unknown": "apply"}))
+			require.Error(t, UpdateRequestPolicyOptions(map[string]string{order: "unknown"}))
+			require.Error(t, UpdateOption("rectification.enabled", "yes"))
+			require.NoError(t, LoadOptionsFromDatabase())
+			assert.Equal(t, "observe", CurrentRequestPolicy().Options[order])
+			require.NoError(t, UpdateOptionsBulk(map[string]string{order: "off", "rectification.enabled": "false"}))
+			assert.Equal(t, "off", CurrentRequestPolicy().Options[order])
+			assert.Equal(t, "observe", first.Options[order], "published snapshot stays immutable for in-flight requests")
+			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{order: "apply", "rectification.enabled": "true"}))
 			assert.Equal(t, "true", CurrentRequestPolicy().Options["monitor_setting.auto_update_balance_enabled"])
 			assert.Equal(t, "12.5", CurrentRequestPolicy().Options[operation_setting.AutoUpdateBalanceMinutesOptionKey])
 			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{

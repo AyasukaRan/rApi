@@ -28,6 +28,12 @@ export function PolicyDecisionRecord(props: {
                 : 'font-medium'
             }
           >
+            {event.decision.action === 'observe' && (
+              <span className='text-muted-foreground'>{t('Observed')} · </span>
+            )}
+            {event.decision.action === 'rectify' && (
+              <span className='text-muted-foreground'>{t('Applied')} · </span>
+            )}
             {policyLabel(t, event.decision.reason)}
             {event.channel_id
               ? ` · ${props.channelNames?.[event.channel_id] ?? `#${event.channel_id}`}`

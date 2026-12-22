@@ -18,6 +18,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/channel/deepseek"
@@ -42,11 +43,18 @@ func TestDeepSeekOutputBudgetRecovery(t *testing.T) {
 	service.InitHttpClient()
 	const excess = "This model's maximum context length is 1048576 tokens. However, you requested 1129858 tokens (873858 in the messages, 256000 in the completion). Please reduce the length of the messages or completion."
 	const limit = "Invalid max_tokens value, the valid range of max_tokens is [1, 393216]"
+	const providerID = "01234567-1234-4321-9876-123456abcdef"
 	for _, tc := range []struct {
-		name, message, budget, expected string
-		billed, passthrough             bool
+		name, message, budget, expected, mode string
+		billed, passthrough                   bool
 	}{
 		{name: "remaining context", message: excess, budget: "256000", expected: "174718"},
+		{name: "provider appends a request ID", message: excess + " (request_id: " + providerID + ")", budget: "256000", expected: "174718"},
+		{name: "observe without retry", message: excess, budget: "256000", mode: "observe"},
+		{name: "disabled without retry", message: excess, budget: "256000", mode: "off"},
+		{name: "unrecognized advice is not ignored", message: excess + " (request_id: " + providerID + ") retry later", budget: "256000"},
+		{name: "invalid diagnostic suffix", message: excess + " (request_id: " + providerID + " extra)", budget: "256000"},
+		{name: "suffix cannot override paid response", message: excess + " (request_id: " + providerID + ")", billed: true, budget: "256000"},
 		{name: "provider upper bound", message: limit, budget: "999999", expected: "393216"},
 		{name: "input alone too long", message: strings.NewReplacer("1129858", "1457610", "873858", "1201610").Replace(excess), budget: "256000"},
 		{name: "inconsistent request", message: excess, budget: "250000"},
@@ -73,6 +81,12 @@ func TestDeepSeekOutputBudgetRecovery(t *testing.T) {
 			}))
 			defer upstream.Close()
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Set(common.RequestIdKey, "test-gateway-id")
+			if tc.mode != "" {
+				policy, err := model.BuildRequestPolicy(map[string]string{"rectification.deepseek_reduce_output_limit": tc.mode})
+				require.NoError(t, err)
+				service.RequestPolicy(c).Rectification = policy.Rectification
+			}
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 			c.Request.Header.Set("Content-Type", "application/json")
 			info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeChatCompletions, RelayFormat: types.RelayFormatOpenAI,
@@ -84,7 +98,16 @@ func TestDeepSeekOutputBudgetRecovery(t *testing.T) {
 			defer response.Body.Close()
 			data, err := io.ReadAll(response.Body)
 			require.NoError(t, err)
-			assert.JSONEq(t, errorBody, string(data))
+			expectedError := strings.Replace(errorBody, providerID, "test-gateway-id", 1)
+			events := service.RequestPolicy(c).Events()
+			if tc.mode == "observe" {
+				require.Len(t, events, 1)
+				assert.Equal(t, "observe", events[0].Decision.Action)
+				assert.Equal(t, "deepseek_reduce_output_limit", events[0].Rule)
+			} else if tc.expected == "" {
+				assert.Empty(t, events)
+			}
+			assert.JSONEq(t, expectedError, string(data))
 			require.NotEmpty(t, seen)
 			assert.Equal(t, body, <-seen)
 			if tc.expected != "" {
@@ -112,8 +135,11 @@ func TestDeepSeekUnsupportedImageFallback(t *testing.T) {
 		outerRetry, redirect, chunked, providerBodyLimit bool
 		downloadLimit, bodyLimit                         int
 		wantRequests, wantDownloads                      int32
+		mode                                             string
 	}{
 		{name: "JSON same key recovery", status: 400, rejection: imageError, wantRequests: 2, wantDownloads: 1},
+		{name: "observation never fetches the URL", status: 400, rejection: imageError, wantRequests: 1, mode: "observe"},
+		{name: "disabled never fetches the URL", status: 400, rejection: imageError, wantRequests: 1, mode: "off"},
 		{name: "provider cannot download image", status: 400, rejection: `{"error":{"message":"Failed to download image from URL."}}`, wantRequests: 2, wantDownloads: 1},
 		{name: "SSE same key recovery", status: 400, rejection: imageError, stream: true, wantRequests: 2, wantDownloads: 1},
 		{name: "second rejection is final", status: 400, rejection: imageError, secondFailure: true, wantRequests: 2, wantDownloads: 1},
@@ -211,6 +237,11 @@ func TestDeepSeekUnsupportedImageFallback(t *testing.T) {
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 			c.Request.Header.Set("Content-Type", "application/json")
 			info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeChatCompletions, RelayFormat: types.RelayFormatOpenAI, IsStream: test.stream, DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek, ChannelBaseUrl: upstream.URL, ApiKey: "synthetic-key"}}
+			if test.mode != "" {
+				policy, err := model.BuildRequestPolicy(map[string]string{"rectification.deepseek_inline_image": test.mode})
+				require.NoError(t, err)
+				service.RequestPolicy(c).Rectification = policy.Rectification
+			}
 			storage, err := common.CreateBodyStorage([]byte(payload))
 			require.NoError(t, err)
 			defer storage.Close()
@@ -232,6 +263,14 @@ func TestDeepSeekUnsupportedImageFallback(t *testing.T) {
 			}
 			assert.Equal(t, test.wantRequests, requests.Load())
 			assert.Equal(t, test.wantDownloads, downloads.Load())
+			if test.mode == "observe" {
+				events := service.RequestPolicy(c).Events()
+				require.Len(t, events, 1)
+				assert.Equal(t, "observe", events[0].Decision.Action)
+				assert.Equal(t, "deepseek_inline_image", events[0].Rule)
+			} else if test.mode == "off" {
+				assert.Empty(t, service.RequestPolicy(c).Events())
+			}
 			assert.Equal(t, payload, string(<-received), "first request is unchanged")
 			assert.Empty(t, writer.Body.String(), "the first error must not be sent to the client")
 			if test.wantRequests >= 2 {

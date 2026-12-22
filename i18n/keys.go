@@ -26,6 +26,7 @@ const (
 	MsgFileReferenceLimit                      = "file.reference_limit"
 	MsgDeepSeekStreamInterrupted               = "relay.deepseek_stream_interrupted"
 	MsgDeepSeekImageUnsupported                = "relay.deepseek_image_unsupported"
+	MsgDeepSeekTranscriptionUnsupported        = "relay.deepseek_transcription_unsupported"
 	MsgDocumentInvalid                         = "file.invalid_document"
 	MsgDocumentUnavailable                     = "file.document_unavailable"
 	MsgDocumentAccount                         = "file.document_account"

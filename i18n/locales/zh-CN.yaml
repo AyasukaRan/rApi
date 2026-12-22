@@ -5,6 +5,7 @@
 file.reference_limit: "最多允许引用 {{.Max}} 个文件"
 relay.deepseek_stream_interrupted: "上游在响应完成前中断了数据流。"
 relay.deepseek_image_unsupported: "此 DeepSeek 渠道不支持图片生成或编辑。"
+relay.deepseek_transcription_unsupported: "此 DeepSeek 渠道不支持音频转写或翻译。"
 file.invalid_document: "请上传文件名和内容一致的 PDF 或 DOCX，最多 20 份，合计不超过 100 MiB。"
 file.document_unavailable: "文档处理暂时不可用。"
 file.document_account: "同一请求的文件必须属于同一上游账号。"

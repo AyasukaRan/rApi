@@ -36,6 +36,7 @@ import {
   User,
   Users,
   Wallet,
+  WandSparkles,
   Workflow,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -189,6 +190,12 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Request processing'),
             url: '/request-processing',
             icon: Workflow,
+            requiredRole: ROLE.SUPER_ADMIN,
+          },
+          {
+            title: t('Request rectification'),
+            url: '/request-rectification',
+            icon: WandSparkles,
             requiredRole: ROLE.SUPER_ADMIN,
           },
           {

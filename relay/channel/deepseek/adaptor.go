@@ -12,6 +12,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
+	channeltype "github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
@@ -22,7 +23,6 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
-	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/gin-gonic/gin"
@@ -471,24 +471,24 @@ func deepSeekRunEffort(thinkingType string, effort string) string {
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
 	response, err := channel.DoApiRequest(a, c, info, requestBody)
-	if err == nil && response != nil && response.StatusCode == http.StatusBadRequest &&
+	if err == nil && response != nil && response.StatusCode == http.StatusBadRequest && info.GetChannelType() == channeltype.ChannelTypeDeepSeek &&
 		info.RelayMode == constant.RelayModeChatCompletions && info.GetFinalRequestRelayFormat() == types.RelayFormatOpenAI &&
 		!info.ChannelSetting.PassThroughBodyEnabled && !model_setting.GetGlobalSettings().PassThroughRequestEnabled &&
 		!c.GetBool("deepseek_image_base64_retried") && !c.GetBool("deepseek_output_limit_retried") {
-		if body := retryRejectedChatBody(c, response); body != nil {
+		pass := newRectificationPass(c, "rejection")
+		if body := retryRejectedChatBody(c, response, &pass); body != nil {
 			_ = response.Body.Close()
 			if apiErr := requestplugin.Egress(c, info, body); apiErr != nil {
 				return nil, apiErr
 			}
-			rule := "deepseek_reduce_output_limit"
 			if !c.GetBool("deepseek_output_limit_retried") {
 				c.Set("deepseek_image_base64_retried", true)
-				rule = "deepseek_inline_image"
 			}
-			service.RequestPolicy(c).AddEvent(service.PolicyEvent{ChannelID: info.ChannelId, Rule: rule,
-				Decision: service.PolicyDecision{Action: "rectify", Reason: rule, Source: "deepseek_rectifier_v1"}})
+			pass.recordRules(c, info.ChannelId, true)
 			// Stay inside this attempt: same key, both exchanges traced, one settlement.
 			response, err = channel.DoApiRequest(a, c, info, bytes.NewReader(body), c.Request.Context())
+		} else {
+			pass.recordRules(c, info.ChannelId, false)
 		}
 		if err == nil && c.Request.Context().Err() != nil {
 			if response != nil && response.Body != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -29,7 +30,10 @@ var (
 
 // Retry only an explicit, unbilled validation rejection. Keep the exact
 // response available to the caller if no lossless correction is possible.
-func retryRejectedChatBody(c *gin.Context, response *http.Response) []byte {
+func retryRejectedChatBody(c *gin.Context, response *http.Response, pass *rectificationPass) []byte {
+	if pass.policy[model.RectifyOutputBudget] == model.RectificationOff && pass.policy[model.RectifyInlineImage] == model.RectificationOff {
+		return nil
+	}
 	if response == nil || response.StatusCode != http.StatusBadRequest || response.Body == nil ||
 		response.Request == nil || response.Request.GetBody == nil || c.Request.Context().Err() != nil {
 		return nil
@@ -56,10 +60,21 @@ func retryRejectedChatBody(c *gin.Context, response *http.Response) []byte {
 	if common.Unmarshal(errorBody, &rejection) != nil || gjson.GetBytes(errorBody, "usage").Exists() {
 		return nil
 	}
-	message := strings.ToLower(strings.TrimSpace(rejection.Error.Message))
+	message := strings.TrimSpace(rejection.Error.Message)
+	// Response privacy has already replaced the provider's request ID.
+	// Accept that single diagnostic suffix without relaxing the error grammar.
+	if id := c.GetString(common.RequestIdKey); id != "" {
+		message = strings.TrimSuffix(message, " (request_id: "+id+")")
+	}
+	message = strings.ToLower(message)
 	contextMatch, limitMatch := contextLimit.FindStringSubmatch(message), outputLimit.FindStringSubmatch(message)
-	if contextMatch == nil && limitMatch == nil && !strings.Contains(message, "you have uploaded an unsupported image") &&
-		!strings.Contains(message, "failed to download image from ") {
+	budgetError := contextMatch != nil || limitMatch != nil
+	if budgetError {
+		if pass.policy[model.RectifyOutputBudget] == model.RectificationOff {
+			return nil
+		}
+	} else if pass.policy[model.RectifyInlineImage] == model.RectificationOff ||
+		(!strings.Contains(message, "you have uploaded an unsupported image") && !strings.Contains(message, "failed to download image from ")) {
 		return nil
 	}
 
@@ -74,7 +89,7 @@ func retryRejectedChatBody(c *gin.Context, response *http.Response) []byte {
 	if err != nil || int64(len(body)) > maxBodyBytes || !gjson.ValidBytes(body) {
 		return nil
 	}
-	if contextMatch != nil || limitMatch != nil {
+	if budgetError {
 		root := gjson.ParseBytes(body)
 		if !rectificationObject(root.Raw) || root.Get("max_completion_tokens").Exists() || root.Get("max_output_tokens").Exists() {
 			return nil
@@ -111,6 +126,9 @@ func retryRejectedChatBody(c *gin.Context, response *http.Response) []byte {
 			if err != nil || m > available {
 				return nil
 			}
+		}
+		if !pass.match(model.RectifyOutputBudget) {
+			return nil
 		}
 		corrected, err := sjson.SetBytes(body, "max_tokens", available)
 		if err != nil || c.Request.Context().Err() != nil {
@@ -151,6 +169,9 @@ func retryRejectedChatBody(c *gin.Context, response *http.Response) []byte {
 		parsed, err := url.Parse(imageURL)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 			continue
+		}
+		if !pass.match(model.RectifyInlineImage) {
+			return nil
 		}
 		replacement, exists := converted[imageURL]
 		if !exists {

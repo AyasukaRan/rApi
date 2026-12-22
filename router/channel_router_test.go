@@ -97,6 +97,8 @@ func TestSatelliteDoesNotExposePrimaryManagementOrLogin(t *testing.T) {
 		{http.MethodPost, "/api/setup"}, {http.MethodPost, "/api/user/login"},
 		{http.MethodPost, "/api/user/register"}, {http.MethodPut, "/api/user/self"},
 		{http.MethodPut, "/api/channel/"}, {http.MethodGet, "/api/option/"},
+		{http.MethodGet, "/api/option/request_policy/rectification_activity"},
+		{http.MethodPatch, "/api/option/request_policy"},
 		{http.MethodPost, "/api/stripe/webhook"},
 	} {
 		result := httptest.NewRecorder()

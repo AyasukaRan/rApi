@@ -28,6 +28,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDeepSeekUnsupportedAudioEndpoints(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	for _, tc := range []struct {
+		path string
+		mode int
+	}{
+		{"/v1/audio/transcriptions", relayconstant.RelayModeAudioTranscription},
+		{"/v1/audio/translations", relayconstant.RelayModeAudioTranslation},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, nil)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeDeepSeek)
+			info := &relaycommon.RelayInfo{Request: &dto.AudioRequest{Model: "deepseek-flash"}, OriginModelName: "deepseek-flash", RelayMode: tc.mode}
+			apiErr := AudioHelper(c, info)
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+			assert.True(t, types.IsSkipRetryError(apiErr))
+			assert.True(t, service.IsRequestParameterError(apiErr))
+		})
+	}
+}
+
 func TestDeepSeekUnsupportedImageEndpoint(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())

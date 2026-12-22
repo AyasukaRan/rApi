@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel/deepseek"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -627,6 +628,226 @@ func TestDeepSeekRectificationInterruptedTool(t *testing.T) {
 	}
 }
 
+func TestDeepSeekAssistantBetweenCallsAndOutputs(t *testing.T) {
+	const first = `{"type":"function_call","name":"a","arguments":"{}","call_id":"a"}`
+	const second = `{"type":"function_call","name":"b","arguments":"{}","call_id":"b"}`
+	const comment = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking both."}]}`
+	const one = `{"type":"function_call_output","call_id":"a","output":"first"}`
+	const two = `{"type":"function_call_output","call_id":"b","output":"second"}`
+	const pair = first + "," + comment + "," + one
+	const parallel = first + "," + second + "," + comment + "," + two + "," + one
+	for _, tc := range []struct{ name, input, want string }{
+		{"interrupted", pair, comment + "," + first + "," + one},
+		{"parallel results in reverse order", parallel, comment + "," + first + "," + second + "," + two + "," + one},
+		{"missing result", first + "," + second + "," + comment + "," + one, ""},
+		{"duplicate call", first + "," + pair, ""},
+		{"out of scope result", first + "," + comment + "," + two, ""},
+		{"extra result", pair + "," + two, ""},
+		{"reasoning boundary", first + `,{"type":"reasoning"},` + comment + "," + one, ""},
+		{"incomplete call", strings.Replace(pair, `"name":"a",`, `"status":"in_progress",`, 1), ""},
+		{"unknown call field", strings.Replace(pair, `"name":"a"`, `"name":"a","state":"opaque"`, 1), ""},
+		{"unknown output field", strings.Replace(pair, `"output":"first"`, `"output":"first","encrypted_content":"opaque"`, 1), ""},
+		{"protected message", strings.Replace(pair, `"text":`, `"annotations":[],"text":`, 1), ""},
+		{"identified message", strings.Replace(pair, `"role":`, `"id":"persistent","role":`, 1), ""},
+		{"duplicate nested key", strings.Replace(pair, `"text":`, `"text":"lost","text":`, 1), ""},
+		{"invalid result", strings.Replace(pair, `"first"`, `null`, 1), ""},
+		{"stateful", pair, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := `{"model":"deepseek-flash","reasoning":{"effort":"none"},"opaque":9007199254740993,"input":[`
+			if tc.name == "stateful" {
+				prefix = `{"previous_response_id":"x",` + prefix[1:]
+			}
+			body := []byte(prefix + tc.input + "]}")
+			before := bytes.Clone(body)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek, ChannelId: 2}}
+			a := &deepseek.Adaptor{}
+			out, err := a.FinalizeResponsesRequest(c, info, body)
+			require.NoError(t, err)
+			want := tc.want
+			if want == "" {
+				want = tc.input
+				assert.Empty(t, service.RequestPolicy(c).Events())
+			} else {
+				events := service.RequestPolicy(c).Events()
+				require.Len(t, events, 1)
+				assert.Equal(t, "deepseek_assistant_tool_order", events[0].Rule)
+			}
+			assert.Equal(t, prefix+want+"]}", string(out))
+			assert.Equal(t, before, body)
+			obj := dto.OpenAIResponsesRequest{}
+			require.NoError(t, common.Unmarshal(body, &obj))
+			original := bytes.Clone(obj.Input)
+			fixed, err := a.FinalizeResponsesObject(nil, info, obj)
+			require.NoError(t, err)
+			assert.Equal(t, "["+want+"]", string(fixed.Input))
+			assert.Equal(t, string(original), string(obj.Input))
+			again, err := a.FinalizeResponsesRequest(nil, info, out)
+			require.NoError(t, err)
+			assert.Equal(t, out, again)
+		})
+	}
+}
+
+func TestDeepSeekChatToolResultAfterUser(t *testing.T) {
+	const call = `{"role":"assistant","content":null,"tool_calls":[{"id":"lookup_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}`
+	const user = `{"role":"user","content":[{"type":"text","text":"Continue"}]}`
+	const image = `{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/synthetic.png","detail":"auto"}}]}`
+	const output = `{"role":"tool","content":"original","tool_call_id":"lookup_1"}`
+	const prefix = `{"messages":[`
+	const interrupted = call + "," + user + "," + output
+	for _, tc := range []struct{ name, turns, want string }{
+		{"complete pair", interrupted, call + "," + output + "," + user},
+		{"intervening image is preserved", call + "," + image + "," + output, call + "," + output + "," + image},
+		{"no output", call + "," + user, ""},
+		{"non-function call", strings.Replace(interrupted, `"type":"function"`, `"type":"custom"`, 1), ""},
+		{"missing function", strings.Replace(interrupted, `"function":{"name":"lookup","arguments":"{}"}`, `"function":null`, 1), ""},
+		{"duplicate call key", strings.Replace(interrupted, `"id":"lookup_1"`, `"id":"lookup_1","id":"lookup_1"`, 1), ""},
+		{"mismatch", call + "," + user + "," + strings.Replace(output, "lookup_1", "other", 1), ""},
+		{"duplicate ID", interrupted + "," + call + "," + output, ""},
+		{"system", strings.Replace(interrupted, `"user"`, `"system"`, 1), ""},
+		{"parallel", strings.Replace(interrupted, `"tool_calls":[`, `"tool_calls":[{"id":"other"},`, 1), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}}
+			in := []byte(prefix + tc.turns + "]}")
+			want := tc.want
+			if want == "" {
+				want = tc.turns
+			}
+			got := deepseek.RectifyRequest(nil, info, in, types.RelayFormatOpenAI)
+			assert.Equal(t, prefix+want+"]}", string(got))
+			var req dto.GeneralOpenAIRequest
+			require.NoError(t, common.Unmarshal(in, &req))
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			require.True(t, deepseek.RectifyChatMessages(c, info, &req))
+			wire, err := common.Marshal(req.Messages)
+			require.NoError(t, err)
+			assert.JSONEq(t, "["+want+"]", string(wire))
+			if tc.want != "" {
+				events := service.RequestPolicy(c).Events()
+				require.Len(t, events, 1)
+				assert.Equal(t, "deepseek_chat_tool_order", events[0].Rule)
+			} else {
+				assert.Empty(t, service.RequestPolicy(c).Events())
+			}
+		})
+	}
+}
+
+func TestDeepSeekRectificationModes(t *testing.T) {
+	const request = `{"input":[{"type":"function_call","call_id":"a","name":"lookup","arguments":"{}"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"one"}]},{"type":"function_call_output","call_id":"a","output":"answer"}]}`
+	for _, tc := range []struct{ name, mode, enabled, action string }{
+		{"disabled", "off", "true", ""}, {"observe", "observe", "true", "observe"}, {"enabled", "apply", "true", "rectify"}, {"all disabled", "apply", "false", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}}
+			p, err := model.BuildRequestPolicy(map[string]string{"rectification.enabled": tc.enabled, "rectification.deepseek_assistant_tool_order": tc.mode})
+			require.NoError(t, err)
+			service.RequestPolicy(c).Rectification = p.Rectification
+			out := deepseek.RectifyRequest(c, info, []byte(request), types.RelayFormatOpenAIResponses)
+			if tc.action == "rectify" {
+				assert.Equal(t, "message", gjson.GetBytes(out, "input.0.type").Str)
+			} else {
+				assert.Equal(t, request, string(out))
+			}
+			events := service.RequestPolicy(c).Events()
+			if tc.action == "" {
+				assert.Empty(t, events)
+				return
+			}
+			require.Len(t, events, 1)
+			assert.Equal(t, tc.action, events[0].Decision.Action)
+			assert.Equal(t, "deepseek_assistant_tool_order", events[0].Rule)
+		})
+	}
+}
+
+func TestDeepSeekRectificationIsolatedModes(t *testing.T) {
+	policy, err := model.BuildRequestPolicy(map[string]string{
+		"rectification.deepseek_string_content":       "observe",
+		"rectification.deepseek_empty_assistant_text": "off",
+	})
+	require.NoError(t, err)
+	const sample = `{"messages":[{"role":"user","content":["fragment"]},{"role":"assistant","content":[{"type":"text"}]}]}`
+	for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatClaude} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		service.RequestPolicy(c).Rectification = policy.Rectification
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}}
+		result := deepseek.RectifyRequest(c, info, []byte(sample), format)
+		assert.Equal(t, sample, string(result))
+		events := service.RequestPolicy(c).Events()
+		require.Len(t, events, 1)
+		assert.Equal(t, "deepseek_string_content", events[0].Rule)
+		assert.Equal(t, "observe", events[0].Decision.Action)
+	}
+	// Independent JSON instructions must not implicitly repair a fragment
+	// that is in observation mode, or claim a change that never happened.
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	service.RequestPolicy(c).Rectification = policy.Rectification
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}}
+	req := dto.GeneralOpenAIRequest{Messages: []dto.Message{{Role: "user", Content: []any{"fragment"}}}, ResponseFormat: &dto.ResponseFormat{Type: "json_object"}}
+	require.True(t, deepseek.RectifyChatMessages(c, info, &req))
+	assert.Equal(t, []any{"fragment"}, req.Messages[0].Content)
+	events := service.RequestPolicy(c).Events()
+	require.Len(t, events, 1)
+	assert.Equal(t, "observe", events[0].Decision.Action)
+}
+
+func TestDeepSeekRepeatedToolIDsRequireClosedGroups(t *testing.T) {
+	const first = `{"type":"function_call","call_id":"tool-call-0","name":"first","arguments":"{}"},{"type":"function_call_output","call_id":"tool-call-0","output":"one"}`
+	const again = `{"type":"function_call","call_id":"tool-call-0","name":"second","arguments":"{}"},{"type":"function_call_output","call_id":"tool-call-0","output":"two"}`
+	const history = first + `,{"type":"message","role":"user","content":"again"},` + again
+	for _, tc := range []struct{ name, history, other, mode, action string }{
+		{"default observes", history, "", "", "observe"},
+		{"opt in", history, "", "apply", "rectify"},
+		{"disabled", history, "", "off", ""},
+		{"server conversation", history, `"previous_response_id":"previous",`, "apply", ""},
+		{"stored response", history, `"store":true,`, "apply", ""},
+		{"item reference", history + `,{"type":"item_reference","id":"opaque"}`, "", "apply", ""},
+		{"mixed tool group", strings.Replace(history, `"name":"second"`, `"name":"second","namespace":"protected"`, 1), "", "apply", ""},
+		{"conflicting generated ID", history + `,{"type":"function_call","call_id":"tool-call-0-replay-3"}`, "", "apply", ""},
+		{"pending duplicate", history + `,{"type":"function_call","call_id":"tool-call-0"}`, "", "apply", ""},
+		{"parallel duplicate", strings.Split(first, `},{"type"`)[0] + `},` + first, "", "apply", ""},
+		{"identified", strings.Replace(history, `"name":"second"`, `"name":"second","id":"persistent"`, 1), "", "apply", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := map[string]string{}
+			if tc.mode != "" {
+				options["rectification.deepseek_repeated_call_id"] = tc.mode
+			}
+			p, err := model.BuildRequestPolicy(options)
+			require.NoError(t, err)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			service.RequestPolicy(c).Rectification = p.Rectification
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}}
+			body := []byte(`{` + tc.other + `"input":[` + tc.history + `]}`)
+			out := deepseek.RectifyRequest(c, info, body, types.RelayFormatOpenAIResponses)
+			if tc.action == "rectify" {
+				key := gjson.GetBytes(out, "input.3.call_id").Str
+				require.NotEmpty(t, key)
+				assert.NotEqual(t, "tool-call-0", key)
+				assert.Equal(t, key, gjson.GetBytes(out, "input.4.call_id").Str)
+				assert.Equal(t, "two", gjson.GetBytes(out, "input.4.output").Str)
+				assert.Equal(t, "tool-call-0", gjson.GetBytes(out, "input.0.call_id").Str)
+				assert.Equal(t, out, deepseek.RectifyRequest(c, info, out, types.RelayFormatOpenAIResponses))
+			} else {
+				assert.Equal(t, body, out)
+			}
+			events := service.RequestPolicy(c).Events()
+			if tc.action == "" {
+				assert.Empty(t, events)
+				return
+			}
+			require.Len(t, events, 1)
+			assert.Equal(t, tc.action, events[0].Decision.Action)
+			assert.Equal(t, "deepseek_repeated_call_id", events[0].Rule)
+		})
+	}
+}
+
 func TestDeepSeekRectificationLargeChatWire(t *testing.T) {
 	const prefix = `{"messages":[{"role":"tool","content":"`
 	const suffix = `"},{"role":"user","content":["continue"]}],"metadata":{"request":9007199254740993}}`
@@ -849,10 +1070,11 @@ func TestDeepSeekResponseObjectsPreserveAttemptAndBillingInput(t *testing.T) {
 	for _, k := range []string{"temperature", "max_output_tokens", "stream", "parallel_tool_calls"} {
 		assert.Equal(t, gjson.Get(original, k).Raw, gjson.GetBytes(wire, k).Raw, k)
 	}
-	require.Len(t, policy.Events(), 2)
+	require.Len(t, policy.Events(), 3)
 	require.NotNil(t, policy.Events()[0].Rectification)
 	assert.Equal(t, "responses_messages", policy.Events()[0].Rectification.Path)
 	assert.Equal(t, "deepseek_tool_output_order", policy.Events()[1].Rule)
+	assert.Equal(t, "deepseek_json_prompt", policy.Events()[2].Rule)
 	assert.Equal(t, gjson.Get(original, "input").Raw, string(req.Input))
 	assert.Equal(t, "High", req.Reasoning.Effort)
 	assert.Equal(t, before, req.GetTokenCountMeta())

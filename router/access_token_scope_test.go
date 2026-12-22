@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,8 +15,12 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel/deepseek"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -181,6 +186,134 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
 		})
 	}
+}
+
+func TestRectificationActivityIsRootOnlyAndAggregated(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.Log{}))
+	t.Setenv("SATELLITE_ROLE", "primary")
+	const hit = `{"rule":"deepseek_assistant_tool_order","decision":{"source":"deepseek_rectifier_v1","action":"rectify"}}`
+	const observed = `{"rule":"deepseek_repeated_call_id","decision":{"source":"deepseek_rectifier_v1","action":"observe"}}`
+	const unknown = `{"rule":"sensitive-untrusted","decision":{"source":"deepseek_rectifier_v1","action":"rectify"}}`
+	now := common.GetTimestamp()
+	require.NoError(t, model.LOG_DB.Create(&[]model.Log{
+		{CreatedAt: now, Type: model.LogTypeConsume, Other: `{"admin_info":{"request_body":"sensitive-body","request_policy":[` + hit + "," + hit + `]}}`},
+		{CreatedAt: now - 1, Type: model.LogTypeError, Other: `{"admin_info":{"request_policy":[` + observed + "," + unknown + `]}}`},
+		{CreatedAt: now - 2, Type: model.LogTypeConsume, Other: `{}`},
+		{CreatedAt: now - 90000, Type: model.LogTypeConsume, Other: `{"admin_info":{"request_policy":[` + hit + `]}}`},
+	}).Error)
+	engine := gin.New()
+	SetApiRouter(engine)
+	for _, tc := range []struct {
+		name, scope string
+		role, want  int
+	}{
+		{"guest", "", 0, http.StatusUnauthorized},
+		{"member", "option:read", common.RoleCommonUser, http.StatusForbidden},
+		{"admin", "option:read", common.RoleAdminUser, http.StatusForbidden},
+		{"wrong-scope", "profile:read", common.RoleRootUser, http.StatusForbidden},
+		{"root", "option:read", common.RoleRootUser, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/option/request_policy/rectification_activity", nil)
+			if tc.role != 0 {
+				authorizeDashboardRequest(t, req, tc.name, tc.role, tc.scope)
+			}
+			res := httptest.NewRecorder()
+			engine.ServeHTTP(res, req)
+			require.Equal(t, tc.want, res.Code)
+			assert.NotContains(t, res.Body.String(), "sensitive-")
+			if tc.want != http.StatusOK {
+				assert.NotContains(t, res.Body.String(), "deepseek_assistant_tool_order")
+				return
+			}
+			assert.Contains(t, res.Header().Get("Cache-Control"), "no-store")
+			var response struct {
+				Success bool
+				Data    struct {
+					Scanned int
+					Rules   map[string]struct {
+						Applied  int
+						Observed int
+					}
+				}
+			}
+			require.NoError(t, common.Unmarshal(res.Body.Bytes(), &response))
+			require.True(t, response.Success)
+			assert.Equal(t, 3, response.Data.Scanned)
+			assert.Equal(t, 1, response.Data.Rules["deepseek_assistant_tool_order"].Applied)
+			assert.Equal(t, 1, response.Data.Rules["deepseek_repeated_call_id"].Observed)
+		})
+	}
+	for _, tc := range []struct {
+		name, scope string
+		role, want  int
+	}{
+		{"admin-write", "option:write", common.RoleAdminUser, http.StatusForbidden},
+		{"read-only", "option:read", common.RoleRootUser, http.StatusForbidden},
+		{"invalid-mode", "option:write", common.RoleRootUser, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.NewReader(`{"options":{"rectification.deepseek_chat_tool_order":"unknown"}}`)
+			req := httptest.NewRequest(http.MethodPatch, "/api/option/request_policy", body)
+			req.Header.Set("Content-Type", "application/json")
+			authorizeDashboardRequest(t, req, tc.name, tc.role, tc.scope)
+			res := httptest.NewRecorder()
+			engine.ServeHTTP(res, req)
+			assert.Equal(t, tc.want, res.Code)
+		})
+	}
+}
+
+func TestRectificationChangeOnlyAffectsNewRequests(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	t.Setenv("SATELLITE_ROLE", "primary")
+	require.NoError(t, model.DB.AutoMigrate(&model.Option{}, &model.UserAccessToken{}, &model.AuditLog{}, &model.SystemTask{}))
+	initial := model.CurrentRequestPolicy().Options
+	common.OptionMapRWMutex.Lock()
+	saved := common.OptionMap
+	common.OptionMap = maps.Clone(initial)
+	common.OptionMapRWMutex.Unlock()
+	const key = "rectification.deepseek_chat_tool_order"
+	t.Cleanup(func() {
+		err := model.UpdateRequestPolicyOptions(map[string]string{key: initial[key], "rectification.enabled": initial["rectification.enabled"]})
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = saved
+		common.OptionMapRWMutex.Unlock()
+		require.NoError(t, err)
+	})
+	require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{key: "apply", "rectification.enabled": "true"}))
+	current, _ := gin.CreateTestContext(httptest.NewRecorder())
+	service.RequestPolicy(current).BeginAttempt(&model.Channel{Id: 2}, "default")
+	engine := gin.New()
+	SetApiRouter(engine)
+	req := httptest.NewRequest(http.MethodPatch, "/api/option/request_policy", strings.NewReader(`{"options":{"rectification.deepseek_chat_tool_order":"observe"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	authorizeDashboardRequest(t, req, "operator", common.RoleRootUser, "option:write")
+	result := httptest.NewRecorder()
+	engine.ServeHTTP(result, req)
+	require.Equal(t, http.StatusOK, result.Code)
+	var response struct {
+		Success bool
+		Data    struct{ Options map[string]string }
+	}
+	require.NoError(t, common.Unmarshal(result.Body.Bytes(), &response))
+	require.True(t, response.Success)
+	assert.Equal(t, "observe", response.Data.Options[key])
+	assert.Equal(t, initial["RetryTimes"], response.Data.Options["RetryTimes"])
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek, ChannelId: 2}}
+	const call = `{"role":"assistant","tool_calls":[{"type":"function","id":"a","function":{"name":"find","arguments":"{}"}}]}`
+	const user = `{"role":"user","content":"continue"}`
+	const output = `{"role":"tool","tool_call_id":"a","content":"answer"}`
+	const body = `{"messages":[` + call + "," + user + "," + output + "]}"
+	service.RequestPolicy(current).BeginAttempt(&model.Channel{Id: 2}, "default")
+	fixed := deepseek.RectifyRequest(current, info, []byte(body), types.RelayFormatOpenAI)
+	assert.JSONEq(t, `{"messages":[`+call+","+output+","+user+"]}", string(fixed))
+	next, _ := gin.CreateTestContext(httptest.NewRecorder())
+	assert.Equal(t, body, string(deepseek.RectifyRequest(next, info, []byte(body), types.RelayFormatOpenAI)))
+	events := service.RequestPolicy(next).Events()
+	require.Len(t, events, 1)
+	assert.Equal(t, "observe", events[0].Decision.Action)
 }
 
 func TestSystemNodeOptionsRequiresRootAndReturnsOnlyIDs(t *testing.T) {

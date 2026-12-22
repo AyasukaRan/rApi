@@ -208,6 +208,7 @@ func SetApiRouter(router *gin.Engine) {
 			optionRoute.GET("/error_recognition_rules/inventory", middleware.DisableCache(), controller.GetErrorRecognitionInventory)
 			optionRoute.POST("/error_recognition_rules/preview", controller.PreviewErrorRecognition)
 			optionRoute.GET("/request_policy", controller.GetRequestPolicy)
+			optionRoute.GET("/request_policy/rectification_activity", middleware.DisableCache(), controller.GetRectificationActivity)
 			optionRoute.PATCH("/request_policy", controller.UpdateRequestPolicy)
 			optionRoute.PUT("/", controller.UpdateOption)
 			optionRoute.PUT("/passkey/domains", controller.UpdatePasskeyDomains)

@@ -50,8 +50,10 @@ type PolicyEvent struct {
 
 // RequestPolicyState records how one request was routed so administrators can
 // read the decision flow in the log details. Channel selection and the retry
-// decision stay in the relay flows; this state only records them.
+// decision stay in the relay flows. Rectification uses a frozen copy of
+// the settings for all attempts so a live update cannot split a request.
 type RequestPolicyState struct {
+	Rectification     model.RectificationPolicy `json:"-"`
 	FinalLogged       bool
 	StartedAt         time.Time
 	Attempts          int
@@ -71,7 +73,7 @@ func RequestPolicy(c *gin.Context) *RequestPolicyState {
 			return value.(*RequestPolicyState)
 		}
 	}
-	state := &RequestPolicyState{StartedAt: time.Now()}
+	state := &RequestPolicyState{StartedAt: time.Now(), Rectification: model.CurrentRectificationPolicy()}
 	if c != nil {
 		c.Set(requestPolicyContextKey, state)
 	}

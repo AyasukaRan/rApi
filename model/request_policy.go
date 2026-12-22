@@ -21,6 +21,7 @@ import (
 // settings API. It is rebuilt from the option map on every option write, so
 // the runtime globals updated by the same write never disagree with it.
 type RequestPolicySnapshot struct {
+	Rectification   RectificationPolicy
 	Affinity        operation_setting.ChannelAffinitySetting
 	RetryTimes      int
 	RetryCodes      []operation_setting.StatusCodeRange
@@ -36,6 +37,7 @@ var requestPolicyDefaults = requestPolicyDefaultOptions()
 
 func requestPolicyDefaultOptions() map[string]string {
 	defaults := make(map[string]string)
+	defaultRectificationOptions(defaults)
 	for prefix, value := range map[string]any{
 		"channel_affinity_setting.": operation_setting.GetChannelAffinitySetting(),
 		"monitor_setting.":          operation_setting.GetMonitorSetting(),
@@ -59,7 +61,7 @@ func requestPolicyDefaultOptions() map[string]string {
 }
 
 func IsRequestPolicyOption(key string) bool {
-	if strings.HasPrefix(key, "channel_affinity_setting.") {
+	if strings.HasPrefix(key, "channel_affinity_setting.") || strings.HasPrefix(key, rectificationPrefix) {
 		return true
 	}
 	switch key {
@@ -91,7 +93,11 @@ func BuildRequestPolicy(options map[string]string) (*RequestPolicySnapshot, erro
 		}
 	}
 	maps.Copy(raw, options)
-	snapshot := &RequestPolicySnapshot{Options: raw}
+	rectification, err := buildRectificationPolicy(raw)
+	if err != nil {
+		return nil, err
+	}
+	snapshot := &RequestPolicySnapshot{Options: raw, Rectification: rectification}
 	affinityFields := map[string]string{}
 	for key, value := range raw {
 		if field, ok := strings.CutPrefix(key, "channel_affinity_setting."); ok {
