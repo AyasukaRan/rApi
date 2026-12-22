@@ -149,7 +149,12 @@ function UsageLogsContent() {
         <Tabs
           value={result}
           onValueChange={(value) => {
-            if (value !== 'all' && value !== 'success' && value !== 'failure') {
+            if (
+              value !== 'all' &&
+              value !== 'success' &&
+              value !== 'limited' &&
+              value !== 'failure'
+            ) {
               return
             }
             void navigate({
@@ -165,9 +170,13 @@ function UsageLogsContent() {
             })
           }}
         >
-          <TabsList aria-label={t('Request result')}>
+          <TabsList
+            aria-label={t('Request result')}
+            className='max-w-full flex-wrap group-data-horizontal/tabs:h-auto'
+          >
             <TabsTrigger value='all'>{t('All')}</TabsTrigger>
             <TabsTrigger value='success'>{t('Success')}</TabsTrigger>
+            <TabsTrigger value='limited'>{t('Output limit')}</TabsTrigger>
             <TabsTrigger value='failure'>{t('Failed')}</TabsTrigger>
           </TabsList>
         </Tabs>

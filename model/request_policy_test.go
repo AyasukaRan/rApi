@@ -174,6 +174,49 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 	}
 }
 
+func TestRectificationExecutionAndTerminalResults(t *testing.T) {
+	const end int64 = 1800000000
+	const applied = `{"rule":"deepseek_chat_tool_order","decision":{"action":"rectify","source":"deepseek_rectifier_v1"}}`
+	const rejected = `{"decision":{"action":"failure"},"status":422,"error_source":"upstream"}`
+	const skipped = `{"rule":"deepseek_chat_tool_order","decision":{"action":"skip","source":"deepseek_rectifier_v1"}}`
+	const editError = `{"rule":"deepseek_chat_tool_order","decision":{"action":"rectify_failed","source":"deepseek_rectifier_v1"}}`
+	minute := &rectificationMinute{Nodes: map[string]*rectificationMinuteNode{}}
+	for _, tc := range []struct {
+		key, events, terminal string
+		code, kind            int
+	}{
+		{"reset", applied, `"stream_status":{"response_status":"failed","end_reason":"scanner_error"}`, 200, LogTypeConsume},
+		{"cap", applied, `"stream_status":{"response_status":"incomplete","incomplete_reason":"max_output_tokens"}`, 200, LogTypeConsume},
+		{"legacy", applied, `"stream_status":{"response_status":"incomplete","status":"ok"},"model_parameters":{"max_output_tokens":240}`, 200, LogTypeConsume},
+		{"rejected", applied + "," + rejected, `"status_code":422`, 0, LogTypeError},
+		{"skip", skipped, `"status_code":422`, 0, LogTypeError},
+		{"edit-error", editError, `"status_code":400`, 0, LogTypeError},
+		{"recovered", applied + "," + rejected + `,{"decision":{"action":"attempt"}},` + applied, `"status_code":200`, 200, LogTypeConsume},
+		{"fallback", applied + "," + rejected + `,{"decision":{"action":"attempt"}}`, `"status_code":200`, 200, LogTypeConsume},
+		{"unconfirmed", applied, `"status_code":502`, 0, LogTypeError},
+	} {
+		other := `{"admin_info":{"request_policy":[` + tc.events + `],"deepseek_upstream_http_status":` + strconv.Itoa(tc.code) + `},` + tc.terminal + `}`
+		minute.addLog(end-1, tc.kind, tc.key, other, 240)
+	}
+	p := RectificationRollup{minutes: map[int64]*rectificationMinute{end - 60: minute}}
+	r := p.report(end)
+	assert.Equal(t, 1, r.ExecutionErrors)
+	stats := r.Rules["deepseek_chat_tool_order"]
+	assert.Equal(t, 7, stats.Applied)
+	assert.Equal(t, 1, stats.Skipped)
+	assert.Equal(t, 1, stats.ExecutionFailed)
+	assert.Equal(t, 4, stats.Accepted)
+	assert.Equal(t, 2, stats.Rejected)
+	assert.Equal(t, 1, stats.Unconfirmed)
+	assert.Equal(t, 2, stats.Limited)
+	assert.Equal(t, 2, stats.Succeeded)
+	assert.Equal(t, 3, stats.Failed)
+	require.NotNil(t, stats.AcceptanceRate)
+	require.NotNil(t, stats.SuccessRate)
+	assert.InDelta(t, 66.6667, *stats.AcceptanceRate, 0.001)
+	assert.Equal(t, 40.0, *stats.SuccessRate)
+}
+
 func testRectificationActivityWindow(t *testing.T, db *gorm.DB, dialect string) {
 	previousLog, logType := LOG_DB, common.LogDatabaseType()
 	LOG_DB = db
@@ -205,7 +248,7 @@ func testRectificationActivityWindow(t *testing.T, db *gorm.DB, dialect string) 
 	require.NotNil(t, report.P95US)
 	assert.Equal(t, int64(760), *report.P95US)
 	perfect := 100.0
-	assert.Equal(t, RectificationCounts{Applied: 1, Succeeded: 1, SuccessRate: &perfect, LastAt: now - 7}, report.Rules[name])
+	assert.Equal(t, RectificationCounts{Applied: 1, Unconfirmed: 1, Succeeded: 1, SuccessRate: &perfect, LastAt: now - 7}, report.Rules[name])
 	// A quiet rule on a remote node must remain visible after a busy
 	// primary fills what used to be the 1,000-row activity sample.
 	unrelated := make([]Log, 1001)
@@ -246,7 +289,7 @@ func testRectificationActivityWindow(t *testing.T, db *gorm.DB, dialect string) 
 	require.NoError(t, err)
 	assert.Equal(t, 6, report.Matched)
 	half := 50.0
-	assert.Equal(t, RectificationCounts{Applied: 5, Succeeded: 2, Failed: 2, Canceled: 1, SuccessRate: &half, LastAt: now - 7}, report.Rules[name])
+	assert.Equal(t, RectificationCounts{Applied: 5, Unconfirmed: 5, Succeeded: 2, Failed: 2, Canceled: 1, SuccessRate: &half, LastAt: now - 7}, report.Rules[name])
 	assert.Equal(t, RectificationCounts{Observed: 1, LastAt: now - 310}, report.Rules["deepseek_repeated_call_id"])
 	require.Len(t, report.Nodes, 3)
 	assert.Equal(t, 5, report.Nodes[2].Matched)

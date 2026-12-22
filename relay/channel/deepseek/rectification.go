@@ -2,6 +2,7 @@ package deepseek
 
 import (
 	"bytes"
+	"cmp"
 	"maps"
 	"slices"
 	"strings"
@@ -27,8 +28,9 @@ const jsonInstruction = "\n\nRespond with a JSON object."
 // observe mode must not change a payload, fetch an image or retry a request.
 type rectificationPass struct {
 	service.RectificationStats
-	policy model.RectificationPolicy
-	hits   [model.RectificationRuleCount]bool
+	policy      model.RectificationPolicy
+	hits        [model.RectificationRuleCount]bool
+	missingName bool
 }
 
 func newRectificationPass(c *gin.Context, path string) rectificationPass {
@@ -51,30 +53,38 @@ func (p *rectificationPass) recordRules(c *gin.Context, channelID int, applied b
 		return
 	}
 	for i, hit := range p.hits {
-		if !hit {
+		blocked := i == int(model.RectifyMissingCallID) && p.missingName && !hit
+		if !hit && !blocked {
 			continue
 		}
+		name := model.RectificationRule(i).Name()
+		reason := name
 		action := "observe"
-		if p.policy[i] == model.RectificationApply {
+		if blocked {
+			action, reason = "skip", "missing_tool_name"
+		} else if p.SkipReason == "edit_failed" || p.SkipReason == "internal_error" {
+			action, reason = "rectify_failed", p.SkipReason
+		} else if p.policy[i] == model.RectificationApply {
 			if !applied {
 				continue
 			}
 			action = "rectify"
 		}
-		name := model.RectificationRule(i).Name()
 		service.RequestPolicy(c).AddEvent(service.PolicyEvent{ChannelID: channelID, Rule: name,
-			Decision: service.PolicyDecision{Action: action, Reason: name, Source: "deepseek_rectifier_v1"}})
+			Decision: service.PolicyDecision{Action: action, Reason: reason, Source: "deepseek_rectifier_v1"}})
 	}
 }
 
 // A conversation references the private DTO for this attempt. An outbound
 // hook may supply different turns, which have a separate lossless adapter.
 type conversation struct {
-	chat       []dto.Message
-	claude     []dto.ClaudeMessage
-	jsonMode   bool
-	promptOnly bool
-	patched    bool
+	chat          []dto.Message
+	claude        []dto.ClaudeMessage
+	chatRequest   *dto.GeneralOpenAIRequest
+	claudeRequest *dto.ClaudeRequest
+	jsonMode      bool
+	promptOnly    bool
+	patched       bool
 }
 
 func (v conversation) turn(i int) (role string, content any, allowSummary bool) {
@@ -384,14 +394,14 @@ func RectifyChatMessages(c *gin.Context, info *relaycommon.RelayInfo, req *dto.G
 	if req == nil {
 		return false
 	}
-	return rectifyConversation(c, info, conversation{chat: req.Messages, jsonMode: req.ResponseFormat != nil && req.ResponseFormat.Type == "json_object"})
+	return rectifyConversation(c, info, conversation{chat: req.Messages, chatRequest: req, jsonMode: req.ResponseFormat != nil && req.ResponseFormat.Type == "json_object"})
 }
 
 func RectifyClaudeMessages(c *gin.Context, info *relaycommon.RelayInfo, req *dto.ClaudeRequest) bool {
 	if req == nil {
 		return false
 	}
-	return rectifyConversation(c, info, conversation{claude: req.Messages})
+	return rectifyConversation(c, info, conversation{claude: req.Messages, claudeRequest: req})
 }
 
 func rectifyConversation(c *gin.Context, info *relaycommon.RelayInfo, v conversation) bool {
@@ -400,12 +410,12 @@ func rectifyConversation(c *gin.Context, info *relaycommon.RelayInfo, v conversa
 	}
 	started := time.Now()
 	stats := newRectificationPass(c, "messages")
-	if v.claude != nil {
+	if v.claudeRequest != nil {
 		stats.Path = "claude_messages"
 	}
 	defer func() {
 		if recover() != nil {
-			stats = rectificationPass{RectificationStats: service.RectificationStats{Path: stats.Path, SkipReason: "internal_error"}}
+			stats.SkipReason = "internal_error"
 		}
 		recordRectification(c, info.ChannelId, started, stats)
 	}()
@@ -413,9 +423,33 @@ func rectifyConversation(c *gin.Context, info *relaycommon.RelayInfo, v conversa
 		stats.SkipReason = "canceled"
 		return true
 	}
+	if r := v.chatRequest; r != nil {
+		if len(r.Store) > 0 && string(r.Store) != "false" {
+			stats.policy[model.RectifyMissingCallID] = model.RectificationOff
+		}
+		if len(r.Reasoning) == 0 && len(r.EnableThinking) == 0 {
+			r.THINKING, r.ReasoningEffort = rectifyThinkingFields(info, &stats, r.THINKING, r.ReasoningEffort)
+		}
+	} else if r := v.claudeRequest; r != nil && r.Thinking != nil && len(r.OutputConfig) == 0 {
+		t := *r.Thinking
+		if t.BudgetTokens == nil && len(t.Extra) == 0 && len(t.BlockBinding) == 0 && t.Display == "" {
+			if mode, _ := thinkingAliases(t.Type, "", &stats); mode != t.Type {
+				t.Type = mode
+				r.Thinking = &t
+				if mode == "disabled" {
+					info.SetReasoningEffort("none")
+				}
+			}
+		}
+	}
 	edits := v.edits(&stats)
+	identities := v.missingCallIDs(&stats)
 	swaps := v.delayedChatResults(&stats)
 	v.apply(edits)
+	for _, edit := range identities {
+		v.chat[edit.assistant].ToolCalls = edit.calls
+		v.chat[edit.result].ToolCallId = edit.id
+	}
 	for _, i := range swaps {
 		v.chat[i], v.chat[i+1] = v.chat[i+1], v.chat[i]
 	}
@@ -451,8 +485,8 @@ func recordRectification(c *gin.Context, channelID int, started time.Time, stats
 	}
 	stats.DurationUS = time.Since(started).Microseconds()
 	service.RequestPolicy(c).RecordRectification(stats.RectificationStats)
-	if stats.SkipReason == "" || stats.SkipReason == "ambiguous_or_protected" {
-		stats.recordRules(c, channelID, true)
+	if stats.SkipReason == "" || stats.SkipReason == "ambiguous_or_protected" || stats.SkipReason == "edit_failed" || stats.SkipReason == "internal_error" {
+		stats.recordRules(c, channelID, stats.SkipReason == "" || stats.SkipReason == "ambiguous_or_protected")
 	}
 }
 
@@ -575,19 +609,19 @@ func RectifyPatchedMessages(c *gin.Context, info *relaycommon.RelayInfo, convert
 		stats.SkipReason = "canceled"
 		return body
 	}
-	return patchConversation(converted, before, body, claude, false, &stats)
+	return patchConversation(info, converted, before, body, claude, false, &stats)
 }
 
 // CompleteJSONModePrompt is also used by callers with a standalone Chat
 // payload. Limit these edits to the JSON instruction.
 func CompleteJSONModePrompt(body []byte) []byte {
 	stats := newRectificationPass(nil, "messages")
-	return patchConversation(nil, nil, body, false, true, &stats)
+	return patchConversation(nil, nil, nil, body, false, true, &stats)
 }
 
-func patchConversation(converted any, before, body []byte, claude, promptOnly bool, stats *rectificationPass) []byte {
-	var fields [2]ojson.Result
-	ojson.GetManyBytesNoCopy(fields[:], body, "messages", "response_format")
+func patchConversation(info *relaycommon.RelayInfo, converted any, before, body []byte, claude, promptOnly bool, stats *rectificationPass) []byte {
+	var fields [9]ojson.Result
+	ojson.GetManyBytesNoCopy(fields[:], body, "messages", "response_format", "thinking", "reasoning_effort", "reasoning", "enable_thinking", "output_config", "store", "previous_response_id")
 	messages, output := fields[0], fields[1]
 	if !messages.IsArray() {
 		return body
@@ -595,6 +629,21 @@ func patchConversation(converted any, before, body []byte, claude, promptOnly bo
 	v := conversation{patched: true, promptOnly: promptOnly, jsonMode: !claude && output.IsObject() && output.Get("type").Str == "json_object" && rectificationObject(output.Raw)}
 	if promptOnly && !v.jsonMode {
 		return body
+	}
+	var changes []messageChange
+	if !promptOnly && !fields[4].Exists() && !fields[5].Exists() && !fields[6].Exists() &&
+		(!fields[3].Exists() || !claude && fields[3].Type == ojson.String) {
+		thinking, effort := fields[2], fields[3]
+		normalized, level := rectifyThinkingFields(info, stats, common.RawMessage(thinking.Raw), effort.Str)
+		if string(normalized) != thinking.Raw {
+			changes = append(changes, messageChange{thinking, normalized})
+		}
+		if level != effort.Str {
+			changes = append(changes, messageChange{effort, []byte(`"none"`)})
+		}
+	}
+	if fields[7].Exists() && fields[7].Type != ojson.False || fields[8].Exists() {
+		stats.policy[model.RectifyMissingCallID] = model.RectificationOff
 	}
 	switch r := converted.(type) {
 	case *dto.GeneralOpenAIRequest:
@@ -636,9 +685,11 @@ func patchConversation(converted any, before, body []byte, claude, promptOnly bo
 			}
 			if !turn.IsObject() {
 				stats.policy[model.RectifyChatOrder] = model.RectificationOff
+				stats.policy[model.RectifyMissingCallID] = model.RectificationOff
 				continue
 			}
 			var role string
+			var toolName *string
 			var content, toolCalls ojson.Result
 			var toolID string
 			var protected, duplicate bool
@@ -658,6 +709,13 @@ func patchConversation(converted any, before, body []byte, claude, promptOnly bo
 					toolCalls = value
 				case "tool_call_id":
 					toolID = value.Str
+					if value.Type != ojson.String {
+						stats.policy[model.RectifyMissingCallID] = model.RectificationOff
+					}
+				case "name":
+					if value.Type == ojson.String {
+						toolName = common.GetPointer(value.Str)
+					}
 				case "reasoning":
 					protected = true
 				case "reasoning_content":
@@ -667,24 +725,27 @@ func patchConversation(converted any, before, body []byte, claude, promptOnly bo
 			if duplicate {
 				v.jsonMode = false
 				stats.policy[model.RectifyChatOrder] = model.RectificationOff
+				stats.policy[model.RectifyMissingCallID] = model.RectificationOff
 				continue
 			}
 			parts, ok := readPatchedContent(content)
 			if !ok {
 				v.jsonMode = false
 				stats.policy[model.RectifyChatOrder] = model.RectificationOff
+				stats.policy[model.RectifyMissingCallID] = model.RectificationOff
 				stats.Preserved++
 				continue
 			}
 			if claude {
 				v.claude[i] = dto.ClaudeMessage{Role: role, Content: parts}
 			} else {
-				v.chat[i] = dto.Message{Role: role, Content: parts, ToolCallId: toolID}
+				v.chat[i] = dto.Message{Role: role, Content: parts, ToolCallId: toolID, Name: toolName}
 				if toolCalls.Exists() {
 					v.chat[i].ToolCalls = body[toolCalls.Index : toolCalls.Index+len(toolCalls.Raw)]
 				}
 				if seen["server_tool_calls"] || seen["signature"] {
 					stats.policy[model.RectifyChatOrder] = model.RectificationOff
+					stats.policy[model.RectifyMissingCallID] = model.RectificationOff
 				}
 				if protected {
 					v.chat[i].Reasoning = common.GetPointer("")
@@ -693,8 +754,9 @@ func patchConversation(converted any, before, body []byte, claude, promptOnly bo
 		}
 	}
 	edits := v.edits(stats)
+	identities := v.missingCallIDs(stats)
 	swaps := v.delayedChatResults(stats)
-	if len(edits) == 0 && len(swaps) == 0 {
+	if len(edits) == 0 && len(swaps) == 0 && len(identities) == 0 && len(changes) == 0 {
 		return body
 	}
 	if !ojson.ValidBytes(body) || !rectificationObject(ojson.GetBytesNoCopy(body, "@this").Raw) {
@@ -723,6 +785,15 @@ func patchConversation(converted any, before, body []byte, claude, promptOnly bo
 		}
 		rewrites[e.index] = doc.String()
 	}
+	for _, edit := range identities {
+		call := ojson.NewDocString(cmp.Or(rewrites[edit.assistant], turns[edit.assistant].Raw))
+		reply := ojson.NewDocString(cmp.Or(rewrites[edit.result], turns[edit.result].Raw))
+		if call.SetRawBytes("tool_calls", edit.calls) != nil || reply.Set("tool_call_id", edit.id) != nil {
+			stats.SkipReason = "edit_failed"
+			return body
+		}
+		rewrites[edit.assistant], rewrites[edit.result] = call.String(), reply.String()
+	}
 	for _, i := range swaps {
 		user, result := rewrites[i], rewrites[i+1]
 		if user == "" {
@@ -733,18 +804,10 @@ func patchConversation(converted any, before, body []byte, claude, promptOnly bo
 		}
 		rewrites[i], rewrites[i+1] = result, user
 	}
-	var out bytes.Buffer
-	out.Grow(len(body))
-	last := 0
-	for i, turn := range turns {
-		if replaced, ok := rewrites[i]; ok {
-			out.Write(body[last:turn.Index])
-			out.WriteString(replaced)
-			last = turn.Index + len(turn.Raw)
-		}
+	for i, replaced := range rewrites {
+		changes = append(changes, messageChange{turns[i], common.StringToByteSlice(replaced)})
 	}
-	out.Write(body[last:])
-	return out.Bytes()
+	return applyMessageChanges(body, changes)
 }
 
 // Reject duplicate keys and unknown fields before discarding an empty wrapper.

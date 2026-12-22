@@ -268,6 +268,10 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 					{"broken-failure", "failure", `{"admin_info":{"secret":"private-fragment"},"broken":`, model.LogTypeError},
 					{"partial", "failure", `{"stream_status":{"response_status":"incomplete"}}`, model.LogTypeConsume},
 					{"normal-transport-incomplete", "failure", `{"stream_status":{"status":"ok","response_status":"incomplete"}}`, model.LogTypeConsume},
+					{"output-limit", "limited", `{"stream_status":{"status":"ok","response_status":"incomplete","incomplete_reason":"max_output_tokens"}}`, model.LogTypeConsume},
+					{"old-output-limit", "limited", `{"model_parameters":{"max_output_tokens":240},"stream_status":{"status":"ok","end_reason":"eof","response_status":"incomplete"}}`, model.LogTypeConsume},
+					{"limited-moderated", "failure", `{"model_parameters":{"max_output_tokens":240},"stream_status":{"status":"ok","response_status":"incomplete","incomplete_reason":"content_filter"}}`, model.LogTypeConsume},
+					{"limited-reset", "failure", `{"model_parameters":{"max_output_tokens":240},"stream_status":{"status":"error","end_reason":"scanner_error","response_status":"incomplete"}}`, model.LogTypeConsume},
 					{"normal-transport-failed", "failure", `{"stream_status":{"status":"ok","response_status":"failed"}}`, model.LogTypeConsume},
 					{"timeout", "failure", `{"stream_status":{"end_reason":"timeout"}}`, model.LogTypeConsume},
 					{"cancelled", "canceled", `{"stream_status":{"response_status":"cancelled"}}`, model.LogTypeConsume},
@@ -295,6 +299,9 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 					row := model.Log{Id: 973100 + i, UserId: userID, Username: "model-audit-owner", Type: fixture.typ, CreatedAt: now - int64(i), ModelName: "model-audit-fixture", RequestId: "model-audit-" + fixture.id, Other: fixture.other, Quota: 7, Content: "account event " + fixture.id}
 					if fixture.id == "old-probe" {
 						row.TokenName, row.Content = "模型测试", "模型测试"
+					}
+					if fixture.id == "old-output-limit" || strings.HasPrefix(fixture.id, "limited-") {
+						row.CompletionTokens = 240
 					}
 					if fixture.id == "broken-failure" {
 						row.Content = "status_code=429, rate limit"
@@ -336,7 +343,7 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 					require.NoError(t, model.LOG_DB.Raw(resultIndexSQL).Row().Scan(&resultIndex.OID, &resultIndex.Valid, &resultIndex.IsUnique))
 					assert.Equal(t, repairedOID, resultIndex.OID, "repaired index must survive the next startup")
 				}
-				for _, result := range []string{"", "success", "failure"} {
+				for _, result := range []string{"", "success", "failure", "limited"} {
 					params := query + "&category=model&model_name=model-audit-fixture&result=" + result
 					for _, endpoint := range []gin.HandlerFunc{GetAllLogs, GetUserLogs} {
 						response := callLogHandler(t, endpoint, userID, common.RoleAdminUser, params)[0]
@@ -347,6 +354,7 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 							entry := value.(map[string]any)
 							failed := slices.Contains(wantIDs["failure"], entry["request_id"])
 							canceled := slices.Contains(wantIDs["canceled"], entry["request_id"])
+							assert.Equal(t, slices.Contains(wantIDs["limited"], entry["request_id"]), strings.Contains(entry["other"].(string), `"output_limited":true`), entry["request_id"])
 							assert.Equal(t, failed || canceled, strings.Contains(entry["other"].(string), `"error_summary"`), entry["request_id"])
 							if canceled {
 								assert.Contains(t, entry["other"].(string), `"category":"canceled"`)

@@ -751,7 +751,7 @@ type LogFilter struct {
 
 	Source            LogSource
 	Category          string // "model" selects relay requests without changing legacy account-history APIs.
-	Result            string // Empty, "success", or "failure"; shared by snapshots, exports, stats, and SSE.
+	Result            string // Empty, "success", "failure" or "limited"; used by lists, exports, stats and SSE.
 	Type              int
 	StartTimestamp    int64
 	EndTimestamp      int64
@@ -864,11 +864,18 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	if f.Category == "model" || f.Result != "" {
 		tx = tx.Where("logs.type IN ?", []int{LogTypeConsume, LogTypeError})
 	}
-	if f.Result != "" {
-		tx = tx.Where(logResultFilterSQL()+" = ?", f.Result)
-		if f.Result == "failure" {
-			tx = tx.Where(logCanceledFilterSQL() + " = 0")
+	switch f.Result {
+	case "success":
+		tx = tx.Where(logResultFilterSQL()+" = ?", "success")
+	case "failure", "limited":
+		// Narrow with the existing outcome index first. Keep its semantics
+		// unchanged for retention, satellite ACKs and ledger subtraction.
+		tx = tx.Where(logResultFilterSQL()+" = ?", "failure").Where(logCanceledFilterSQL() + " = 0")
+		limited := 0
+		if f.Result == "limited" {
+			limited = 1
 		}
+		tx = tx.Where(logOutputLimitSQL()+" = ?", limited)
 	}
 	if f.Type != LogTypeUnknown {
 		if f.Source == LogSourceTest && (f.Type == LogTypeConsume || f.Type == LogTypeTestConsume) {

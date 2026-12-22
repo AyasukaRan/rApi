@@ -241,6 +241,21 @@ it('filters all Model Logs by request result without a personal-scope toggle', a
       })
     ).toBe(true)
   )
+  await user.click(screen.getByRole('tab', { name: 'Output limit' }))
+  await waitFor(() =>
+    expect(router.state.location.search.result).toBe('limited')
+  )
+  await waitFor(() =>
+    expect(
+      get.mock.calls.some(([path]) => {
+        const url = new URL(path, 'http://localhost')
+        return (
+          url.pathname === '/api/log/' &&
+          url.searchParams.get('result') === 'limited'
+        )
+      })
+    ).toBe(true)
+  )
   await user.click(screen.getByRole('tab', { name: 'Success' }))
   await waitFor(() =>
     expect(

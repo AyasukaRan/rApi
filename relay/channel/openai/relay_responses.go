@@ -1,8 +1,11 @@
 package openai
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
@@ -110,6 +113,28 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	return usage, nil
 }
 
+// Called only after the scanner and writer have joined. Cancellation can wake
+// the upstream reader before the select watching the downstream context.
+func reconcileDeepSeekResponsesCancel(ss *relaycommon.StreamStatus, downstreamErr error) {
+	if !errors.Is(downstreamErr, context.Canceled) || ss.ResponseOutcome() != "" || ss.HasErrors() {
+		return
+	}
+	switch ss.EndReason {
+	case relaycommon.StreamEndReasonScannerErr:
+		if !errors.Is(ss.EndError, context.Canceled) && !errors.Is(ss.EndError, io.ErrClosedPipe) && !errors.Is(ss.EndError, net.ErrClosed) {
+			return
+		}
+		ss.EndReason, ss.EndError = relaycommon.StreamEndReasonClientGone, context.Canceled
+	case relaycommon.StreamEndReasonClientGone:
+		if !errors.Is(ss.EndError, context.Canceled) {
+			return
+		}
+	default:
+		return
+	}
+	ss.MarkCancelled()
+}
+
 func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
 		logger.LogError(c, common.LogText("invalid response or response body"))
@@ -178,6 +203,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 	})
 
+	if info.GetChannelType() == constant.ChannelTypeDeepSeek {
+		reconcileDeepSeekResponsesCancel(info.StreamStatus, c.Request.Context().Err())
+	}
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()
 	if deepSeekTerminal && (terminalUsage != nil || info.StreamStatus.ResponseFailed()) {

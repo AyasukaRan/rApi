@@ -236,6 +236,43 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 	}
 }
 
+func TestDeepSeekResponsesCanceledWhileReading(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		readerErr, downstreamErr error
+		terminal                 relaycommon.ResponseOutcome
+		want                     relaycommon.ResponseOutcome
+	}{
+		{"canceled reader", fmt.Errorf("read: %w", context.Canceled), context.Canceled, "", "cancelled"},
+		{"closed during cancel", io.ErrClosedPipe, context.Canceled, "", "cancelled"},
+		{"upstream only", context.Canceled, nil, "", ""},
+		{"transport reset", syscall.ECONNRESET, context.Canceled, "", ""},
+		{"request deadline", context.Canceled, context.DeadlineExceeded, "", ""},
+		{"failed protocol", context.Canceled, context.Canceled, "failed", "failed"},
+		{"terminal wins", context.Canceled, context.Canceled, "completed", "completed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ss := relaycommon.NewStreamStatus()
+			switch tc.terminal {
+			case relaycommon.ResponseOutcomeCompleted:
+				ss.MarkCompleted()
+			case relaycommon.ResponseOutcomeFailed:
+				ss.MarkFailed("upstream_error", "", 502)
+			}
+			ss.SetEndReason(relaycommon.StreamEndReasonScannerErr, tc.readerErr)
+			reconcileDeepSeekResponsesCancel(ss, tc.downstreamErr)
+			assert.Equal(t, string(tc.want), ss.ResponseOutcome())
+			if tc.want == relaycommon.ResponseOutcomeCancelled {
+				assert.Equal(t, relaycommon.StreamEndReasonClientGone, ss.EndReason)
+				assert.ErrorIs(t, ss.EndError, context.Canceled)
+			} else {
+				assert.Equal(t, relaycommon.StreamEndReasonScannerErr, ss.EndReason)
+				assert.ErrorIs(t, ss.EndError, tc.readerErr)
+			}
+		})
+	}
+}
+
 func TestDeepSeekResponsesUsageProvenance(t *testing.T) {
 	const completed = `"status":"completed"`
 	const reported = `"usage":{"input_tokens":3000,"output_tokens":500,"total_tokens":3500,"input_tokens_details":{"cached_tokens":2000},"output_tokens_details":{"reasoning_tokens":20}}`

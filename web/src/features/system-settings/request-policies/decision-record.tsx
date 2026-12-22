@@ -34,6 +34,9 @@ export function PolicyDecisionRecord(props: {
             {event.decision.action === 'rectify' && (
               <span className='text-muted-foreground'>{t('Applied')} · </span>
             )}
+            {event.decision.action === 'skip' && (
+              <span className='text-muted-foreground'>{t('Skipped')} · </span>
+            )}
             {policyLabel(t, event.decision.reason)}
             {event.channel_id
               ? ` · ${props.channelNames?.[event.channel_id] ?? `#${event.channel_id}`}`

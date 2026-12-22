@@ -256,6 +256,7 @@ export interface LogInputAnalysis {
 }
 
 export interface LogOtherData {
+  output_limited?: boolean
   ip_location?: RequestOriginLocation
   status_code?: number
   error_code?: string
@@ -491,6 +492,7 @@ export interface LogOtherData {
   stream_status?: {
     status?: string
     response_status?: string
+    incomplete_reason?: string
     end_reason?: string
     error_count?: number
     end_error?: string
@@ -676,7 +678,7 @@ export interface GetLogsParams {
   live?: 1
   source?: LogSource
   category?: 'model'
-  result?: 'success' | 'failure'
+  result?: 'success' | 'failure' | 'limited'
   p?: number
   page_size?: number
   type?: number
@@ -719,7 +721,7 @@ export interface GetLogStatsParams {
   live_total?: 1
   source?: LogSource
   category?: 'model'
-  result?: 'success' | 'failure'
+  result?: 'success' | 'failure' | 'limited'
   type?: number
   username?: LogFilterValue
   token_name?: LogFilterValue

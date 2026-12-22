@@ -52,6 +52,7 @@ beforeEach(() => {
           success: true,
           data: {
             scanned: 152000,
+            execution_errors: 1,
             matched: 100023,
             p95_us: 456,
             ready: statsReady,
@@ -108,6 +109,12 @@ beforeEach(() => {
               },
               deepseek_assistant_tool_order: {
                 applied: 12,
+                execution_failed: 1,
+                skipped: 4,
+                accepted: 9,
+                rejected: 1,
+                unconfirmed: 2,
+                acceptance_rate: 90,
                 observed: 5,
                 succeeded: 8,
                 failed: 2,
@@ -189,6 +196,25 @@ test('uses final outcomes for each rule and switches to the remote node without 
   expect(row.getByText('80%')).toBeInTheDocument()
 })
 
+test('separates execution, provider acceptance and request completion', async () => {
+  mount()
+  const row = within(
+    await screen.findByRole('row', { name: /Group tool calls/ })
+  )
+  expect(await row.findByText('90%')).toBeInTheDocument()
+  expect(row.getByText('9 / 10')).toBeInTheDocument()
+  expect(row.getByText('2 unconfirmed')).toBeInTheDocument()
+  expect(row.getByText('Execution errors · 1')).toBeInTheDocument()
+  expect(row.getByText('4 skipped')).toBeInTheDocument()
+  expect(row.getByText('80%')).toBeInTheDocument()
+  expect(
+    screen.getByRole('button', { name: 'Restore missing tool call IDs' })
+  ).toBeInTheDocument()
+  expect(
+    screen.getByRole('button', { name: 'Normalize thinking aliases' })
+  ).toBeInTheDocument()
+})
+
 test('a compact screen distinguishes failed fixes from observation-only records', async () => {
   const matchMedia = window.matchMedia
   vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
@@ -199,10 +225,9 @@ test('a compact screen distinguishes failed fixes from observation-only records'
   const observed = within(
     await screen.findByRole('row', { name: /Disambiguate/ })
   )
-  expect(
-    await observed.findByText('Success after rectification')
-  ).toBeInTheDocument()
-  expect(observed.getByText('—')).toBeInTheDocument()
+  expect(await observed.findByText('Final success')).toBeInTheDocument()
+  expect(observed.getByText('Upstream acceptance')).toBeInTheDocument()
+  expect(observed.getAllByText('—')).toHaveLength(2)
   expect(observed.queryByText('0%')).not.toBeInTheDocument()
   const failed = within(
     screen.getByRole('row', { name: /Restore the next tool result/ })

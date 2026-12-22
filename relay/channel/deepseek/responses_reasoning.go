@@ -269,6 +269,10 @@ func (r responseRequest) rectify(c *gin.Context, info *relaycommon.RelayInfo, pa
 		stats.SkipReason = "canceled"
 		return edits, nil
 	}
+	if repair && disabledEffortAlias(r.effort) && stats.match(model.RectifyThinkingAlias) {
+		edits.effort, r.effort = "none", "none"
+		info.SetReasoningEffort("none")
+	}
 	if full && repair {
 		if normalized := canonicalEffort(r.effort); normalized != r.effort {
 			edits.effort = normalized
@@ -295,7 +299,7 @@ func (r responseRequest) rectify(c *gin.Context, info *relaycommon.RelayInfo, pa
 	items := make([]responseMessage, 0, 8)
 	prev := 1
 	changed, hasTools, interrupted := false, false, false
-	numberedCalls := 0
+	functionCalls := 0
 	for value := range r.input.Values() {
 		if !value.IsObject() {
 			return edits, nil
@@ -309,9 +313,7 @@ func (r responseRequest) rectify(c *gin.Context, info *relaycommon.RelayInfo, pa
 		switch item.kind {
 		case "function_call":
 			hasTools = true
-			if strings.HasPrefix(item.callID, "tool-call-") {
-				numberedCalls++
-			}
+			functionCalls++
 		case "custom_tool_call":
 			hasTools = true
 		case "item_reference":
@@ -343,7 +345,7 @@ func (r responseRequest) rectify(c *gin.Context, info *relaycommon.RelayInfo, pa
 			items = slices.DeleteFunc(items, func(m responseMessage) bool { return m.raw == "" })
 		}
 	}
-	if repair && numberedCalls > 1 && !r.stateful && stats.policy[model.RectifyRepeatedCallID] != model.RectificationOff &&
+	if repair && functionCalls > 1 && !r.stateful && stats.policy[model.RectifyRepeatedCallID] != model.RectificationOff &&
 		rectifyRepeatedCallIDs(items, &stats) {
 		changed = true
 	}
@@ -697,9 +699,8 @@ func rectifyAssistantComments(items []responseMessage, stats *rectificationPass)
 	return changed
 }
 
-// Some clients number calls from zero on each turn. Only disambiguate a
-// number reused in two independently closed, stateless groups. Never guess
-// a mapping for overlaps, missing outputs, references or custom tools.
+// A repeated ID is safe only if every occurrence belongs to a closed,
+// stateless group. Plan the whole history before renaming any result.
 func rectifyRepeatedCallIDs(items []responseMessage, stats *rectificationPass) bool {
 	uses := make(map[string]int)
 	repeated := false
@@ -707,7 +708,7 @@ func rectifyRepeatedCallIDs(items []responseMessage, stats *rectificationPass) b
 		if items[i].duplicateID {
 			return false
 		}
-		if id := items[i].callID; strings.HasPrefix(id, "tool-call-") {
+		if id := items[i].callID; id != "" {
 			uses[id]++
 			if uses[id] == 4 {
 				repeated = true
@@ -717,8 +718,8 @@ func rectifyRepeatedCallIDs(items []responseMessage, stats *rectificationPass) b
 	if !repeated {
 		return false
 	}
-	seen := make(map[string]bool)
-	changed := false
+	type pair struct{ call, output int }
+	groups := make(map[string][]pair)
 	for i := 0; i < len(items); {
 		if items[i].kind != "function_call" {
 			i++
@@ -741,26 +742,32 @@ func rectifyRepeatedCallIDs(items []responseMessage, stats *rectificationPass) b
 		}
 		for idx := start; idx < mid; idx++ {
 			id := items[idx].callID
-			suffix, ok := strings.CutPrefix(id, "tool-call-")
-			if !ok || uses[id] != 4 {
-				continue
+			if uses[id] >= 4 {
+				groups[id] = append(groups[id], pair{idx, mid + outputs[id]})
 			}
-			if _, err := strconv.ParseUint(suffix, 10, 32); err != nil {
-				continue
+		}
+	}
+	changed := false
+	for id, pairs := range groups {
+		if len(pairs)*2 != uses[id] || !toolIdentifier(id) {
+			continue
+		}
+		replacements := make([]string, 0, len(pairs)-1)
+		for _, p := range pairs[1:] {
+			replacement := id + "-replay-" + strconv.Itoa(p.call)
+			if len(replacement) > 64 || uses[replacement] != 0 {
+				break
 			}
-			if !seen[id] {
-				seen[id] = true
-				continue
-			}
-			updated := id + "-replay-" + strconv.Itoa(idx)
-			if uses[updated] != 0 || !stats.match(model.RectifyRepeatedCallID) {
-				continue
-			}
-			out := mid + outputs[id]
-			for _, n := range []int{idx, out} {
+			replacements = append(replacements, replacement)
+		}
+		if len(replacements) != len(pairs)-1 || !stats.match(model.RectifyRepeatedCallID) {
+			continue
+		}
+		for i, p := range pairs[1:] {
+			for _, n := range []int{p.call, p.output} {
 				key := ojson.Get(items[n].raw, "call_id")
-				items[n].raw = replaceJSONString(items[n].raw, key.Index, len(key.Raw), updated)
-				items[n].callID = updated
+				items[n].raw = replaceJSONString(items[n].raw, key.Index, len(key.Raw), replacements[i])
+				items[n].callID = replacements[i]
 			}
 			changed = true
 		}

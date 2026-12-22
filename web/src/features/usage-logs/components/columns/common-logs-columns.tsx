@@ -383,7 +383,7 @@ function hasLogEventDetail(log: UsageLog, isAdmin: boolean): boolean {
   const other = getLogMetadata(log)
   return Boolean(
     getRequestFailureCategory(other) ||
-    isFailedStreamResponse(other?.stream_status) ||
+    isFailedStreamResponse(other?.stream_status, other?.output_limited) ||
     other?.retry_decision ||
     other?.is_system_prompt_overwritten ||
     isViolationFeeLog(other) ||
@@ -987,7 +987,7 @@ export function useCommonLogsColumns(
       const failureCategory = getRequestFailureCategory(other)
       const failedRequest =
         log.type === LOG_TYPE_ENUM.ERROR ||
-        isFailedStreamResponse(other?.stream_status) ||
+        isFailedStreamResponse(other?.stream_status, other?.output_limited) ||
         failureCategory !== undefined
       if (failedRequest) {
         const failureReason =
@@ -1022,6 +1022,12 @@ export function useCommonLogsColumns(
                   : failure.label
               )}
             </span>
+          </span>
+        )
+      } else if (other?.output_limited) {
+        detailPreview = (
+          <span className='text-info truncate'>
+            {t('Output limit reached')}
           </span>
         )
       } else if (primary) {

@@ -72,7 +72,7 @@ export function LogRequestDiagnostics(props: {
   if (
     log.type === 5 ||
     failureCategory ||
-    isFailedStreamResponse(other?.stream_status) ||
+    isFailedStreamResponse(other?.stream_status, other?.output_limited) ||
     getRetryDecisionReason(other?.retry_decision, t)
   ) {
     panels.push(

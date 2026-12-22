@@ -15,6 +15,13 @@ export type Settings = z.infer<typeof settingsSchema>
 export type Mode = z.infer<typeof ruleMode>
 export type RuleActivity = {
   applied: number
+  execution_failed?: number
+  skipped?: number
+  accepted?: number
+  rejected?: number
+  unconfirmed?: number
+  acceptance_rate?: number | null
+  limited?: number
   observed: number
   succeeded: number
   failed: number
@@ -24,6 +31,7 @@ export type RuleActivity = {
 }
 export type ActivityTotals = {
   scanned: number
+  execution_errors?: number
   matched: number
   last_log_at: number
   p95_us: number | null

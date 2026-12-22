@@ -42,7 +42,10 @@ export function RequestFailureSummary(props: {
   const { t, i18n } = useTranslation()
   const metadata = props.metadata
   const firstResponseMs = metadata?.frt
-  const failedStream = isFailedStreamResponse(metadata?.stream_status)
+  const failedStream = isFailedStreamResponse(
+    metadata?.stream_status,
+    metadata?.output_limited
+  )
   const retryReason = getRetryDecisionReason(metadata?.retry_decision, t)
   const category = getRequestFailureCategory(metadata)
   if (props.error === undefined && !failedStream && !retryReason && !category) {

@@ -51,7 +51,7 @@ func (f LogFilter) Validate() error {
 	if f.Category != "" && f.Category != "model" {
 		return common.NewMessage("Invalid parameters")
 	}
-	if f.Result != "" && f.Result != "success" && f.Result != "failure" {
+	if f.Result != "" && f.Result != "success" && f.Result != "failure" && f.Result != "limited" {
 		return common.NewMessage("Invalid parameters")
 	}
 	if f.Source == LogSourceTest && (f.Category == "model" || f.Result != "") {
@@ -100,25 +100,63 @@ func logResultCaseSQL(logType string) string {
 		" ELSE 'success' END"
 }
 
+// Only an explicit terminal or an exact, positive match in older Responses
+// logs is a cap. Failed/canceled reads and moderation must remain separate.
+func logOutputLimitSQL() string {
+	response := logTransportFact("string", "stream_status", "response_status")
+	reason := logTransportFact("string", "stream_status", "incomplete_reason")
+	status := logTransportFact("string", "stream_status", "status")
+	end := logTransportFact("string", "stream_status", "end_reason")
+	limit := logTransportFact("number", "model_parameters", "max_output_tokens")
+	predicate := "CASE WHEN logs.type=2 AND " + response + "='incomplete' AND " + status + " <> 'error' AND " +
+		end + " IN ('','done','eof','handler_stop') AND (" + reason + "='max_output_tokens' OR (" + reason +
+		"='' AND logs.completion_tokens > 0 AND " + limit + "=logs.completion_tokens)) THEN 1 ELSE 0 END"
+	if common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+		// The v1 result function safely handles malformed JSON. Guard the
+		// cast even if PostgreSQL reorders the predicates of the outer query.
+		return "CASE WHEN logs.type=2 AND " + logResultFilterSQL() + "='failure' THEN (SELECT " + predicate +
+			" FROM (SELECT logs.other::jsonb AS facts OFFSET 0) AS metadata) ELSE 0 END"
+	}
+	return predicate
+}
+
+func outputLimitReached(reason, status, end string, maxOutput, output int64) bool {
+	if status == "error" || !slices.Contains([]string{"", "done", "eof", "handler_stop"}, end) {
+		return false
+	}
+	return reason == "max_output_tokens" || reason == "" && output > 0 && maxOutput == output
+}
+
 func appendLogErrorSummary(log *Log) {
 	if log.Type != LogTypeConsume && log.Type != LogTypeError {
 		return
 	}
+	limited := false
 	if log.Type == LogTypeConsume {
 		// Successful rows can contain large captured bodies. Inspect only
 		// the outcome before allocating a map of the entire metadata payload.
 		var outcome struct {
 			Status struct {
-				Status         string `json:"status"`
-				ResponseStatus string `json:"response_status"`
-				EndError       string `json:"end_error"`
-				EndReason      string `json:"end_reason"`
+				Status           string `json:"status"`
+				ResponseStatus   string `json:"response_status"`
+				IncompleteReason string `json:"incomplete_reason"`
+				EndError         string `json:"end_error"`
+				EndReason        string `json:"end_reason"`
 			} `json:"stream_status"`
 		}
 		if common.UnmarshalJsonStr(log.Other, &outcome) != nil || outcome.Status.ResponseStatus == "completed" {
 			return
 		}
 		status := outcome.Status
+		if status.ResponseStatus == "incomplete" {
+			var params struct {
+				Parameters struct {
+					MaxOutput int64 `json:"max_output_tokens"`
+				} `json:"model_parameters"`
+			}
+			_ = common.UnmarshalJsonStr(log.Other, &params)
+			limited = outputLimitReached(status.IncompleteReason, status.Status, status.EndReason, params.Parameters.MaxOutput, int64(log.CompletionTokens))
+		}
 		if !slices.Contains([]string{"failed", "incomplete", "cancelled"}, status.ResponseStatus) {
 			if status.Status == "ok" || status.EndError == "" && !slices.Contains([]string{"timeout", "client_gone", "scanner_error", "panic", "ping_fail"}, status.EndReason) {
 				return
@@ -134,15 +172,20 @@ func appendLogErrorSummary(log *Log) {
 		metadata = nil
 		summaryMetadata = ""
 	}
-	encoded, err := common.Marshal(operation_setting.ClassifyRequestError(log.Content, summaryMetadata))
-	if err != nil {
-		return
-	}
 	if metadata == nil {
 		metadata = make(map[string]common.RawMessage)
 	}
-	metadata["error_summary"] = encoded
-	if encoded, err = common.Marshal(metadata); err == nil {
+	if limited {
+		delete(metadata, "error_summary")
+		metadata["output_limited"] = common.RawMessage("true")
+	} else {
+		encoded, err := common.Marshal(operation_setting.ClassifyRequestError(log.Content, summaryMetadata))
+		if err != nil {
+			return
+		}
+		metadata["error_summary"] = encoded
+	}
+	if encoded, err := common.Marshal(metadata); err == nil {
 		log.Other = string(encoded)
 	}
 }

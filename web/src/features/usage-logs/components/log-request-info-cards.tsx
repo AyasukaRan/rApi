@@ -235,7 +235,9 @@ export function LogRequestInfoCards(props: {
           },
           {
             label: t('Stream Status'),
-            value: observed?.response_status || observed?.status,
+            value: other?.output_limited
+              ? t('Output limit reached')
+              : observed?.response_status || observed?.status,
           },
         ]}
       />

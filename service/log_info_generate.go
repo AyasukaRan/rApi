@@ -217,20 +217,37 @@ func appendRequestPluginRecord(relayInfo *relaycommon.RelayInfo, other *model.Lo
 }
 
 func appendStreamStatus(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other *model.LogOther) {
-	if relayInfo == nil || other == nil || (!relayInfo.IsStream && !relayInfo.UpstreamStreamBuffered) || relayInfo.StreamStatus == nil {
+	if relayInfo == nil || other == nil || relayInfo.StreamStatus == nil {
 		return
 	}
 	ss := relayInfo.StreamStatus
+	outcome := ss.OutcomeSnapshot()
+	if !relayInfo.IsStream && !relayInfo.UpstreamStreamBuffered &&
+		!(relayInfo.GetChannelType() == constant.ChannelTypeDeepSeek && outcome.Response == relaycommon.ResponseOutcomeIncomplete) {
+		return
+	}
 	status := "ok"
-	if !ss.IsNormalEnd() || ss.HasErrors() || ss.ResponseFailed() {
+	if !ss.IsNormalEnd() || outcome.HasErrors || outcome.Response == relaycommon.ResponseOutcomeFailed {
 		status = "error"
 	}
 	streamInfo := map[string]any{
 		"status":     status,
 		"end_reason": string(ss.EndReason),
 	}
-	if outcome := ss.ResponseOutcome(); outcome != "" {
-		streamInfo["response_status"] = outcome
+	if outcome.Response != "" {
+		streamInfo["response_status"] = string(outcome.Response)
+	}
+	if outcome.Response == relaycommon.ResponseOutcomeIncomplete {
+		// Never publish free-form provider text or infer a budget from an
+		// explicit content-policy or other non-limit terminal.
+		switch outcome.IncompleteReason {
+		case "max_output_tokens", "max_tokens":
+			streamInfo["incomplete_reason"] = "max_output_tokens"
+		case "content_filter", "safety", "content_policy_violation":
+			streamInfo["incomplete_reason"] = "content_filter"
+		default:
+			streamInfo["incomplete_reason"] = "unknown"
+		}
 	}
 	if ss.EndError != nil {
 		streamInfo["end_error"] = relayLogErrorText(ctx, relayInfo, ss.EndError.Error())

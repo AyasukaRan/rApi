@@ -23,6 +23,8 @@ const (
 	RectifyJSONPrompt
 	RectifyOutputBudget
 	RectifyInlineImage
+	RectifyMissingCallID
+	RectifyThinkingAlias
 	RectificationRuleCount
 )
 
@@ -38,6 +40,8 @@ var rectificationNames = [RectificationRuleCount]string{
 	RectifyJSONPrompt:     "deepseek_json_prompt",
 	RectifyOutputBudget:   "deepseek_reduce_output_limit",
 	RectifyInlineImage:    "deepseek_inline_image",
+	RectifyMissingCallID:  "deepseek_missing_call_id",
+	RectifyThinkingAlias:  "deepseek_thinking_alias",
 }
 
 func (r RectificationRule) Name() string { return rectificationNames[r] }
@@ -59,8 +63,6 @@ func defaultRectificationOptions(options map[string]string) {
 	for _, name := range rectificationNames {
 		options[rectificationPrefix+name] = "apply"
 	}
-	// Rewriting identifiers can affect clients that persist references.
-	options[rectificationPrefix+RectifyRepeatedCallID.Name()] = "observe"
 }
 
 func buildRectificationPolicy(raw map[string]string) (RectificationPolicy, error) {

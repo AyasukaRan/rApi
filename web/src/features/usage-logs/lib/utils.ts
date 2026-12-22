@@ -80,6 +80,9 @@ export function getLogTypeConfig(
   metadata?: LogOtherData | null
 ) {
   if (isTimingLogType(type)) {
+    if (isConsumeLogType(type) && metadata?.output_limited) {
+      return { value: type, label: 'Output limit', color: 'info' }
+    }
     const category = getRequestFailureCategory(metadata)
     if (category === 'canceled') {
       return { value: type, label: 'Request canceled', color: 'neutral' }
@@ -211,7 +214,9 @@ export function buildApiParams(config: {
     ...(isAdmin && config.source === 'test' ? { source: 'test' } : {}),
     ...(config.source !== 'test' ? { category: 'model' } : {}),
     ...(config.source !== 'test' &&
-    (searchParams.result === 'success' || searchParams.result === 'failure')
+    (searchParams.result === 'success' ||
+      searchParams.result === 'failure' ||
+      searchParams.result === 'limited')
       ? { result: searchParams.result }
       : {}),
     p: page,

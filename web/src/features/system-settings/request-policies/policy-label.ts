@@ -13,6 +13,13 @@ export function policyLabel(
   switch (value) {
     case 'deepseek_rectifier_v1':
       return t('DeepSeek request rectification')
+    case 'missing_tool_name':
+      return t('The function name could not be verified')
+    case 'rectify_failed':
+    case 'edit_failed':
+      return t('Rule execution failed')
+    case 'skip':
+      return t('Skipped')
     case 'upstream_failure':
       return t('Upstream request failed')
     case 'request_failed':

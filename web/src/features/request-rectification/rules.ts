@@ -39,12 +39,30 @@ export const rules = [
     id: 'deepseek_repeated_call_id',
     title: 'Disambiguate repeated call IDs',
     description:
-      'Rename the second pair only when two complete, independent tool groups reuse the same numbered ID.',
+      'Keep the first ID and rename later pairs only when every call has a unique result in a complete, stateless group.',
     protocols: ['Responses'],
     before:
       'call tool-call-0 · output tool-call-0 · call tool-call-0 · output tool-call-0',
     after:
       'call tool-call-0 · output tool-call-0 · call tool-call-0-replay-2 · output tool-call-0-replay-2',
+  },
+  {
+    id: 'deepseek_missing_call_id',
+    title: 'Restore missing tool call IDs',
+    description:
+      'Pair a single unmatched call and result. Only use a function name explicitly supplied by the call or its result.',
+    protocols: ['Chat Completions'],
+    before: 'lookup(id: a) · fetch(id: ?) · result(a) · result(?)',
+    after: 'lookup(id: a) · fetch(id: b) · result(a) · result(b)',
+  },
+  {
+    id: 'deepseek_thinking_alias',
+    title: 'Normalize thinking aliases',
+    description:
+      'Translate equivalent thinking switches and effort names. Keep conflicting settings and unknown values unchanged.',
+    protocols: ['Chat Completions', 'Messages', 'Responses'],
+    before: 'thinking.type = off · reasoning.effort = off',
+    after: 'thinking.type = disabled · reasoning.effort = none',
   },
   {
     id: 'deepseek_reduce_output_limit',

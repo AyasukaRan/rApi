@@ -73,6 +73,17 @@ describe('request failure summaries', () => {
       expect(getLogTypeConfig(5, 'usage', metadata).label).toBe(label)
     }
   )
+  test('a capped response is distinct from an interrupted stream', () => {
+    const stream = { status: 'ok', response_status: 'incomplete' }
+    expect(
+      getLogTypeConfig(2, 'usage', {
+        output_limited: true,
+        stream_status: stream,
+      }).label
+    ).toBe('Output limit')
+    expect(isFailedStreamResponse(stream, true)).toBe(false)
+    expect(isFailedStreamResponse(stream, false)).toBe(true)
+  })
   test('an incomplete model response fails even when transport ended normally', () => {
     expect(
       isFailedStreamResponse({ status: 'ok', response_status: 'incomplete' })

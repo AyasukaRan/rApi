@@ -9,24 +9,32 @@ import (
 	"github.com/MoeForge/moego/ojson"
 )
 
-// Applied includes client cancellations. Only terminal successes and failures
-// are eligible for the rate. Observation never changes that denominator.
+// One request may be accepted by the provider and still fail in transit.
+// Keep execution, parameter acceptance and the final response independent.
 type RectificationCounts struct {
-	Applied     int      `json:"applied"`
-	Observed    int      `json:"observed"`
-	Succeeded   int      `json:"succeeded"`
-	Failed      int      `json:"failed"`
-	Canceled    int      `json:"canceled"`
-	SuccessRate *float64 `json:"success_rate"`
-	LastAt      int64    `json:"last_at"`
+	Applied         int      `json:"applied"`
+	ExecutionFailed int      `json:"execution_failed"`
+	Skipped         int      `json:"skipped"`
+	Accepted        int      `json:"accepted"`
+	Rejected        int      `json:"rejected"`
+	Unconfirmed     int      `json:"unconfirmed"`
+	AcceptanceRate  *float64 `json:"acceptance_rate"`
+	Limited         int      `json:"limited"`
+	Observed        int      `json:"observed"`
+	Succeeded       int      `json:"succeeded"`
+	Failed          int      `json:"failed"`
+	Canceled        int      `json:"canceled"`
+	SuccessRate     *float64 `json:"success_rate"`
+	LastAt          int64    `json:"last_at"`
 }
 
 type RectificationTotals struct {
-	Scanned   int                            `json:"scanned"`
-	Matched   int                            `json:"matched"`
-	LastLogAt int64                          `json:"last_log_at"`
-	P95US     *int64                         `json:"p95_us"`
-	Rules     map[string]RectificationCounts `json:"rules"`
+	Scanned         int                            `json:"scanned"`
+	ExecutionErrors int                            `json:"execution_errors"`
+	Matched         int                            `json:"matched"`
+	LastLogAt       int64                          `json:"last_log_at"`
+	P95US           *int64                         `json:"p95_us"`
+	Rules           map[string]RectificationCounts `json:"rules"`
 }
 
 type RectificationNode struct {
@@ -52,21 +60,26 @@ const _ ruleMask = 1 << (RectificationRuleCount - 1)
 // across minute boundaries. Store only a digest for the matching requests,
 // never raw request IDs, tool arguments, diagnostic text or captured bodies.
 type rectificationHit struct {
-	Key      string   `json:"k,omitempty"`
-	At       int64    `json:"t"`
-	Applied  ruleMask `json:"a,omitempty"`
-	Observed ruleMask `json:"o,omitempty"`
-	Outcome  string   `json:"r"`
+	Key             string   `json:"k,omitempty"`
+	At              int64    `json:"t"`
+	Applied         ruleMask `json:"a,omitempty"`
+	Observed        ruleMask `json:"o,omitempty"`
+	Skipped         ruleMask `json:"s,omitempty"`
+	ExecutionFailed ruleMask `json:"e,omitempty"`
+	Accepted        ruleMask `json:"p,omitempty"`
+	Rejected        ruleMask `json:"v,omitempty"`
+	Outcome         string   `json:"r"`
 }
 
 type rectificationMinuteNode struct {
-	Scanned   int
-	LastLogAt int64
-	Durations []int64
-	Hits      []rectificationHit
+	Scanned         int
+	ExecutionErrors int
+	LastLogAt       int64
+	Durations       []int64
+	Hits            []rectificationHit
 }
 
-func rectificationOutcome(kind int, other string, decision string) string {
+func rectificationOutcome(kind int, other string, decision string, output int64) string {
 	stream := ojson.Get(other, "stream_status")
 	response := stream.Get("response_status").Str
 	status := ojson.Get(other, "status_code").Int()
@@ -78,6 +91,10 @@ func rectificationOutcome(kind int, other string, decision string) string {
 		return "failed"
 	case response == "cancelled" || response != "completed" && reason == "client_gone":
 		return "canceled"
+	case kind == LogTypeConsume && status < 400 && response == "incomplete" && outputLimitReached(
+		stream.Get("incomplete_reason").Str, stream.Get("status").Str, reason,
+		ojson.Get(other, "model_parameters.max_output_tokens").Int(), output):
+		return "limited"
 	case kind == LogTypeError || status >= 400 || response == "incomplete":
 		return "failed"
 	case response == "completed":
@@ -91,7 +108,7 @@ func rectificationOutcome(kind int, other string, decision string) string {
 	}
 }
 
-func (m *rectificationMinute) addLog(at int64, kind int, requestID, other string) {
+func (m *rectificationMinute) addLog(at int64, kind int, requestID, other string, output int64) {
 	node := strings.TrimSpace(ojson.Get(other, "root_info.node_name").Str)
 	if node == "" {
 		node = strings.TrimSpace(ojson.Get(other, "admin_info.node_name").Str)
@@ -115,13 +132,28 @@ func (m *rectificationMinute) addLog(at int64, kind int, requestID, other string
 	// A retry log on its own contains no final result.
 	before := len(part.Durations)
 	var action string
+	var current ruleMask
+	passFailed := false
 	hit := rectificationHit{At: at}
 	for event := range policy.Values() {
 		decision := event.Get("decision")
 		action = decision.Get("action").Str
+		if action == "attempt" {
+			current = 0
+		}
+		if action == "failure" && event.Get("error_source").Str == "upstream" {
+			switch event.Get("status").Int() {
+			case 400, 422:
+				hit.Rejected |= current
+			}
+		}
 		if d := event.Get("rectification.duration_us"); d.Type == ojson.Number {
 			if us := d.Int(); us >= 0 {
 				part.Durations = append(part.Durations, us)
+			}
+			switch event.Get("rectification.skip_reason").Str {
+			case "internal_error", "edit_failed":
+				passFailed = true
 			}
 		}
 		if decision.Get("source").Str != "deepseek_rectifier_v1" {
@@ -131,21 +163,37 @@ func (m *rectificationMinute) addLog(at int64, kind int, requestID, other string
 		if i < 0 {
 			continue
 		}
+		bit := ruleMask(1) << i
 		switch action {
 		case "rectify":
-			hit.Applied |= 1 << i
+			hit.Applied |= bit
+			// Only the last attempt that applied this rule can establish
+			// its acceptance. A successful fallback may use another provider.
+			hit.Rejected &^= bit
+			current |= bit
 		case "observe":
-			hit.Observed |= 1 << i
+			hit.Observed |= bit
+		case "skip":
+			hit.Skipped |= bit
+		case "rectify_failed":
+			hit.ExecutionFailed |= bit
+			passFailed = true
 		}
 	}
 	if kind == LogTypeError && (action == "retry" || action != "stop" && strings.HasPrefix(ojson.Get(other, "retry_decision.action").Str, "retry")) {
 		part.Durations = part.Durations[:before]
 		return
 	}
-	if hit.Applied|hit.Observed == 0 {
+	if passFailed {
+		part.ExecutionErrors++
+	}
+	if hit.Applied|hit.Observed|hit.ExecutionFailed|hit.Skipped == 0 {
 		return
 	}
-	hit.Outcome = rectificationOutcome(kind, other, action)
+	if status := ojson.Get(other, "admin_info.deepseek_upstream_http_status").Int(); status >= 200 && status < 300 {
+		hit.Accepted = current &^ hit.Rejected
+	}
+	hit.Outcome = rectificationOutcome(kind, other, action, output)
 	if requestID != "" {
 		sum := sha256.Sum256([]byte(requestID))
 		hit.Key = hex.EncodeToString(sum[:16])
@@ -171,13 +219,21 @@ func (a *rectificationAccumulator) addHit(hit rectificationHit) {
 	a.Matched++
 	for i, name := range rectificationNames {
 		bit := ruleMask(1) << i
-		if (hit.Applied|hit.Observed)&bit == 0 {
+		if (hit.Applied|hit.Observed|hit.ExecutionFailed|hit.Skipped)&bit == 0 {
 			continue
 		}
 		counts := a.Rules[name]
 		counts.LastAt = max(counts.LastAt, hit.At)
 		if hit.Applied&bit != 0 {
 			counts.Applied++
+			switch {
+			case hit.Accepted&bit != 0:
+				counts.Accepted++
+			case hit.Rejected&bit != 0:
+				counts.Rejected++
+			default:
+				counts.Unconfirmed++
+			}
 			switch hit.Outcome {
 			case "succeeded":
 				counts.Succeeded++
@@ -185,7 +241,13 @@ func (a *rectificationAccumulator) addHit(hit rectificationHit) {
 				counts.Failed++
 			case "canceled":
 				counts.Canceled++
+			case "limited":
+				counts.Limited++
 			}
+		} else if hit.ExecutionFailed&bit != 0 {
+			counts.ExecutionFailed++
+		} else if hit.Skipped&bit != 0 {
+			counts.Skipped++
 		} else {
 			counts.Observed++
 		}
@@ -197,11 +259,15 @@ func (a *rectificationAccumulator) addHit(hit rectificationHit) {
 // either percentages or minute percentiles would overweight quiet periods.
 func (a *rectificationAccumulator) totals() RectificationTotals {
 	for name, counts := range a.Rules {
+		if known := counts.Accepted + counts.Rejected; known > 0 {
+			rate := 100 * float64(counts.Accepted) / float64(known)
+			counts.AcceptanceRate = &rate
+		}
 		if eligible := counts.Succeeded + counts.Failed; eligible > 0 {
 			rate := 100 * float64(counts.Succeeded) / float64(eligible)
 			counts.SuccessRate = &rate
-			a.Rules[name] = counts
 		}
+		a.Rules[name] = counts
 	}
 	if len(a.times) > 0 {
 		keys := make([]int64, 0, len(a.times))
@@ -238,6 +304,7 @@ func (p *RectificationRollup) report(end int64) RectificationActivity {
 				nodes[name] = a
 			}
 			a.Scanned += part.Scanned
+			a.ExecutionErrors += part.ExecutionErrors
 			a.LastLogAt = max(a.LastLogAt, part.LastLogAt)
 			for _, us := range part.Durations {
 				a.times[us]++
@@ -253,6 +320,10 @@ func (p *RectificationRollup) report(end int64) RectificationActivity {
 				if previous.At > hit.At || previous.At == hit.At && previous.Outcome == "succeeded" {
 					previous, hit = hit, previous
 				}
+				hit.Accepted |= previous.Accepted &^ hit.Applied
+				hit.Rejected |= previous.Rejected &^ hit.Applied
+				hit.Skipped |= previous.Skipped
+				hit.ExecutionFailed |= previous.ExecutionFailed
 				hit.Applied |= previous.Applied
 				hit.Observed |= previous.Observed
 				a.requests[hit.Key] = hit
@@ -270,6 +341,7 @@ func (p *RectificationRollup) report(end int64) RectificationActivity {
 		}
 		all.LastLogAt = max(all.LastLogAt, a.LastLogAt)
 		all.Scanned += a.Scanned
+		all.ExecutionErrors += a.ExecutionErrors
 		report.Nodes = append(report.Nodes, RectificationNode{Node: name, RectificationTotals: a.totals()})
 	}
 	slices.SortFunc(report.Nodes, func(a, b RectificationNode) int { return strings.Compare(a.Node, b.Node) })

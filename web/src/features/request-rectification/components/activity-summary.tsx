@@ -55,6 +55,17 @@ export function ActivitySummary(props: ActivitySummaryProps) {
                   </strong>
                 </span>
               )}
+              {stats.execution_errors != null && (
+                <span
+                  className={cn(
+                    stats.execution_errors > 0 && 'text-destructive'
+                  )}
+                >
+                  {t('Execution errors · {{countText}}', {
+                    countText: formatNumber(stats.execution_errors, locale),
+                  })}
+                </span>
+              )}
               {props.asOf && (
                 <span>
                   {t('Counted through {{time}}', {
@@ -94,7 +105,7 @@ export function ActivitySummary(props: ActivitySummaryProps) {
       {stats && (
         <p>
           {t(
-            'Each applied rule counts the final request result once. Success rates exclude observations and client cancellations.'
+            'Acceptance counts confirmed upstream decisions. Final success excludes client cancellations and output limits. Each request counts once per rule.'
           )}
         </p>
       )}

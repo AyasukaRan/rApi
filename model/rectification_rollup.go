@@ -12,7 +12,7 @@ import (
 
 const (
 	rectificationDay     int64 = 24 * 60 * 60
-	rectificationVersion       = 1
+	rectificationVersion       = 2
 )
 
 // RectificationSnapshot is a disposable projection on the primary database,
@@ -29,7 +29,7 @@ func RecentRectificationActivity(ctx context.Context) (*RectificationActivity, e
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var row RectificationSnapshot
-	if err := DB.WithContext(ctx).Where("bucket = ? AND version = ?", 0, rectificationVersion).Limit(1).Find(&row).Error; err != nil {
+	if err := DB.WithContext(ctx).Where("bucket = ? AND version IN ?", 0, []int{1, rectificationVersion}).Limit(1).Find(&row).Error; err != nil {
 		return nil, err
 	}
 	report := &RectificationActivity{RectificationTotals: RectificationTotals{Rules: make(map[string]RectificationCounts)}, Nodes: []RectificationNode{}}
@@ -37,7 +37,7 @@ func RecentRectificationActivity(ctx context.Context) (*RectificationActivity, e
 		if err := common.Unmarshal(row.Payload, report); err != nil {
 			return nil, err
 		}
-		report.Stale = report.AsOf < common.GetTimestamp()-180
+		report.Stale = row.Version != rectificationVersion || report.AsOf < common.GetTimestamp()-180
 	}
 	return report, nil
 }
@@ -120,7 +120,7 @@ func (p *RectificationRollup) restore(ctx context.Context, start, end int64) err
 func projectRectificationMinute(ctx context.Context, source rectificationSource) (*rectificationMinute, error) {
 	db := LOG_DB.WithContext(ctx)
 	q := db.Model(&Log{}).Table("?", clause.Table{Name: db.NamingStrategy.TableName("logs"), Alias: "logs"}).
-		Select("created_at", "type", "request_id", "other").
+		Select("created_at", "type", "request_id", "other", "completion_tokens").
 		Where("created_at >= ? AND created_at < ? AND type IN ?", source.Bucket, source.Bucket+60, []int{LogTypeConsume, LogTypeError})
 	rows, err := applyLogSourceFilter(q).Rows()
 	if err != nil {
@@ -132,10 +132,11 @@ func projectRectificationMinute(ctx context.Context, source rectificationSource)
 		var at int64
 		var kind int
 		var request, other sql.NullString
-		if err := rows.Scan(&at, &kind, &request, &other); err != nil {
+		var output sql.NullInt64
+		if err := rows.Scan(&at, &kind, &request, &other, &output); err != nil {
 			return nil, err
 		}
-		m.addLog(at, kind, request.String, other.String)
+		m.addLog(at, kind, request.String, other.String, output.Int64)
 	}
 	return m, rows.Err()
 }

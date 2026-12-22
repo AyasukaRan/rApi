@@ -308,7 +308,9 @@ it('lets mobile users select a long group name inside the filter drawer and subm
   const originalMatchMedia = window.matchMedia
   vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
     ...originalMatchMedia(query),
-    matches: query === '(max-width: 640px)',
+    matches: query
+      .split(',')
+      .some((part) => Number(part.match(/max-width:\s*(\d+)px/)?.[1]) >= 390),
   }))
   const longGroup = 'enterprise-team-with-a-long-group-name'
   const router = await renderFilter('/usage-logs/common', {

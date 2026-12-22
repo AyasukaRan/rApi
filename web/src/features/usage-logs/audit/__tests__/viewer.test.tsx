@@ -184,7 +184,13 @@ it.each([false, true])(
     const matchMedia = window.matchMedia.bind(window)
     vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
       ...matchMedia(query),
-      matches: mobile && query === '(max-width: 640px)',
+      matches:
+        mobile &&
+        query
+          .split(',')
+          .some(
+            (part) => Number(part.match(/max-width:\s*(\d+)px/)?.[1]) >= 390
+          ),
     }))
     const name = 'production-europe-primary-customer-routing-token'
     vi.spyOn(api, 'get').mockResolvedValue({
@@ -822,7 +828,9 @@ it('mobile access history keeps pagination visible and puts result filters in a 
     const matchMedia = window.matchMedia.bind(window)
     vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
       ...matchMedia(query),
-      matches: query === '(max-width: 640px)',
+      matches: query
+        .split(',')
+        .some((part) => Number(part.match(/max-width:\s*(\d+)px/)?.[1]) >= 390),
     }))
     const get = vi.spyOn(api, 'get').mockResolvedValue({
       data: { success: true, data: { items: [], total: 0 } },

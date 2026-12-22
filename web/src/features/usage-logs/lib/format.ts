@@ -753,9 +753,17 @@ export function getRetryDecisionReason(
 
 /** A completed response can still contain recoverable stream diagnostics. */
 export function isFailedStreamResponse(
-  status: LogOtherData['stream_status']
+  status: LogOtherData['stream_status'],
+  limited = false
 ): boolean {
   if (!status) return false
+  if (
+    limited &&
+    status.response_status === 'incomplete' &&
+    status.status !== 'error'
+  ) {
+    return false
+  }
   if (status.response_status === 'completed') return false
   if (
     ['failed', 'incomplete', 'cancelled'].includes(status.response_status ?? '')
