@@ -16,13 +16,24 @@ export type Mode = z.infer<typeof ruleMode>
 export type RuleActivity = {
   applied: number
   observed: number
+  succeeded: number
+  failed: number
+  canceled: number
+  success_rate: number | null
   last_at: number
 }
-export type Activity = {
+export type ActivityTotals = {
   scanned: number
   matched: number
+  last_log_at: number
   p95_us: number | null
   rules: Record<string, RuleActivity>
+}
+export type Activity = ActivityTotals & {
+  ready: boolean
+  as_of: number
+  stale: boolean
+  nodes: (ActivityTotals & { node: string })[]
 }
 
 export function readSettings(config: PolicyConfig): Settings | null {

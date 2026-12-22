@@ -74,29 +74,7 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.AutoMigrate(&Option{}))
 			require.NoError(t, db.AutoMigrate(&Option{}))
 			t.Run("rectification activity from log database", func(t *testing.T) {
-				previousLog, logType := LOG_DB, common.LogDatabaseType()
-				LOG_DB = db
-				common.SetLogDatabaseType(common.DatabaseType(dialect))
-				t.Cleanup(func() {
-					LOG_DB = previousLog
-					common.SetLogDatabaseType(logType)
-					require.NoError(t, db.Migrator().DropTable(&Log{}))
-				})
-				require.NoError(t, db.AutoMigrate(&Log{}))
-				const event = `{"decision":{"source":"deepseek_rectifier_v1","action":"rectify"},"rule":"deepseek_chat_tool_order"}`
-				now := common.GetTimestamp()
-				require.NoError(t, db.Create(&[]Log{
-					{CreatedAt: now - 7, Type: LogTypeConsume, Other: `{"admin_info":{"request_policy":[{"rectification":{"duration_us":420}},` + event + `,` + event + `]}}`},
-					{CreatedAt: now - 1, Type: LogTypeError, Other: `{"admin_info":{"request_policy":[{"rectification":{"duration_us":760}}]}}`},
-					{CreatedAt: now - 2, Type: LogTypeManage, Other: `{"admin_info":{"request_policy":[` + event + `]}}`},
-				}).Error)
-				report, err := RecentRectificationActivity(t.Context())
-				require.NoError(t, err)
-				assert.Equal(t, 2, report.Scanned)
-				assert.Equal(t, 1, report.Matched)
-				require.NotNil(t, report.P95US)
-				assert.Equal(t, int64(760), *report.P95US)
-				assert.Equal(t, RectificationCounts{Applied: 1, LastAt: now - 7}, report.Rules["deepseek_chat_tool_order"])
+				testRectificationActivityWindow(t, db, dialect)
 			})
 			var version string
 			query := "SELECT version()"
@@ -194,4 +172,106 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "strict", CurrentRequestPolicy().Affinity.SessionMode, "a failed save keeps the persisted global mode")
 		})
 	}
+}
+
+func testRectificationActivityWindow(t *testing.T, db *gorm.DB, dialect string) {
+	previousLog, logType := LOG_DB, common.LogDatabaseType()
+	LOG_DB = db
+	common.SetLogDatabaseType(common.DatabaseType(dialect))
+	t.Cleanup(func() {
+		LOG_DB = previousLog
+		common.SetLogDatabaseType(logType)
+		require.NoError(t, db.Migrator().DropTable(&Log{}, &RectificationSnapshot{}))
+	})
+	require.NoError(t, db.AutoMigrate(&Log{}, &RectificationSnapshot{}))
+	var projector RectificationRollup
+	const event = `{"decision":{"source":"deepseek_rectifier_v1","action":"rectify"},"rule":"deepseek_chat_tool_order"}`
+	const name = "deepseek_chat_tool_order"
+	const now int64 = 1797919200
+	const remote = `"root_info":{"node_name":"ran-us2b"}`
+	pending, err := RecentRectificationActivity(t.Context())
+	require.NoError(t, err)
+	assert.False(t, pending.Ready)
+	require.NoError(t, db.Create(&[]Log{
+		{CreatedAt: now - 7, Type: LogTypeConsume, RequestId: "shared", Other: `{` + remote + `,"admin_info":{"request_policy":[{"rectification":{"duration_us":420}},` + event + `,` + event + `]}}`},
+		{CreatedAt: now - 1, Type: LogTypeError, Other: `{"admin_info":{"request_policy":[{"rectification":{"duration_us":760}}]}}`},
+		{CreatedAt: now - 2, Type: LogTypeManage, Other: `{"admin_info":{"request_policy":[` + event + `]}}`},
+	}).Error)
+	require.NoError(t, projector.Refresh(t.Context(), now))
+	report, err := RecentRectificationActivity(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 2, report.Scanned)
+	assert.Equal(t, 1, report.Matched)
+	require.NotNil(t, report.P95US)
+	assert.Equal(t, int64(760), *report.P95US)
+	perfect := 100.0
+	assert.Equal(t, RectificationCounts{Applied: 1, Succeeded: 1, SuccessRate: &perfect, LastAt: now - 7}, report.Rules[name])
+	// A quiet rule on a remote node must remain visible after a busy
+	// primary fills what used to be the 1,000-row activity sample.
+	unrelated := make([]Log, 1001)
+	for i := range unrelated {
+		unrelated[i] = Log{CreatedAt: now - 3, Type: LogTypeConsume, Other: `{"root_info":{"node_name":"primary"}}`}
+	}
+	require.NoError(t, db.CreateInBatches(unrelated, 25).Error)
+	require.NoError(t, projector.Refresh(t.Context(), now))
+	report, err = RecentRectificationActivity(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 1003, report.Scanned)
+	assert.Equal(t, 1, report.Matched)
+	assert.True(t, report.Ready)
+	assert.Equal(t, now, report.AsOf)
+	assert.NotContains(t, report.Rules, "untrusted")
+	require.Len(t, report.Nodes, 3)
+	assert.Equal(t, "ran-us2b", report.Nodes[2].Node)
+	assert.Equal(t, 1, report.Nodes[2].Rules[name].Succeeded)
+
+	// Late delivery, an intermediate failed retry, and a duplicate
+	// across minutes must all resolve to the final request once.
+	const hit = `"admin_info":{"request_policy":[` + event + `]}`
+	const match = `{` + remote + `,` + hit + `}`
+	const observe = `{"decision":{"source":"deepseek_rectifier_v1","action":"observe"},"rule":"deepseek_repeated_call_id"}`
+	require.NoError(t, db.Create(&[]Log{
+		{CreatedAt: now - 7200, Type: LogTypeError, RequestId: "late", Other: match},
+		{CreatedAt: now - 7201, Type: LogTypeError, RequestId: "shared", Other: `{` + remote + `,"admin_info":{"request_policy":[` + event + `,{"decision":{"action":"retry"}}]}}`},
+		{CreatedAt: now - 300, Type: LogTypeConsume, RequestId: "shared", Other: match},
+		{CreatedAt: now - 310, Type: LogTypeConsume, RequestId: "canceled", Other: `{` + remote + `,` + hit + `,"status_code":"499"}`},
+		{CreatedAt: now - 7202, Type: LogTypeConsume, RequestId: "broken", Other: `{` + remote + `,` + hit + `,"stream_status":{"response_status":"failed"}}`},
+		{CreatedAt: now - 310, Type: LogTypeError, RequestId: "observed", Other: `{` + remote + `,"admin_info":{"request_policy":[` + observe + `]}}`},
+		{CreatedAt: now - rectificationDay, Type: LogTypeConsume, RequestId: "other", Other: `{"root_info":{"node_name":"primary"},` + hit + `}`},
+		{CreatedAt: now - rectificationDay - 1, Type: LogTypeConsume, RequestId: "expired", Other: match},
+		{CreatedAt: now, Type: LogTypeConsume, RequestId: "next", Other: match},
+	}).Error)
+	require.NoError(t, projector.Refresh(t.Context(), now+30))
+	report, err = RecentRectificationActivity(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 6, report.Matched)
+	half := 50.0
+	assert.Equal(t, RectificationCounts{Applied: 5, Succeeded: 2, Failed: 2, Canceled: 1, SuccessRate: &half, LastAt: now - 7}, report.Rules[name])
+	assert.Equal(t, RectificationCounts{Observed: 1, LastAt: now - 310}, report.Rules["deepseek_repeated_call_id"])
+	require.Len(t, report.Nodes, 3)
+	assert.Equal(t, 5, report.Nodes[2].Matched)
+	assert.Equal(t, 2, report.Nodes[2].Rules[name].Failed)
+
+	require.NoError(t, db.AutoMigrate(&RectificationSnapshot{}))
+	var restarted RectificationRollup
+	require.NoError(t, restarted.Refresh(t.Context(), now))
+	again, err := RecentRectificationActivity(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, report, again)
+	require.NoError(t, restarted.Refresh(t.Context(), now+60))
+	shifted, err := RecentRectificationActivity(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, now, shifted.Rules[name].LastAt)
+	assert.Equal(t, 6, shifted.Matched)
+	require.Len(t, shifted.Nodes, 3)
+	assert.Empty(t, shifted.Nodes[1].Rules)
+	assert.Equal(t, 2, shifted.Nodes[2].Rules[name].Succeeded)
+
+	// A report request must never depend on raw log access. A failed
+	// refresh leaves the most recent complete window available.
+	require.NoError(t, db.Migrator().DropTable(&Log{}))
+	require.Error(t, restarted.Refresh(t.Context(), now+120))
+	retained, err := RecentRectificationActivity(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, shifted, retained)
 }

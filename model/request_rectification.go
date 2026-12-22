@@ -1,14 +1,9 @@
 package model
 
 import (
-	"context"
-	"database/sql"
 	"fmt"
-	"slices"
 	"strings"
-	"time"
 
-	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 )
 
@@ -114,88 +109,4 @@ func CurrentRectificationPolicy() RectificationPolicy {
 		return snapshot.Rectification
 	}
 	return initialRectificationPolicy
-}
-
-type RectificationCounts struct {
-	Applied  int   `json:"applied"`
-	Observed int   `json:"observed"`
-	LastAt   int64 `json:"last_at"`
-}
-
-type RectificationActivity struct {
-	Scanned int                            `json:"scanned"`
-	Matched int                            `json:"matched"`
-	P95US   *int64                         `json:"p95_us"`
-	Rules   map[string]RectificationCounts `json:"rules"`
-}
-
-// Read the bounded tail on demand. No per-request DB writes or dependency
-// on the trace archive. Only allow-listed rule names and totals leave here.
-func RecentRectificationActivity(ctx context.Context) (*RectificationActivity, error) {
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	order := "created_at desc, id desc"
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		order = clickHouseLogOrder("")
-	}
-	rows, err := LOG_DB.WithContext(ctx).Model(&Log{}).Select("created_at", "other").
-		Where("created_at >= ? AND type IN ?", common.GetTimestamp()-86400, []int{LogTypeConsume, LogTypeError}).
-		Order(order).Limit(1000).Rows()
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	report := &RectificationActivity{Rules: make(map[string]RectificationCounts)}
-	var times []int64
-	for rows.Next() {
-		var timestamp int64
-		var other sql.NullString
-		if err := rows.Scan(&timestamp, &other); err != nil {
-			return nil, err
-		}
-		report.Scanned++
-		policy := ojson.Get(other.String, "admin_info.request_policy")
-		if !policy.IsArray() {
-			continue
-		}
-		var seen [RectificationRuleCount]bool
-		matched := false
-		for event := range policy.Values() {
-			if duration := event.Get("rectification.duration_us"); duration.Type == ojson.Number && duration.Int() >= 0 {
-				times = append(times, duration.Int())
-			}
-			if event.Get("decision.source").Str != "deepseek_rectifier_v1" {
-				continue
-			}
-			name := event.Get("rule").Str
-			i := slices.Index(rectificationNames[:], name)
-			if i < 0 || seen[i] {
-				continue
-			}
-			counts := report.Rules[name]
-			switch event.Get("decision.action").Str {
-			case "rectify":
-				counts.Applied++
-			case "observe":
-				counts.Observed++
-			default:
-				continue
-			}
-			seen[i], matched = true, true
-			counts.LastAt = max(counts.LastAt, timestamp)
-			report.Rules[name] = counts
-		}
-		if matched {
-			report.Matched++
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(times) > 0 {
-		slices.Sort(times)
-		p95 := times[(len(times)*95-1)/100]
-		report.P95US = &p95
-	}
-	return report, nil
 }

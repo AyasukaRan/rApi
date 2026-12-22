@@ -26,6 +26,8 @@ const endpoint = '/api/option/request_policy'
 const first = 'Group tool calls with their results'
 let options: Record<string, string>
 let statsFailure: boolean
+let statsReady: boolean
+let statsStale: boolean
 
 beforeEach(() => {
   client = new QueryClient({
@@ -33,6 +35,8 @@ beforeEach(() => {
   })
   vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined)
   statsFailure = false
+  statsReady = true
+  statsStale = false
   options = {
     ...Object.fromEntries(rules.map((r) => [`rectification.${r.id}`, 'apply'])),
     'rectification.enabled': 'true',
@@ -47,13 +51,68 @@ beforeEach(() => {
         data: {
           success: true,
           data: {
-            scanned: 200,
-            matched: 17,
+            scanned: 152000,
+            matched: 100023,
             p95_us: 456,
+            ready: statsReady,
+            stale: statsStale,
+            last_log_at: 1700000000,
+            as_of: 1700000100,
+            nodes: [
+              {
+                node: 'ran-us2b',
+                scanned: 120,
+                matched: 6,
+                last_log_at: 1700000000,
+                p95_us: 271,
+                rules: {
+                  deepseek_assistant_tool_order: {
+                    applied: 6,
+                    observed: 0,
+                    succeeded: 6,
+                    failed: 0,
+                    canceled: 0,
+                    success_rate: 100,
+                    last_at: 1700000000,
+                  },
+                },
+              },
+            ],
             rules: {
+              deepseek_plain_reasoning_summary: {
+                applied: 100000,
+                observed: 0,
+                succeeded: 99999,
+                failed: 1,
+                canceled: 0,
+                success_rate: 99.999,
+                last_at: 1700000000,
+              },
+              deepseek_repeated_call_id: {
+                applied: 0,
+                observed: 3,
+                succeeded: 0,
+                failed: 0,
+                canceled: 0,
+                success_rate: null,
+                last_at: 1700000000,
+              },
+              deepseek_chat_tool_order: {
+                applied: 3,
+                observed: 0,
+                succeeded: 0,
+                failed: 3,
+                canceled: 0,
+                success_rate: 0,
+                last_at: 1700000000,
+              },
               deepseek_assistant_tool_order: {
                 applied: 12,
                 observed: 5,
+                succeeded: 8,
+                failed: 2,
+                canceled: 2,
+                success_rate: 80,
                 last_at: 1700000000,
               },
             },
@@ -107,6 +166,66 @@ test('shows the matching rule, counters and safe before and after example', asyn
   ).toBeInTheDocument()
   await user.type(screen.getByRole('searchbox'), 'not-in-the-rules')
   expect(screen.getByText('No matches')).toBeInTheDocument()
+})
+
+test('uses final outcomes for each rule and switches to the remote node without losing edits', async () => {
+  const user = mount()
+  const row = within(
+    await screen.findByRole('row', { name: /Group tool calls/ })
+  )
+  expect(await row.findByText('80%')).toBeInTheDocument()
+  expect(row.getByText('8 / 10')).toBeInTheDocument()
+  expect(row.getByText('2 canceled')).toBeInTheDocument()
+  expect(screen.getByText('>99.99%')).toBeInTheDocument()
+  const observe = row.getByRole('button', { name: 'Observe only' })
+  await user.click(observe)
+  await user.click(screen.getByRole('button', { name: 'ran-us2b' }))
+  expect(row.getByText('100%')).toBeInTheDocument()
+  expect(row.getByText('6 / 6')).toBeInTheDocument()
+  expect(screen.getByText(/271 µs/)).toBeInTheDocument()
+  expect(observe).toHaveAttribute('aria-pressed', 'true')
+  expect(api.patch).not.toHaveBeenCalled()
+  await user.click(screen.getByRole('button', { name: 'All nodes' }))
+  expect(row.getByText('80%')).toBeInTheDocument()
+})
+
+test('a compact screen distinguishes failed fixes from observation-only records', async () => {
+  const matchMedia = window.matchMedia
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+    ...matchMedia(query),
+    matches: query.includes('max-width') || matchMedia(query).matches,
+  }))
+  mount()
+  const observed = within(
+    await screen.findByRole('row', { name: /Disambiguate/ })
+  )
+  expect(
+    await observed.findByText('Success after rectification')
+  ).toBeInTheDocument()
+  expect(observed.getByText('—')).toBeInTheDocument()
+  expect(observed.queryByText('0%')).not.toBeInTheDocument()
+  const failed = within(
+    screen.getByRole('row', { name: /Restore the next tool result/ })
+  )
+  expect(await failed.findByText('0%')).toBeInTheDocument()
+  expect(failed.getByText('0 / 3')).toBeInTheDocument()
+})
+
+test('statistics show preparation and delayed data without resetting a rule draft', async () => {
+  statsReady = false
+  const user = mount()
+  await screen.findByText('Preparing the last 24 hours of statistics…')
+  const row = within(screen.getByRole('row', { name: /Group tool calls/ }))
+  expect(row.queryByText('80%')).not.toBeInTheDocument()
+  expect(row.queryByText('0')).not.toBeInTheDocument()
+  const observe = row.getByRole('button', { name: 'Observe only' })
+  await user.click(observe)
+  statsReady = true
+  statsStale = true
+  await user.click(screen.getByRole('button', { name: 'Refresh statistics' }))
+  await screen.findByText('Statistics are delayed')
+  expect(row.getByText('80%')).toBeInTheDocument()
+  expect(observe).toHaveAttribute('aria-pressed', 'true')
 })
 
 test('confirms only changed settings and keeps the draft after a failed save', async () => {

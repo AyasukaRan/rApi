@@ -20,8 +20,9 @@ import { cn } from '@/lib/utils'
 
 import {
   ruleMode,
-  type Activity,
+  type ActivityTotals,
   type Mode,
+  type RuleActivity,
   type Settings,
 } from '../lib/policy'
 import { modeLabels, type Rule } from '../rules'
@@ -31,7 +32,7 @@ type RuleTableProps = {
   settings: Settings
   original: Settings
   busy: boolean
-  activity?: Activity
+  activity?: ActivityTotals
   onChange: (rule: Rule, mode: Mode) => void
 }
 
@@ -72,6 +73,61 @@ function RuleDescription(props: { rule: Rule; changed: boolean }) {
         </dl>
       </CollapsibleContent>
     </Collapsible>
+  )
+}
+
+function RuleOutcome(props: { stats?: RuleActivity; compact: boolean }) {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const stats = props.stats
+  const rate = stats?.success_rate
+  // Avoid rounding a nonzero failure rate away on high-volume rules.
+  let percentage = '—'
+  if (rate != null) {
+    percentage = `${formatNumber(rate, locale)}%`
+    if (rate > 99.99 && rate < 100) {
+      percentage = `>${formatNumber(99.99, locale)}%`
+    }
+    if (rate > 0 && rate < 0.01) percentage = `<${formatNumber(0.01, locale)}%`
+  }
+  return (
+    <div
+      className={cn(
+        'flex flex-wrap items-baseline gap-x-2 gap-y-0.5 tabular-nums',
+        !props.compact && 'flex-col items-end'
+      )}
+    >
+      {props.compact && (
+        <span className='text-muted-foreground'>
+          {t('Success after rectification')}
+        </span>
+      )}
+      {stats && rate != null ? (
+        <>
+          <strong
+            className={cn(
+              'font-medium',
+              stats.failed > 0 && 'text-amber-700 dark:text-amber-400'
+            )}
+          >
+            {percentage}
+          </strong>
+          <span className='text-muted-foreground text-xs'>
+            {formatNumber(stats.succeeded, locale)} /{' '}
+            {formatNumber(stats.succeeded + stats.failed, locale)}
+          </span>
+        </>
+      ) : (
+        <span className='text-muted-foreground'>—</span>
+      )}
+      {stats && stats.canceled > 0 && (
+        <span className='text-muted-foreground text-xs'>
+          {t('{{countText}} canceled', {
+            countText: formatNumber(stats.canceled, locale),
+          })}
+        </span>
+      )}
+    </div>
   )
 }
 
@@ -148,6 +204,7 @@ export function RuleTable(props: RuleTableProps) {
                 <span>
                   {t('Observed')} {count(rule, 'observed')}
                 </span>
+                <RuleOutcome compact stats={props.activity?.rules[rule.id]} />
                 <span>
                   {t('Last match')} {last(rule)}
                 </span>
@@ -168,6 +225,14 @@ export function RuleTable(props: RuleTableProps) {
         className: 'w-20 text-right',
         cellClassName: 'text-right',
         cell: (rule) => count(rule, 'applied'),
+      },
+      {
+        id: 'successRate',
+        header: t('Success after rectification'),
+        className: 'w-32 text-right whitespace-normal',
+        cell: (rule) => (
+          <RuleOutcome compact={false} stats={props.activity?.rules[rule.id]} />
+        ),
       },
       {
         id: 'observed',

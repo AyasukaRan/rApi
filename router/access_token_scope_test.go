@@ -190,7 +190,7 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 
 func TestRectificationActivityIsRootOnlyAndAggregated(t *testing.T) {
 	setupRelayRouterTestDB(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.Log{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.Log{}, &model.RectificationSnapshot{}))
 	t.Setenv("SATELLITE_ROLE", "primary")
 	const hit = `{"rule":"deepseek_assistant_tool_order","decision":{"source":"deepseek_rectifier_v1","action":"rectify"}}`
 	const observed = `{"rule":"deepseek_repeated_call_id","decision":{"source":"deepseek_rectifier_v1","action":"observe"}}`
@@ -202,6 +202,8 @@ func TestRectificationActivityIsRootOnlyAndAggregated(t *testing.T) {
 		{CreatedAt: now - 2, Type: model.LogTypeConsume, Other: `{}`},
 		{CreatedAt: now - 90000, Type: model.LogTypeConsume, Other: `{"admin_info":{"request_policy":[` + hit + `]}}`},
 	}).Error)
+	var projector model.RectificationRollup
+	require.NoError(t, projector.Refresh(t.Context(), now+60))
 	engine := gin.New()
 	SetApiRouter(engine)
 	for _, tc := range []struct {

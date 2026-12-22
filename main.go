@@ -205,6 +205,15 @@ func main() {
 
 	// 数据看板
 	service.StartChannelKeyDashboard(workerCtx)
+	if common.IsMasterNode && !common.IsSatellite() && common.ComponentEnabled(common.ComponentJobs) {
+		done := make(chan struct{})
+		ctx, stop := context.WithCancel(workerCtx)
+		go func() {
+			defer close(done)
+			model.WarmRectificationActivity(ctx)
+		}()
+		defer func() { stop(); <-done }()
+	}
 	// These deltas belong to the process producing requests or importing logs.
 	var quotaDataDone chan struct{}
 	if !common.SatelliteReceiverOnly && (common.ComponentEnabled(common.ComponentGateway) || common.AppComponent == common.ComponentManagement || common.AppComponent == common.ComponentJobs || common.AppComponent == common.ComponentSync) {
@@ -643,6 +652,11 @@ func InitResources() error {
 	}
 	if !common.IsSatellite() && (common.ComponentEnabled(common.ComponentManagement) || common.ComponentEnabled(common.ComponentJobs) || common.AppComponent == common.ComponentMigrate) {
 		migrate := common.ComponentEnabled(common.ComponentMigrate) && (common.IsMasterNode || common.AppComponent == common.ComponentMigrate)
+		if migrate {
+			if err := model.DB.AutoMigrate(&model.RectificationSnapshot{}); err != nil {
+				common.SysError(common.LogText("Failed to initialize rectification statistics: %s", err.Error()))
+			}
+		}
 		if err := model.InitChannelKeyDashboardSnapshots(migrate); err != nil {
 			// A failed cache migration must not prevent normal request admission.
 			common.SysError(common.LogText("Channel Key snapshot storage unavailable, using in-memory statistics"))

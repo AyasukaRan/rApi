@@ -1,6 +1,5 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
-import { RefreshCw } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -17,11 +16,9 @@ import { FormNavigationGuard } from '@/features/system-settings/components/form-
 import { SettingsSwitchField } from '@/features/system-settings/components/settings-form-layout'
 import { getPolicyConfig } from '@/features/system-settings/request-policies/api'
 import { useSavePolicy } from '@/features/system-settings/request-policies/use-save-policy'
-import { toIntlLocale } from '@/i18n/languages'
-import { formatNumber } from '@/lib/format'
 import { getServerErrorMessage } from '@/lib/server-error-message'
-import { cn } from '@/lib/utils'
 
+import { ActivitySummary } from './components/activity-summary'
 import { RuleTable } from './components/rule-table'
 import {
   changes,
@@ -59,8 +56,8 @@ export function RequestRectification() {
 }
 
 function RectificationEditor(props: { initial: Settings }) {
-  const { t, i18n } = useTranslation()
-  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const { t } = useTranslation()
+  const [node, setNode] = useState('all')
   const [filter, setFilter] = useState('all')
   const [search, setSearch] = useState('')
   const [confirm, setConfirm] = useState(false)
@@ -68,7 +65,9 @@ function RectificationEditor(props: { initial: Settings }) {
   const activity = useQuery({
     queryKey: ['rectification-activity'],
     queryFn: ({ signal }) => getActivity(signal),
-    staleTime: 30000,
+    staleTime: 10000,
+    refetchInterval: (query) =>
+      query.state.data?.ready || query.state.error ? 30000 : 5000,
     retry: false,
     meta: { errorToast: false },
   })
@@ -91,7 +90,9 @@ function RectificationEditor(props: { initial: Settings }) {
         text.toLowerCase().includes(needle)
       )
   )
-  const stats = activity.data
+  const report = activity.data?.ready ? activity.data : undefined
+  const current = report?.nodes.find((n) => `node:${n.node}` === node)
+  const stats = current ?? report
   const updatedRules = rules.filter(
     (r) => settings.modes[r.id] !== original.modes[r.id]
   )
@@ -187,49 +188,36 @@ function RectificationEditor(props: { initial: Settings }) {
                   className='h-8 sm:w-48'
                 />
               </div>
-              <div
-                className='text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums'
-                role='status'
-              >
-                {activity.isError ? (
-                  <span>{t('Failed to query statistics')}</span>
-                ) : null}
-                {stats && (
-                  <>
-                    <span>
-                      {t(
-                        'Matched {{matched}} of the latest {{total}} log entries in 24 hours',
-                        {
-                          matched: formatNumber(stats.matched, locale),
-                          total: formatNumber(stats.scanned, locale),
-                        }
-                      )}
-                    </span>
-                    {stats.p95_us != null && (
-                      <span>
-                        {t('Rectification time')} P95{' '}
-                        <strong className='text-foreground'>
-                          {formatNumber(stats.p95_us, locale)} µs
-                        </strong>
-                      </span>
-                    )}
-                  </>
-                )}
-                <Button
-                  type='button'
-                  size='icon-sm'
-                  variant='ghost'
-                  aria-label={t('Refresh statistics')}
-                  disabled={activity.isFetching}
-                  onClick={() => void activity.refetch()}
+              {report && report.nodes.length > 0 && (
+                <ToggleGroup
+                  aria-label={t('Node')}
+                  size='sm'
+                  variant='outline'
+                  className='max-w-full overflow-x-auto'
+                  value={[current ? node : 'all']}
+                  onValueChange={(next) => {
+                    if (next[0]) setNode(String(next[0]))
+                  }}
                 >
-                  <RefreshCw
-                    aria-hidden='true'
-                    className={cn(activity.isFetching && 'animate-spin')}
-                  />
-                </Button>
-              </div>
+                  <ToggleGroupItem value='all'>
+                    {t('All nodes')}
+                  </ToggleGroupItem>
+                  {report.nodes.map((n) => (
+                    <ToggleGroupItem key={n.node} value={`node:${n.node}`}>
+                      {n.node || t('Unknown')}
+                    </ToggleGroupItem>
+                  ))}
+                </ToggleGroup>
+              )}
             </div>
+            <ActivitySummary
+              totals={stats}
+              asOf={report?.as_of}
+              stale={report?.stale}
+              failed={activity.isError}
+              refreshing={activity.isFetching}
+              refresh={() => void activity.refetch()}
+            />
             <RuleTable
               rows={rows}
               settings={settings}
