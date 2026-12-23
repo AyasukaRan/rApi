@@ -112,6 +112,14 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 		if status := ctx.GetInt("deepseek_upstream_http_status"); status != 0 {
 			other.SetAdmin("deepseek_upstream_http_status", status)
 		}
+		if v, exists := ctx.Get(deepSeekShardKey); exists {
+			if shard, ok := v.(*deepSeekShard); ok && shard.attempt == relayInfo.RetryIndex && shard.route != "" {
+				other.SetAdmin("deepseek_route", shard.route)
+				if shard.cdn != "" {
+					other.SetAdmin("deepseek_cdn", shard.cdn)
+				}
+			}
+		}
 	}
 	other.SetAdmin("use_channel", ctx.GetStringSlice("use_channel"))
 	if ref, ok := ctx.Get(sub2APIBillingContextKey); ok {

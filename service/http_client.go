@@ -374,7 +374,11 @@ func newHTTPClientFromPolicy(policy HTTPTransportPolicy, proxyURL *url.URL, tlsC
 	if err != nil {
 		return nil, err
 	}
-	return newHTTPClientFromTransportFactory(policy, factory), nil
+	client := newHTTPClientFromTransportFactory(policy, factory)
+	if pool, ok := client.Transport.(*shardedRoundTripper); ok && policy.DeepSeek && proxyURL == nil {
+		pool.enableEdgeOne()
+	}
+	return client, nil
 }
 
 func newHTTPClientFromTransportFactory(policy HTTPTransportPolicy, factory func() *http.Transport) *http.Client {

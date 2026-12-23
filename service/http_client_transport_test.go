@@ -3,14 +3,21 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -83,6 +90,147 @@ func TestDeepSeekIPv4OnlyDirectDial(t *testing.T) {
 		_, err := transport.DialContext(ctx, tc.network, tc.address)
 		require.ErrorIs(t, err, context.Canceled)
 	}
+}
+
+func TestDeepSeekEdgeOneScope(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shards")
+	assert.Zero(t, readEdgeOneShards(path))
+	for raw, count := range map[string]int{"0": 0, "bad": 0, "-1": 0, "33": 0, "8\n": 8, "32": 32} {
+		require.NoError(t, os.WriteFile(path, []byte(raw), 0600))
+		assert.Equal(t, count, readEdgeOneShards(path))
+	}
+	for _, input := range []string{"127.0.0.1", "169.254.169.254", "192.168.1.1", "::1", "100.64.10.1"} {
+		assert.Nil(t, edgeOneAddresses(1, []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr(input)}))
+	}
+	previous := edgeOneCurrent.Swap(edgeOneAddresses(2, []netip.Addr{netip.MustParseAddr("1.1.1.1")}))
+	t.Cleanup(func() { edgeOneCurrent.Store(previous) })
+	policy := HTTPTransportPolicy{DeepSeek: true, Shards: 4, Protocol: dto.HTTPProtocolAuto}
+	t.Setenv(edgeOneControl, "")
+	client := newDirectHTTPClient(policy, nil)
+	require.Empty(t, client.Transport.(*shardedRoundTripper).edgeOne)
+	t.Setenv(edgeOneControl, path)
+	client = newDirectHTTPClient(policy, &tls.Config{InsecureSkipVerify: true})
+	require.Empty(t, client.Transport.(*shardedRoundTripper).edgeOne)
+	via, err := newHTTPClientFromPolicy(policy, &url.URL{Scheme: "http", Host: "proxy.example:3128"}, nil)
+	require.NoError(t, err)
+	require.Empty(t, via.Transport.(*shardedRoundTripper).edgeOne)
+	pool := newShardedRoundTripper(policy, func() *http.Transport { return &http.Transport{DialContext: (&net.Dialer{}).DialContext} })
+	pool.enableEdgeOne()
+	shard := deepSeekShard{pool: pool}
+	for _, tc := range []struct {
+		url  string
+		want int
+	}{
+		{"https://api.deepseek.com/v1/chat/completions", 2},
+		{"https://api.deepseek.com/responses", 2},
+		{"https://api.deepseek.com/anthropic/v1/messages", 2},
+		{"https://api.deepseek.com/files", 0},
+		{"https://api.deepseek.com:3000/responses", 0},
+		{"https://api.deepseek.com.example.org/responses", 0},
+		{"http://api.deepseek.com:443/responses", 0},
+	} {
+		req, err := http.NewRequest(http.MethodPost, tc.url, nil)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, shard.edgeOneShards(req), tc.url)
+	}
+	req, err := http.NewRequest(http.MethodPost, "https://api.deepseek.com/responses", nil)
+	require.NoError(t, err)
+	pool.shards[0].(*http.Transport).Proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.example:3128"})
+	assert.Zero(t, shard.edgeOneShards(req))
+}
+
+func TestDeepSeekEdgeOneLiveSwitch(t *testing.T) {
+	withRelayHTTPTransportSettings(t)
+	t.Setenv(edgeOneControl, filepath.Join(t.TempDir(), "shards"))
+	t.Setenv("RELAY_DEEPSEEK_IPV4_ONLY", "true")
+	cfg := edgeOneAddresses(2, []netip.Addr{netip.MustParseAddr("1.1.1.1")})
+	previous, paused := edgeOneCurrent.Swap(cfg), edgeOnePauseUntil.Swap(0)
+	t.Cleanup(func() { edgeOneCurrent.Store(previous); edgeOnePauseUntil.Store(paused) })
+	// Local servers share a certificate valid exclusively for the API hostname.
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"api.deepseek.com"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, pub, key)
+	require.NoError(t, err)
+	var received atomic.Int32
+	release := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	serve := func(edge bool) *httptest.Server {
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			received.Add(1)
+			assert.Equal(t, "api.deepseek.com", r.Host)
+			assert.Equal(t, "api.deepseek.com", r.TLS.ServerName)
+			assert.Equal(t, 2, r.ProtoMajor)
+			body, readErr := io.ReadAll(r.Body)
+			assert.NoError(t, readErr)
+			assert.Equal(t, "single submission", string(body))
+			if edge {
+				w.Header().Set("EO-LOG-UUID", "test")
+				w.(http.Flusher).Flush()
+				<-release
+			} else {
+				w.Header().Set("Via", "1.1 example.cloudfront.net (CloudFront)")
+			}
+			_, _ = io.WriteString(w, "done")
+		}))
+		server.EnableHTTP2 = true
+		server.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+		server.StartTLS()
+		t.Cleanup(server.Close)
+		return server
+	}
+	normal, edge := serve(false), serve(true)
+	t.Cleanup(resume)
+	policy := HTTPTransportPolicy{Protocol: dto.HTTPProtocolAuto, Shards: 2, DeepSeek: true}
+	var failDial atomic.Bool
+	pool := newShardedRoundTripper(policy, func() *http.Transport {
+		tr := newRelayHTTPTransport()
+		tr.Proxy = nil
+		tr.TLSClientConfig = testTLSClientConfig(t, normal)
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			assert.Equal(t, "tcp4", network)
+			switch addr {
+			case "api.deepseek.com:443":
+				return (&net.Dialer{}).DialContext(ctx, network, normal.Listener.Addr().String())
+			case "1.1.1.1:443":
+				if failDial.Load() {
+					return nil, syscall.ECONNREFUSED
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, edge.Listener.Addr().String())
+			default:
+				return nil, fmt.Errorf("unexpected dial %s", addr)
+			}
+		}
+		configureDeepSeekDialer(tr)
+		applyHTTPTransportPolicy(tr, policy)
+		return tr
+	})
+	pool.enableEdgeOne()
+	t.Cleanup(pool.CloseIdleConnections)
+	post := func(attempt int, want string) *http.Response {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.deepseek.com/responses", bytes.NewBufferString("single submission"))
+		require.NoError(t, err)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		rt := DeepSeekAttemptTransport(c, req, pool, attempt)
+		resp, err := rt.RoundTrip(req)
+		require.NoError(t, err)
+		assert.Equal(t, want, rt.(*deepSeekShard).cdn)
+		return resp
+	}
+	held := post(0, "edgeone")
+	drainClose(t, post(1, "cloudfront"))
+	edgeOneCurrent.Store(nil)
+	drainClose(t, post(0, "cloudfront"))
+	resume()
+	body, err := io.ReadAll(held.Body)
+	require.NoError(t, err)
+	require.NoError(t, held.Body.Close())
+	assert.Equal(t, "done", string(body))
+	pool.CloseIdleConnections()
+	edgeOneCurrent.Store(cfg)
+	failDial.Store(true)
+	drainClose(t, post(0, "cloudfront"))
+	assert.Equal(t, int32(4), received.Load(), "switch and TCP fallback must not replay a request")
 }
 
 func TestShardedRoundTripperPerOriginRotation(t *testing.T) {

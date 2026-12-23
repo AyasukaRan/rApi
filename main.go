@@ -87,6 +87,9 @@ func main() {
 	stopMetrics := perfmetrics.InitContext(workerCtx)
 	defer stopMetrics()
 	service.StartTraceHandoff(workerCtx)
+	if common.ComponentEnabled(common.ComponentGateway) {
+		service.StartDeepSeekEdgeOne(workerCtx)
+	}
 	requestRuntime := common.ComponentEnabled(common.ComponentGateway) || common.AppComponent == common.ComponentManagement || common.AppComponent == common.ComponentJobs
 
 	if common.RedisEnabled {

@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 // transports so each origin can keep N reusable HTTP/2 connections.
 type shardedRoundTripper struct {
 	shards        []http.RoundTripper
+	edgeOne       []*http.Transport
 	n             uint32
 	policy        HTTPTransportPolicy
 	counters      sync.Map // origin -> *atomic.Uint32
@@ -100,12 +102,23 @@ type deepSeekLoad struct {
 	active []int
 }
 
-func (l *deepSeekLoad) reserve(avoid uint64) int {
+func (l *deepSeekLoad) reserve(avoid uint64, edge int) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	n := len(l.active)
 	start := l.next
 	l.next = (start + 1) % n
+	// Assign fresh requests before comparing loads. Otherwise a slower
+	// provider would get fewer long requests and bias the comparison.
+	if edge > 0 && edge < n && avoid == 0 {
+		start = rand.IntN(n)
+		mask := (uint64(1) << edge) - 1
+		if start < edge {
+			avoid = ^mask
+		} else {
+			avoid = mask
+		}
+	}
 	best := -1
 	for offset := range n {
 		i := (start + offset) % n
@@ -132,6 +145,8 @@ type deepSeekShard struct {
 	avoid    uint64
 	selected atomic.Uint64
 	failed   atomic.Bool
+	route    string
+	cdn      string
 }
 
 func (s *deepSeekShard) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -143,10 +158,29 @@ func (s *deepSeekShard) RoundTrip(req *http.Request) (*http.Response, error) {
 		value, _ = s.pool.deepSeekLoads.LoadOrStore(s.origin, &deepSeekLoad{active: make([]int, s.pool.n)})
 	}
 	load := value.(*deepSeekLoad)
-	index := load.reserve(s.avoid)
+	edge := s.edgeOneShards(req)
+	index := load.reserve(s.avoid, edge)
 	s.selected.Store(uint64(1) << index)
 	body := &deepSeekShardBody{load: load, index: index, shard: s}
-	resp, err := s.pool.roundTripShard(req, uint32(index))
+	var resp *http.Response
+	var err error
+	if index < edge {
+		s.route = "edgeone"
+		resp, err = s.pool.edgeOne[index].RoundTrip(req)
+		if req.Context().Err() == nil && edgeOneUnavailable(resp, err) {
+			edgeOnePause()
+		}
+	} else {
+		resp, err = s.pool.roundTripShard(req, uint32(index))
+	}
+	if s.route != "" && resp != nil {
+		switch {
+		case resp.Header.Get("EO-Log-UUID") != "" || resp.Header.Get("EO-Cache-Status") != "":
+			s.cdn = "edgeone"
+		case resp.Header.Get("X-Amz-Cf-Pop") != "" || strings.Contains(resp.Header.Get("Via"), "(CloudFront)"):
+			s.cdn = "cloudfront"
+		}
+	}
 	if err != nil || resp == nil || resp.Body == nil || resp.Body == http.NoBody {
 		body.finish(err)
 		return resp, err
@@ -228,6 +262,9 @@ func AvoidTimedOutDeepSeekShard(c *gin.Context, attempt int) {
 func (s *shardedRoundTripper) CloseIdleConnections() {
 	for _, shard := range s.shards {
 		closeIdleConnections(shard)
+	}
+	for _, shard := range s.edgeOne {
+		shard.CloseIdleConnections()
 	}
 }
 
