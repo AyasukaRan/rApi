@@ -324,6 +324,12 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 		{name: "target missing by code", path: fetch, body: `{"url":"https://example.com/missing"}`,
 			response:    `{"error":{"message":"failed to fetch URL","type":"not_found_error","code":"not_found_error"}}`,
 			channelType: constant.ChannelTypeDeepSeek, status: http.StatusNotFound, missingTarget: true},
+		{name: "target missing with provider diagnostic", path: fetch, body: `{"url":"https://example.com/missing"}`,
+			response:    `{"error":{"message":"failed to fetch URL (request_id: 01234567-1234-4321-9876-123456abcdef)","type":"not_found_error","code":"not_found_error"}}`,
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusNotFound, missingTarget: true},
+		{name: "extra failure after diagnostic", path: fetch, body: `{"url":"https://example.com/missing"}`,
+			response:    `{"error":{"message":"failed to fetch URL (request_id: 01234567-1234-4321-9876-123456abcdef) due to missing endpoint","type":"not_found_error","code":"not_found_error"}}`,
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusNotFound},
 		{name: "missing endpoint", path: fetch, body: `{"url":"https://example.com/"}`,
 			response:    `{"error":{"message":"route not found","type":"not_found_error","code":"not_found_error"}}`,
 			channelType: constant.ChannelTypeDeepSeek, status: http.StatusNotFound},
@@ -360,6 +366,7 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 			c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
 			c.Request.Header.Set("Content-Type", "application/json")
 			routingName := map[string]string{search: constant.DeepSeekSearchModel, fetch: constant.DeepSeekFetchModel}[tc.path]
+			c.Set(common.RequestIdKey, "test-gateway-id")
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, routingName)
 			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
 			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
@@ -418,7 +425,11 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 				if tc.missingTarget {
 					assert.Nil(t, observation)
 					assert.Equal(t, perfmetrics.OutcomeFetch404, perfmetrics.ClassifyRelayOutcome(c.Request.Context(), info, apiErr))
-					assert.Equal(t, "failed to fetch URL", apiErr.Error())
+					want := "failed to fetch URL"
+					if strings.Contains(tc.response, "(request_id:") {
+						want += " (request_id: test-gateway-id)"
+					}
+					assert.Equal(t, want, apiErr.Error())
 				} else {
 					require.NotNil(t, observation)
 					assert.False(t, *observation)

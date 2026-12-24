@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -107,7 +108,13 @@ func DeepSeekToolsHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIErr
 		if info.ChannelType == constant.ChannelTypeDeepSeek && info.RelayMode == relayconstant.RelayModeToolsFetch && httpResp.StatusCode == http.StatusNotFound {
 			// A missing gateway route or model is still a service error. Only
 			// the provider's explicit failure to fetch the target is neutral.
-			if info.OriginModelName == constant.DeepSeekFetchModel && strings.EqualFold(strings.TrimSpace(newAPIError.Error()), "failed to fetch URL") {
+			message := strings.TrimSpace(newAPIError.Error())
+			// Response privacy replaces the provider ID with the gateway ID.
+			// Strip only that exact suffix in the comparison, never in the reply.
+			if id := c.GetString(common.RequestIdKey); id != "" {
+				message = strings.TrimSuffix(message, " (request_id: "+id+")")
+			}
+			if info.OriginModelName == constant.DeepSeekFetchModel && strings.EqualFold(message, "failed to fetch URL") {
 				info.PerformanceFetchTarget404 = newAPIError.GetErrorCode() == "not_found_error" || newAPIError.ToOpenAIError().Type == "not_found_error"
 			}
 			types.ErrOptionWithSkipRetry()(newAPIError)
