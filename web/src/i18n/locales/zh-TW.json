@@ -1615,6 +1615,7 @@
     "Client headers override the gateway defaults and may cause upstream errors": "客戶端請求標頭會覆蓋閘道預設標頭，可能導致上游回報錯誤",
     "Client ID": "Client ID",
     "Client information such as User-Agent and IP is exposed to the upstream": "客戶端資訊（如 User-Agent、IP）會暴露給上游",
+    "Client input is missing or truncated. The final upstream input may differ.": "用戶端輸入缺失或已截斷，以下為最後一次傳給上游的內容，可能與原文不同。",
     "Client mode: complete JSON. Upstream mode: SSE buffered by the gateway.": "用戶端模式：完整 JSON。上游模式：SSE 串流，由閘道彙整。",
     "Client model": "客戶端 model",
     "Client model matching": "客戶端 model 匹配",

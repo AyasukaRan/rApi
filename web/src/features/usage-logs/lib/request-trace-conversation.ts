@@ -714,7 +714,8 @@ export function conversationSource(
 
 /** One captured request's history plus its final reply; retries are not turns. */
 export function selectConversationLegs(
-  legs: RequestTraceLeg[]
+  legs: RequestTraceLeg[],
+  options?: { preferCompleteInput?: boolean }
 ): RequestTraceLeg[] {
   const sorted = [...legs].sort((a, b) => a.seq - b.seq)
   const clientInput = sorted.find((leg) => leg.direction === 'client_request')
@@ -733,7 +734,21 @@ export function selectConversationLegs(
     (leg) =>
       leg.direction === 'upstream_request' && leg.attempt === finalAttempt
   )
-  const input = clientInput ?? upstreamInput
+  // The saved conversation may use the final, explicitly labelled upstream
+  // input. Raw traces and OCR must keep the original fragment, and an
+  // upstream response never stands in for a truncated client reply.
+  let input = clientInput ?? upstreamInput
+  if (
+    options?.preferCompleteInput &&
+    clientInput?.truncated &&
+    !clientInput.has_object &&
+    upstreamInput &&
+    !upstreamInput.truncated &&
+    !upstreamInput.has_object &&
+    (upstreamInput.has_body || upstreamInput.body)
+  ) {
+    input = upstreamInput
+  }
   const output = clientOutput ?? upstreamOutput
   return [input, output].filter((leg): leg is RequestTraceLeg => Boolean(leg))
 }

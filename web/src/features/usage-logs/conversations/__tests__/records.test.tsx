@@ -296,6 +296,46 @@ test('cancels stale reads on selection change and identifies missing and truncat
   ).toBeVisible()
 })
 
+test('identifies a complete final upstream input when only a fragment of the client request survived', async () => {
+  const user = userEvent.setup()
+  const input = (text: string) => ({
+    messages: [{ role: 'user', content: text }],
+  })
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    let data
+    if (url === '/api/log/conversations') {
+      data = { items: [record('A')], next_cursor: '' }
+    } else if (url === '/api/log/conversations/turns') {
+      data = { items: [turn('Latest', 101)], next_cursor: '' }
+    } else {
+      data = {
+        legs: [
+          leg(1, input('Fragment'), true),
+          {
+            ...leg(2, input('First try')),
+            direction: 'upstream_request',
+          },
+          {
+            ...leg(3, input('Final input')),
+            direction: 'upstream_request',
+            attempt: 1,
+          },
+          leg(4, { choices: [{ message: { content: 'Client reply' } }] }),
+        ],
+      }
+    }
+    return { data: { success: true, data } }
+  })
+  admin()
+  await user.click(await screen.findByRole('button', { name: /Discussion A/ }))
+  expect(await screen.findByText('Final input')).toBeVisible()
+  expect(screen.getByText('Upstream input')).toBeVisible()
+  expect(screen.getByText(/Client input is missing or truncated/)).toBeVisible()
+  expect(screen.getByText('Client reply')).toBeVisible()
+  expect(screen.queryByText('Fragment')).not.toBeInTheDocument()
+  expect(screen.queryByText('First try')).not.toBeInTheDocument()
+})
+
 test('applies combined filters to the full list and carries them through sorted pagination', async () => {
   const user = userEvent.setup()
   const received: Record<string, unknown>[] = []

@@ -218,7 +218,7 @@ func (b *traceObjectBuffer) Write(p []byte) {
 		return
 	}
 	if needed > cap(b.data) {
-		data := make([]byte, len(b.data), int(b.memory))
+		data := make([]byte, len(b.data), b.memory.size)
 		copy(data, b.data)
 		b.data = data
 	}
@@ -485,6 +485,26 @@ func (leg *traceLeg) retainBody(contentType string, size int64, open func() (io.
 	if size == 0 {
 		return
 	}
+	// Long-running upstream readers compete with both streaming responses
+	// and the client's original input, which is retained only at completion.
+	// Keep separate, bounded headroom before falling back to the shared pool.
+	// No reads here: the writer queue still counts the full retained input.
+	if leg.buffer != nil && size > traceSmallJobBytes && size <= leg.buffer.limit {
+		switch leg.record.Direction {
+		case model.TraceDirectionUpstreamRequest:
+			if traceUpstreamInputs.TryAcquire(size) {
+				leg.sourceMemory = traceBufferReservation{pool: traceUpstreamInputs, size: int(size)}
+			}
+		case model.TraceDirectionClientRequest:
+			// Reserve the preview as well, so materializing the source in the
+			// worker cannot immediately lose the input to the same pressure.
+			preview := min(size, int64(tracePreviewBytes))
+			if traceCompletedInputs.TryAcquire(size + preview) {
+				leg.sourceMemory = traceBufferReservation{pool: traceCompletedInputs, size: int(size)}
+				leg.buffer.memory = traceBufferReservation{pool: traceCompletedInputs, size: int(preview)}
+			}
+		}
+	}
 	// Unknown-length readers must not hold an unbounded body or starve other captures.
 	if size > 0 && size < traceLargeQueueBytes && leg.sourceMemory.grow(int(size), int(size)) {
 		reader, err := open()
@@ -493,6 +513,9 @@ func (leg *traceLeg) retainBody(contentType string, size int64, open func() (io.
 			return
 		}
 		leg.sourceMemory.release()
+		if leg.buffer != nil {
+			leg.buffer.memory.release()
+		}
 	}
 	if leg.buffer != nil {
 		leg.buffer.failed = true
@@ -816,7 +839,7 @@ func (q *traceWriteQueue) submit(job traceWriteJob) bool {
 	}
 	for _, leg := range job.legs {
 		r := leg.record
-		job.bytes += int(leg.sourceMemory)
+		job.bytes += leg.sourceMemory.size
 		job.bytes += 512 + len(r.Headers) + len(r.Url) + len(r.Format) + len(r.RequestId) + len(r.TraceId) + len(leg.objectContentType)
 		if b := leg.buffer; b != nil {
 			job.bytes += cap(b.preview.head) + cap(b.preview.tail)

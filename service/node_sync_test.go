@@ -1841,6 +1841,31 @@ func TestSatelliteTraceUploadsContinueWhileAwaitingReceipt(t *testing.T) {
 	}))
 	defer receiver.Close()
 	t.Setenv("SATELLITE_TRACE_SYNC_URL", receiver.URL)
+	// The same two inputs can share a round trip when billing is current.
+	// Old telemetry or a backed-up log lane must restore normal-sized batches.
+	now := time.Now().Unix()
+	aged, pending, logs := now-120, int64(3000), int64(0)
+	progress := SatelliteSyncProgress{
+		queueSampleAt: now,
+		Logs:          SatelliteSyncLaneProgress{PendingCount: &logs},
+		Traces:        SatelliteSyncLaneProgress{LastSuccessAt: now, PendingCount: &pending, OldestPendingAt: &aged},
+	}
+	satelliteProgressMu.Lock()
+	satelliteProgress = progress
+	satelliteProgressMu.Unlock()
+	combined, err := prepareTraceUpload(ctx, true, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{events[0].ID, events[1].ID}, combined.ids)
+	satelliteProgressMu.Lock()
+	satelliteProgress.queueSampleAt = now - 90
+	satelliteProgressMu.Unlock()
+	single, err := prepareTraceUpload(ctx, true, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{events[0].ID}, single.ids)
+	satelliteProgressMu.Lock()
+	satelliteProgress.queueSampleAt = now
+	logs = 65
+	satelliteProgressMu.Unlock()
 	done := make(chan struct{})
 	go func() { defer close(done); runSatelliteSyncWorker(ctx, SatelliteSyncModeTraces) }()
 	defer func() { cancel(); <-done }()

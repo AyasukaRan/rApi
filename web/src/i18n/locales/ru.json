@@ -1615,6 +1615,7 @@
     "Client headers override the gateway defaults and may cause upstream errors": "Заголовки клиента заменяют заголовки шлюза по умолчанию и могут вызвать ошибки вышестоящего сервиса",
     "Client ID": "ID клиента",
     "Client information such as User-Agent and IP is exposed to the upstream": "Данные клиента, такие как User-Agent и IP, раскрываются вышестоящему сервису",
+    "Client input is missing or truncated. The final upstream input may differ.": "Ввод клиента отсутствует или обрезан. Последний запрос к провайдеру может отличаться от исходного.",
     "Client mode: complete JSON. Upstream mode: SSE buffered by the gateway.": "Режим клиента: полный JSON. Режим провайдера: поток SSE, буферизуемый шлюзом.",
     "Client model": "Модель клиента",
     "Client model matching": "Сопоставление client model",

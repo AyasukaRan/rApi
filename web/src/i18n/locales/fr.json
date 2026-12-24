@@ -1615,6 +1615,7 @@
     "Client headers override the gateway defaults and may cause upstream errors": "Les en-têtes du client remplacent ceux de la passerelle et peuvent provoquer des erreurs en amont",
     "Client ID": "ID client",
     "Client information such as User-Agent and IP is exposed to the upstream": "Les informations du client, comme le User-Agent et l'IP, sont exposées à l'amont",
+    "Client input is missing or truncated. The final upstream input may differ.": "La saisie du client est absente ou tronquée. Le dernier envoi au fournisseur peut différer.",
     "Client mode: complete JSON. Upstream mode: SSE buffered by the gateway.": "Mode client : JSON complet. Mode amont : flux SSE mis en mémoire tampon par la passerelle.",
     "Client model": "Modèle client",
     "Client model matching": "Correspondance du model client",

@@ -514,11 +514,12 @@ type SatelliteSyncLaneProgress struct {
 }
 
 type SatelliteSyncProgress struct {
-	UpdatedAt  int64                                   `json:"updated_at"`
-	Config     SatelliteSyncLaneProgress               `json:"config"`
-	Logs       SatelliteSyncLaneProgress               `json:"logs"`
-	Traces     SatelliteSyncLaneProgress               `json:"traces"`
-	DailyQuota *model.DailyQuotaInitializationProgress `json:"daily_quota,omitempty"`
+	UpdatedAt     int64                                   `json:"updated_at"`
+	Config        SatelliteSyncLaneProgress               `json:"config"`
+	Logs          SatelliteSyncLaneProgress               `json:"logs"`
+	Traces        SatelliteSyncLaneProgress               `json:"traces"`
+	DailyQuota    *model.DailyQuotaInitializationProgress `json:"daily_quota,omitempty"`
+	queueSampleAt int64
 }
 
 type satelliteSyncTransfer struct {
@@ -667,7 +668,9 @@ func currentSatelliteSyncProgress() *SatelliteSyncProgress {
 			satelliteProgress.Traces.ErrorCode = ""
 		}
 		satelliteProgress.UpdatedAt = common.GetTimestamp()
+		satelliteProgress.queueSampleAt = satelliteProgress.UpdatedAt
 	} else {
+		satelliteProgress.queueSampleAt = 0
 		satelliteProgress.Logs.ErrorCode, satelliteProgress.Traces.ErrorCode = "queue_unavailable", "queue_unavailable"
 	}
 	satelliteProgress.Logs.updateTransferRates(common.GetTimestamp())

@@ -1615,6 +1615,7 @@
     "Client headers override the gateway defaults and may cause upstream errors": "クライアントのヘッダーがゲートウェイの既定ヘッダーを上書きし、上流でエラーになる可能性があります",
     "Client ID": "クライアントID",
     "Client information such as User-Agent and IP is exposed to the upstream": "User-Agent や IP などのクライアント情報が上流に公開されます",
+    "Client input is missing or truncated. The final upstream input may differ.": "クライアントの入力がないか、途中で切れています。最後に上流へ送信した内容は元の入力と異なる場合があります。",
     "Client mode: complete JSON. Upstream mode: SSE buffered by the gateway.": "クライアント側：完全な JSON。上流側：SSE ストリームをゲートウェイが集約。",
     "Client model": "クライアント model",
     "Client model matching": "クライアント model のマッチング",

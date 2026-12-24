@@ -1615,6 +1615,7 @@
     "Client headers override the gateway defaults and may cause upstream errors": "Header của client sẽ ghi đè header mặc định của gateway và có thể gây lỗi ở upstream",
     "Client ID": "Mã khách hàng",
     "Client information such as User-Agent and IP is exposed to the upstream": "Thông tin client như User-Agent và IP sẽ bị lộ cho upstream",
+    "Client input is missing or truncated. The final upstream input may differ.": "Đầu vào của máy khách bị thiếu hoặc bị cắt. Nội dung gửi tới nhà cung cấp lần cuối có thể khác bản gốc.",
     "Client mode: complete JSON. Upstream mode: SSE buffered by the gateway.": "Chế độ phía máy khách: JSON đầy đủ. Chế độ thượng nguồn: luồng SSE được cổng lưu đệm và tổng hợp.",
     "Client model": "Model phía client",
     "Client model matching": "Khớp client model",

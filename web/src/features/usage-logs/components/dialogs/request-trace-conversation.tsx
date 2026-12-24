@@ -458,9 +458,13 @@ function TraceSourceHeader(props: { source: TraceConversationSource }) {
       {props.source.leg.direction.startsWith('upstream_') && (
         <Alert>
           <AlertDescription>
-            {t(
-              'Client payload was not captured. Showing the final upstream attempt.'
-            )}
+            {props.source.leg.direction === 'upstream_request'
+              ? t(
+                  'Client input is missing or truncated. The final upstream input may differ.'
+                )
+              : t(
+                  'Client payload was not captured. Showing the final upstream attempt.'
+                )}
           </AlertDescription>
         </Alert>
       )}
@@ -544,9 +548,11 @@ function WindowedTraceConversation(props: {
     () =>
       props.sources.flatMap((source): ConversationRow[] => [
         { id: `header:${source.leg.seq}`, type: 'header', source },
-        ...source.entries.map(
-          (entry): ConversationRow => ({ id: entry.id, type: 'message', entry })
-        ),
+        ...source.entries.map((entry): ConversationRow => ({
+          id: entry.id,
+          type: 'message',
+          entry,
+        })),
         ...(source.rawFallback
           ? [
               {

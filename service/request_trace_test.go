@@ -784,7 +784,7 @@ func TestTraceCaptureStreamingAllocationsStayWithinReservation(t *testing.T) {
 		part := bytes.Repeat([]byte("x"), size)
 		buffer.Write(part)
 		original.Write(part)
-		require.LessOrEqual(t, cap(buffer.preview.head)+cap(buffer.preview.tail), int(buffer.memory))
+		require.LessOrEqual(t, cap(buffer.preview.head)+cap(buffer.preview.tail), buffer.memory.size)
 	}
 	body, complete := buffer.CompletePayload()
 	require.True(t, complete)
@@ -808,6 +808,36 @@ func TestTraceCaptureMemoryPressurePreservesPreviewAndOtherSmallBodies(t *testin
 	assert.False(t, complete)
 	assert.Nil(t, buffer.spool)
 
+	// A completed client request must be able to retain and then spool its
+	// entire input while in-flight streams hold the large-body budget.
+	leg := &traceLeg{record: &model.RequestTrace{Direction: model.TraceDirectionClientRequest}}
+	job := &traceWriteJob{legs: []*traceLeg{leg}}
+	t.Cleanup(job.close)
+	reader := &observedTraceReader{ReadCloser: io.NopCloser(strings.NewReader(payload))}
+	leg.retainBody("application/json", int64(len(payload)), func() (io.ReadCloser, error) {
+		return reader, nil
+	})
+	assert.Zero(t, reader.reads)
+	leg.materializeSource()
+	spool := leg.buffer.spool
+	require.NotNil(t, spool)
+	captured, ok := leg.buffer.CompletePayload()
+	require.True(t, ok)
+	assert.Equal(t, payload, captured)
+	assert.Equal(t, 1, reader.closes)
+	job.close()
+	<-spool.cleaned
+	require.True(t, traceCompletedInputs.TryAcquire(32<<20))
+	t.Cleanup(func() { traceCompletedInputs.Release(32 << 20) })
+	exhausted := &traceLeg{record: &model.RequestTrace{Direction: model.TraceDirectionClientRequest}}
+	exhausted.retainBody("application/json", int64(len(payload)), func() (io.ReadCloser, error) {
+		t.Fatal("an exhausted budget must not open the request")
+		return nil, nil
+	})
+	t.Cleanup(exhausted.buffer.Close)
+	_, ok = exhausted.buffer.CompletePayload()
+	assert.False(t, ok)
+
 	small := newTraceCaptureBuffer(4 << 20)
 	t.Cleanup(small.Close)
 	small.Write([]byte("next short request"))
@@ -819,6 +849,34 @@ func TestTraceCaptureMemoryPressurePreservesPreviewAndOtherSmallBodies(t *testin
 	object.Write([]byte(payload))
 	assert.True(t, object.overflow)
 	assert.Empty(t, object.data)
+}
+
+func TestTraceRetainedUpstreamDoesNotStarveStreamedResponse(t *testing.T) {
+	// Only the response fits in the remaining shared pool. The deferred reader
+	// must not displace it or cause the transport to be read ahead of time.
+	text := strings.Repeat("s", 128<<10)
+	held := int64(128<<20 - len(text))
+	require.True(t, traceLargeBuffers.TryAcquire(held))
+	t.Cleanup(func() { traceLargeBuffers.Release(held) })
+	request := &traceLeg{record: &model.RequestTrace{Direction: model.TraceDirectionUpstreamRequest}}
+	job := &traceWriteJob{legs: []*traceLeg{request}}
+	t.Cleanup(job.close)
+	reader := &observedTraceReader{ReadCloser: io.NopCloser(strings.NewReader(text))}
+	request.retainBody("application/json", int64(len(text)), func() (io.ReadCloser, error) {
+		return reader, nil
+	})
+	require.NotNil(t, request.source)
+	assert.Zero(t, reader.reads)
+	response := newTraceCaptureBuffer(1 << 20)
+	t.Cleanup(response.Close)
+	response.Write([]byte(text))
+	captured, ok := response.CompletePayload()
+	require.True(t, ok)
+	assert.Equal(t, text, captured)
+	job.close()
+	assert.Equal(t, 1, reader.closes)
+	require.True(t, traceUpstreamInputs.TryAcquire(64<<20))
+	traceUpstreamInputs.Release(64 << 20)
 }
 
 func TestTraceWriterPersistsRedactedBodiesAndZeroMemoryFallback(t *testing.T) {

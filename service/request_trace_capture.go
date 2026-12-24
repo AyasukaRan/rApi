@@ -179,10 +179,15 @@ func (s *traceSpool) run() {
 var (
 	traceSmallBuffers      = semaphore.NewWeighted(96 << 20)
 	traceLargeBuffers      = semaphore.NewWeighted(128 << 20)
+	traceUpstreamInputs    = semaphore.NewWeighted(64 << 20)
+	traceCompletedInputs   = semaphore.NewWeighted(32 << 20)
 	traceEmergencyPreviews = make(chan struct{}, 4096) // at most 8 MiB of overloaded previews
 )
 
-type traceBufferReservation int
+type traceBufferReservation struct {
+	pool *semaphore.Weighted
+	size int
+}
 
 func traceBufferPool(size int) *semaphore.Weighted {
 	if size <= traceSmallJobBytes {
@@ -192,7 +197,7 @@ func traceBufferPool(size int) *semaphore.Weighted {
 }
 
 func (r *traceBufferReservation) grow(want, limit int) bool {
-	old := int(*r)
+	old := r.size
 	if want <= old {
 		return true
 	}
@@ -201,7 +206,7 @@ func (r *traceBufferReservation) grow(want, limit int) bool {
 		next = min(next, traceSmallJobBytes)
 	}
 	pool := traceBufferPool(next)
-	if pool == traceBufferPool(old) {
+	if pool == r.pool {
 		if !pool.TryAcquire(int64(next - old)) {
 			return false
 		}
@@ -211,14 +216,14 @@ func (r *traceBufferReservation) grow(want, limit int) bool {
 		}
 		r.release()
 	}
-	*r = traceBufferReservation(next)
+	*r = traceBufferReservation{pool: pool, size: next}
 	return true
 }
 
 func (r *traceBufferReservation) release() {
-	if *r != 0 {
-		traceBufferPool(int(*r)).Release(int64(*r))
-		*r = 0
+	if r.size != 0 {
+		r.pool.Release(int64(r.size))
+		*r = traceBufferReservation{}
 	}
 }
 
@@ -250,7 +255,7 @@ func (b *traceCaptureBuffer) Write(p []byte) {
 		b.degradeToEmergencyPreview()
 	}
 	if !b.degraded {
-		b.preview.allocationLimit = int(b.memory)
+		b.preview.allocationLimit = b.memory.size
 	}
 	defer b.preview.Write(p)
 	if b.failed {

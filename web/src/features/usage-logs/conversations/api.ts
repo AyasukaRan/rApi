@@ -134,7 +134,9 @@ export async function getTurnCapture(
   signal: AbortSignal,
   onPartial?: (capture: TurnCapture) => void
 ): Promise<TurnCapture> {
-  const legs = selectConversationLegs(await getRequestTrace(traceId, signal))
+  const legs = selectConversationLegs(await getRequestTrace(traceId, signal), {
+    preferCompleteInput: true,
+  })
   const partial = new Map<number, TraceConversationSource>()
   const sources = await Promise.all(
     legs.map(async (leg) => {

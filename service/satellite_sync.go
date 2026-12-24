@@ -505,6 +505,28 @@ type traceUpload struct {
 	err        error
 }
 
+// Reuse the heartbeat's queue sample. Never put another queue scan on the
+// upload path. Give an aging backlog more bytes per round trip only while
+// model logs are current and the dedicated inbox is acknowledging batches.
+func (p *SatelliteSyncProgress) traceUploadBudget(now int64) int {
+	const normal = 8 << 20
+	logs, traces := &p.Logs, &p.Traces
+	if p.queueSampleAt <= 0 || p.queueSampleAt > now || now-p.queueSampleAt > 30 ||
+		logs.ErrorCode != "" || traces.ErrorCode != "" ||
+		logs.PendingCount == nil || *logs.PendingCount >= 64 ||
+		(*logs.PendingCount > 0 && (logs.OldestPendingAt == nil || p.queueSampleAt-*logs.OldestPendingAt > 3)) ||
+		traces.LastSuccessAt == 0 || now-traces.LastSuccessAt > 30 ||
+		max(logs.LastFailureAt, traces.LastFailureAt) > now-60 ||
+		traces.PendingCount == nil || *traces.PendingCount < 2048 ||
+		traces.OldestPendingAt == nil || *traces.OldestPendingAt <= 0 || p.queueSampleAt-*traces.OldestPendingAt < 30 {
+		return normal
+	}
+	if *traces.PendingCount >= 8192 {
+		return 16 << 20
+	}
+	return 12 << 20
+}
+
 // Only one producer reads and compresses payloads. Uploads hold just the
 // compressed bytes and IDs while waiting for the remote disk receipt.
 func prepareTraceUpload(ctx context.Context, fifo bool, inFlight []int64) (traceUpload, error) {
@@ -516,7 +538,10 @@ func prepareTraceUpload(ctx context.Context, fifo bool, inFlight []int64) (trace
 		return batch, errors.New("satellite trace inbox requires a dedicated trace endpoint")
 	}
 	model.SetSatelliteTraceWireCapability("")
-	events, err := model.PendingSatelliteTraceBatch(ctx, 8<<20, fifo, inFlight)
+	satelliteProgressMu.Lock()
+	budget := satelliteProgress.traceUploadBudget(batch.started.Unix())
+	satelliteProgressMu.Unlock()
+	events, err := model.PendingSatelliteTraceBatch(ctx, budget, fifo, inFlight)
 	if err != nil || len(events) == 0 {
 		return batch, err
 	}
