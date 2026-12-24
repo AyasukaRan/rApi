@@ -289,6 +289,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.UpstreamRequestTimedOut = false
 		relayInfo.StreamStatus = nil
 		relayInfo.PerformanceBusinessRejection = false
+		relayInfo.PerformanceFetchTarget404 = false
 		relayInfo.PerformanceOutputTokens = 0
 		relayInfo.PerformanceTokenUsage = relaycommon.PerformanceTokenUsage{}
 		relayInfo.RetryIndex = service.RequestPolicy(c).Attempts

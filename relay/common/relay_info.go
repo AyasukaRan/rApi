@@ -370,6 +370,7 @@ type RelayInfo struct {
 	// the request boundary, independently of billing success or failure.
 	PerformanceOutputTokens      int64
 	PerformanceBusinessRejection bool
+	PerformanceFetchTarget404    bool // Native DeepSeek result, before any HTTP status mapping.
 	PerformanceTokenUsage        PerformanceTokenUsage
 	PerformanceCacheHitValid     bool // Original input/cache fields were valid before monitoring normalization.
 

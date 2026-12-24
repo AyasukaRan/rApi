@@ -124,7 +124,7 @@ func BeginDashboardObservation(info *relaycommon.RelayInfo, username string) fun
 		once.Do(func() {
 			finishActive()
 			outcome := ClassifyRelayOutcome(ctx, final, apiErr)
-			if outcome == OutcomeIgnored || final == nil {
+			if !outcome.countsForHealth() || final == nil {
 				return
 			}
 			sample := RelaySample(final, outcome == OutcomeSuccess, final.PerformanceOutputTokens)

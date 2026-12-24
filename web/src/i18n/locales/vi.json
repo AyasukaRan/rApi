@@ -2294,6 +2294,7 @@
     "Deducted by subscription": "Khấu trừ bởi gói đăng ký",
     "Deduction type": "Loại khoản trừ",
     "DeepSeek": "DeepSeek",
+    "DeepSeek could not fetch the target URL. These requests are excluded from failures and the success rate.": "DeepSeek không thể lấy nội dung từ URL đích. Các yêu cầu này không được tính vào số lần thất bại hoặc tỷ lệ thành công.",
     "DeepSeek distributes requests across 1–32 HTTP/2 connection pools, preferring the least busy pool.": "DeepSeek phân phối yêu cầu giữa 1 đến 32 nhóm kết nối HTTP/2, ưu tiên nhóm có ít yêu cầu đang xử lý nhất.",
     "DeepSeek files": "Tệp DeepSeek",
     "DeepSeek HTTP/2 connection shards must be between 1 and 32": "Số phân đoạn kết nối HTTP/2 của DeepSeek phải từ 1 đến 32",
@@ -3387,6 +3388,7 @@
     "Fee": "Phí",
     "Fee Amount": "Số tiền phí",
     "Fetch": "Tải về",
+    "Fetch 404": "Fetch 404",
     "Fetch available models for:": "Tìm nạp các mô hình khả dụng cho:",
     "Fetch available models from upstream": "Lấy các mô hình khả dụng từ nguồn trên",
     "Fetch from Upstream": "Lấy từ nguồn",
@@ -9592,7 +9594,6 @@
     "Zoom": "Zoom",
     "Zoom in": "Phóng to",
     "Zoom into {{name}} ({{value}}, {{share}}%)": "Phóng to {{name}} ({{value}}, {{share}}%)",
-    "Zoom out": "Thu nhỏ",
-    "Fetch 404": "Fetch 404"
+    "Zoom out": "Thu nhỏ"
   }
 }

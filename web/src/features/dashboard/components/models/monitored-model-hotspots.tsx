@@ -30,7 +30,10 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { formatLatency } from '@/features/performance-metrics/lib/format'
+import {
+  formatLatency,
+  requestHealthCounts,
+} from '@/features/performance-metrics/lib/format'
 import type { GatewayDiagnostics } from '@/features/performance-metrics/types'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
@@ -48,22 +51,19 @@ export function MonitoredModelHotspots(props: {
   })
   const rows = useMemo(() => {
     return props.models
-      .filter((model) => model.request_count != null && model.request_count > 0)
       .map((model) => ({
         ...model,
-        failed:
-          model.request_count != null && model.success_count != null
-            ? Math.max(0, model.request_count - model.success_count)
-            : null,
+        ...requestHealthCounts(model),
       }))
+      .filter((model) => (model.requests ?? 0) > 0)
       .sort((a, b) => {
         const delta =
           sort.field === 'requests'
-            ? (a.request_count ?? 0) - (b.request_count ?? 0)
+            ? (a.requests ?? 0) - (b.requests ?? 0)
             : (a.failed ?? -1) - (b.failed ?? -1)
         return (
           (sort.descending ? -delta : delta) ||
-          (b.request_count ?? 0) - (a.request_count ?? 0) ||
+          (b.requests ?? 0) - (a.requests ?? 0) ||
           a.model_name.localeCompare(b.model_name)
         )
       })
@@ -72,6 +72,7 @@ export function MonitoredModelHotspots(props: {
     return <EmptyState title={t('No data available')} className='min-h-44' />
   }
 
+  const showFetch404 = rows.some((model) => (model.fetch404 ?? 0) > 0)
   return (
     <div className='max-h-61 min-h-44 overflow-auto rounded-lg border'>
       <Table
@@ -114,9 +115,11 @@ export function MonitoredModelHotspots(props: {
                 </TableHead>
               )
             })}
-            <TableHead scope='col' className='text-right'>
-              {t('Fetch 404')}
-            </TableHead>
+            {showFetch404 && (
+              <TableHead scope='col' className='text-right'>
+                {t('Fetch 404')}
+              </TableHead>
+            )}
             <TableHead scope='col' className='text-right'>
               {t('Average TTFT')}
             </TableHead>
@@ -136,8 +139,8 @@ export function MonitoredModelHotspots(props: {
                 {model.model_name}
               </TableHead>
               <TableCell className='text-right'>
-                {model.request_count != null
-                  ? formatNumber(model.request_count, locale)
+                {model.requests != null
+                  ? formatNumber(model.requests, locale)
                   : '—'}
               </TableCell>
               <TableCell
@@ -151,17 +154,17 @@ export function MonitoredModelHotspots(props: {
                   ? formatNumber(model.failed, locale)
                   : '—'}
               </TableCell>
-              <TableCell
-                className={
-                  model.fetch_404_count != null && model.fetch_404_count > 0
-                    ? 'text-destructive text-right'
-                    : 'text-muted-foreground text-right'
-                }
-              >
-                {model.fetch_404_count != null
-                  ? formatNumber(model.fetch_404_count, locale)
-                  : '—'}
-              </TableCell>
+              {showFetch404 && (
+                <TableCell className='text-right'>
+                  {model.fetch404 != null ? (
+                    <span className='text-sky-700 dark:text-sky-400'>
+                      {formatNumber(model.fetch404, locale)}
+                    </span>
+                  ) : (
+                    <span className='text-muted-foreground'>—</span>
+                  )}
+                </TableCell>
+              )}
               <TableCell className='text-right'>
                 {model.avg_ttft_ms === 0
                   ? '0ms'

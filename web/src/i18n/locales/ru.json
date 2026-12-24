@@ -2294,6 +2294,7 @@
     "Deducted by subscription": "Списано по подписке",
     "Deduction type": "Тип списания",
     "DeepSeek": "DeepSeek",
+    "DeepSeek could not fetch the target URL. These requests are excluded from failures and the success rate.": "DeepSeek не удалось загрузить содержимое по целевому URL. Эти запросы исключены из числа ошибок и расчёта доли успешных запросов.",
     "DeepSeek distributes requests across 1–32 HTTP/2 connection pools, preferring the least busy pool.": "DeepSeek распределяет запросы между 1–32 пулами соединений HTTP/2, отдавая предпочтение пулу с наименьшим числом активных запросов.",
     "DeepSeek files": "Файлы DeepSeek",
     "DeepSeek HTTP/2 connection shards must be between 1 and 32": "Число сегментов HTTP/2 для DeepSeek должно быть от 1 до 32",
@@ -3387,6 +3388,7 @@
     "Fee": "Сбор",
     "Fee Amount": "Сумма сбора",
     "Fetch": "Загрузить",
+    "Fetch 404": "Fetch 404",
     "Fetch available models for:": "Получить доступные модели для:",
     "Fetch available models from upstream": "Получить доступные модели от вышестоящего поставщика",
     "Fetch from Upstream": "Получить из Upstream",
@@ -9592,7 +9594,6 @@
     "Zoom": "Zoom",
     "Zoom in": "Приблизить",
     "Zoom into {{name}} ({{value}}, {{share}}%)": "Увеличить {{name}} ({{value}}, {{share}} %)",
-    "Zoom out": "Отдалить",
-    "Fetch 404": "Fetch 404"
+    "Zoom out": "Отдалить"
   }
 }

@@ -96,14 +96,10 @@ func InitContext(ctx context.Context) func() {
 func RecordRelayResult(ctx context.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) {
 	outcome := ClassifyRelayOutcome(ctx, info, apiErr)
 	if exportedMetrics != nil && info != nil && !info.IsChannelTest {
-		sample := RelaySample(info, outcome == OutcomeSuccess, info.PerformanceOutputTokens)
-		exportedMetrics.recordResult(sample, outcome)
-		if outcome == OutcomeFailure {
-			exportedMetrics.recordFailure(sample, RelayFailureClass(info, apiErr))
-		}
+		exportedMetrics.recordResult(RelaySample(info, outcome == OutcomeSuccess, info.PerformanceOutputTokens), outcome)
 		exportedMetrics.recordRequestTokens(info)
 	}
-	if outcome == OutcomeIgnored {
+	if !outcome.countsForHealth() {
 		return
 	}
 	sample := RelaySample(info, outcome == OutcomeSuccess, info.PerformanceOutputTokens)
@@ -130,7 +126,7 @@ func RecordRelaySample(info *relaycommon.RelayInfo, success bool, outputTokens i
 // attempt as the final request. A nil observation does not change availability.
 func RelayObservation(ctx context.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) *bool {
 	outcome := ClassifyRelayOutcome(ctx, info, apiErr)
-	if outcome == OutcomeIgnored {
+	if !outcome.countsForHealth() {
 		return nil
 	}
 	return common.GetPointer(outcome == OutcomeSuccess)

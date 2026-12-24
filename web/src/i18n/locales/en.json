@@ -2294,6 +2294,7 @@
     "Deducted by subscription": "Deducted by subscription",
     "Deduction type": "Deduction type",
     "DeepSeek": "DeepSeek",
+    "DeepSeek could not fetch the target URL. These requests are excluded from failures and the success rate.": "DeepSeek could not fetch the target URL. These requests are excluded from failures and the success rate.",
     "DeepSeek distributes requests across 1–32 HTTP/2 connection pools, preferring the least busy pool.": "DeepSeek distributes requests across 1–32 HTTP/2 connection pools, preferring the least busy pool.",
     "DeepSeek files": "DeepSeek files",
     "DeepSeek HTTP/2 connection shards must be between 1 and 32": "DeepSeek HTTP/2 connection shards must be between 1 and 32",
@@ -3387,6 +3388,7 @@
     "Fee": "Fee",
     "Fee Amount": "Fee Amount",
     "Fetch": "Fetch",
+    "Fetch 404": "Fetch 404",
     "Fetch available models for:": "Fetch available models for:",
     "Fetch available models from upstream": "Fetch available models from upstream",
     "Fetch from Upstream": "Fetch from Upstream",
@@ -9592,7 +9594,6 @@
     "Zoom": "Zoom",
     "Zoom in": "Zoom in",
     "Zoom into {{name}} ({{value}}, {{share}}%)": "Zoom into {{name}} ({{value}}, {{share}}%)",
-    "Zoom out": "Zoom out",
-    "Fetch 404": "Fetch 404"
+    "Zoom out": "Zoom out"
   }
 }

@@ -314,7 +314,7 @@ func prometheusDashboardExpression(seconds int64, modelFilter string, totalRows,
 		fields := []struct{ name, expression string }{
 			{"requests", sum("new_api_requests_total", `,outcome=~"success|failure"`)},
 			{"success", sum("new_api_requests_total", `,outcome="success"`)},
-			{"fetch_404", sum("new_api_request_failures_total", `,class="fetch_404"`)},
+			{"fetch_404", sum("new_api_requests_total", `,outcome="fetch_404"`)},
 			{"latency", "1000*(" + sum("new_api_request_duration_seconds_sum", "") + ")/(" + latencyCount + " > 0)"},
 			{"ttft", "1000*(" + sum("new_api_ttft_seconds_sum", "") + ")/(" + sum("new_api_ttft_seconds_count", "") + " > 0)"},
 			{"tps", "(" + sum("new_api_generated_tokens_total", "") + ")/(" + sum("new_api_generation_seconds_total", "") + " > 0)"},
@@ -615,6 +615,11 @@ func setGlobalPoint(point *GlobalLivePoint, stat string, value float64) {
 }
 
 func (point *GlobalLivePoint) completeCounts() {
+	// An interval containing only target misses has traffic, but no health
+	// samples. A zero baseline alone must not fill a gap in monitoring.
+	if point.Requests == nil && point.Fetch404 != nil && *point.Fetch404 > 0 {
+		point.Requests = new(float64)
+	}
 	// A reported completed-request count proves that this model was observed.
 	// Success counters are created lazily; an absent success series then means 0.
 	if point.Requests != nil && point.SuccessCount == nil {

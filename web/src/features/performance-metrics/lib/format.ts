@@ -16,6 +16,25 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { RequestDiagnostics } from '../types'
+
+// request_count is the health denominator. Fetch misses are visible traffic
+// but do not belong in either side of the success rate.
+export function requestHealthCounts(stats?: RequestDiagnostics) {
+  const eligible = stats?.request_count
+  const success = stats?.success_count
+  const fetch404 = stats?.fetch_404_count
+  return {
+    requests: eligible == null ? null : eligible + (fetch404 ?? 0),
+    success,
+    failed:
+      eligible != null && success != null
+        ? Math.max(0, eligible - success)
+        : null,
+    fetch404,
+  }
+}
+
 export function formatThroughput(tps: number): string {
   if (!Number.isFinite(tps) || tps <= 0) return '—'
   if (tps >= 1_000) return `${(tps / 1_000).toFixed(1)}K t/s`

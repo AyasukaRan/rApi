@@ -33,7 +33,6 @@ it('ranks monitored traffic by volume or failures and leaves unmeasured first-to
           model_name: 'high volume',
           request_count: 100,
           success_count: 99,
-          fetch_404_count: 0,
           avg_latency_ms: 2100,
           avg_ttft_ms: 334,
           avg_tps: 4,
@@ -42,10 +41,18 @@ it('ranks monitored traffic by volume or failures and leaves unmeasured first-to
           model_name: 'most failures',
           request_count: 5,
           success_count: 1,
-          fetch_404_count: 4,
           avg_latency_ms: 270,
           avg_ttft_ms: null,
           avg_tps: 0,
+        },
+        {
+          model_name: 'deepseek-fetch',
+          request_count: 0,
+          success_count: 0,
+          fetch_404_count: 110,
+          avg_latency_ms: null,
+          avg_ttft_ms: null,
+          avg_tps: null,
         },
         {
           model_name: 'immediate',
@@ -61,22 +68,27 @@ it('ranks monitored traffic by volume or failures and leaves unmeasured first-to
   expect(screen.getByText('0ms')).toBeVisible()
   const rows = () => screen.getAllByRole('row').slice(1)
   expect(within(rows()[0]).getByRole('rowheader')).toHaveTextContent(
+    'deepseek-fetch'
+  )
+  expect(within(rows()[0]).getAllByText('110')).toHaveLength(2)
+  expect(within(rows()[0]).getByText('0')).toBeVisible()
+  expect(within(rows()[1]).getByRole('rowheader')).toHaveTextContent(
     'high volume'
   )
-  expect(within(rows()[0]).getByText('334ms')).toBeVisible()
+  expect(within(rows()[1]).getByText('334ms')).toBeVisible()
   await user.click(screen.getByRole('button', { name: 'Failed' }))
   expect(within(rows()[0]).getByRole('rowheader')).toHaveTextContent(
     'most failures'
   )
-  expect(within(rows()[0]).getAllByText('4')).toHaveLength(2)
+  expect(within(rows()[0]).getByText('4')).toBeVisible()
   expect(screen.getByRole('columnheader', { name: 'Fetch 404' })).toBeVisible()
-  expect(within(rows()[0]).getByText('—')).toBeVisible()
+  expect(within(rows()[0]).getAllByText('—')).toHaveLength(2)
   expect(screen.getByRole('columnheader', { name: 'Failed' })).toHaveAttribute(
     'aria-sort',
     'descending'
   )
   await user.click(screen.getByRole('button', { name: 'Failed' }))
   expect(within(rows()[0]).getByRole('rowheader')).toHaveTextContent(
-    'immediate'
+    'deepseek-fetch'
   )
 })

@@ -2294,6 +2294,7 @@
     "Deducted by subscription": "由訂閱抵扣",
     "Deduction type": "扣費方式",
     "DeepSeek": "DeepSeek",
+    "DeepSeek could not fetch the target URL. These requests are excluded from failures and the success rate.": "DeepSeek 無法擷取目標網址。這類請求不計入失敗數和成功率。",
     "DeepSeek distributes requests across 1–32 HTTP/2 connection pools, preferring the least busy pool.": "DeepSeek 可使用 1 至 32 個 HTTP/2 連線池，優先選擇處理中請求最少的連線池。",
     "DeepSeek files": "DeepSeek 檔案",
     "DeepSeek HTTP/2 connection shards must be between 1 and 32": "DeepSeek 的 HTTP/2 連線分片數必須介於 1 到 32 之間",
@@ -3387,6 +3388,7 @@
     "Fee": "扣費",
     "Fee Amount": "扣費金額",
     "Fetch": "取得",
+    "Fetch 404": "Fetch 404",
     "Fetch available models for:": "獲取可用模型：",
     "Fetch available models from upstream": "從上游獲取可用模型",
     "Fetch from Upstream": "從上游獲取",
@@ -9592,7 +9594,6 @@
     "Zoom": "縮放",
     "Zoom in": "放大",
     "Zoom into {{name}} ({{value}}, {{share}}%)": "放大 {{name}}（{{value}}，{{share}}%）",
-    "Zoom out": "縮小",
-    "Fetch 404": "Fetch 404"
+    "Zoom out": "縮小"
   }
 }

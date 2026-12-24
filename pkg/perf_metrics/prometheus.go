@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -30,7 +31,6 @@ type prometheusMetrics struct {
 	active            prometheus.Gauge
 	started           prometheus.Counter
 	requests          *prometheus.CounterVec
-	failures          *prometheus.CounterVec
 	attempts          *prometheus.CounterVec
 	latency           *prometheus.HistogramVec
 	ttft              *prometheus.HistogramVec
@@ -62,8 +62,7 @@ func newPrometheusMetrics(secret string) *prometheusMetrics {
 		registry: prometheus.NewRegistry(), secret: sha256.Sum256([]byte(secret)), series: make(map[[2]string]struct{}),
 		active:     prometheus.NewGauge(prometheus.GaugeOpts{Name: "new_api_requests_active", Help: "Logical synchronous requests currently running, including retry time."}),
 		started:    prometheus.NewCounter(prometheus.CounterOpts{Name: "new_api_requests_started_total", Help: "Logical synchronous requests admitted to the relay."}),
-		requests:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_requests_total", Help: "Completed logical requests by health outcome; ignored includes client cancellations and business rejections."}, []string{"model", "channel", "outcome"}),
-		failures:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_request_failures_total", Help: "Completed failed logical requests classified for diagnostics. This is observational and independent of billing."}, []string{"model", "channel", "class"}),
+		requests:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_requests_total", Help: "Completed logical requests. Only success and failure count toward health. fetch_404 records missing DeepSeek Fetch targets."}, []string{"model", "channel", "outcome"}),
 		attempts:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_upstream_attempts_total", Help: "Observed upstream attempts including retries, excluding channel tests."}, []string{"model", "channel", "outcome"}),
 		latency:    prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "new_api_request_duration_seconds", Help: "End-to-end logical request duration for observed health results.", Buckets: []float64{.05, .1, .25, .5, 1, 2, 3, 5, 8, 13, 20, 30, 45, 60, 90, 120, 180, 300, 600, 1200, 3600}}, labels),
 		ttft:       prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "new_api_ttft_seconds", Help: "Measured time to first output on streaming requests; absent when unmeasured.", Buckets: []float64{.05, .1, .2, .35, .5, .75, 1, 1.5, 2, 3, 5, 8, 13, 20, 30, 45, 60, 90, 120, 300}}, labels),
@@ -94,7 +93,7 @@ func newPrometheusMetrics(secret string) *prometheusMetrics {
 			Name: "new_api_deepseek_http_results_total", Help: "DeepSeek HTTP headers and body terminal results. Cause comes from the original transport error; client_context is an independent observation, not an attribution. Closed bodies without EOF are not successful reads.",
 		}, []string{"stage", "cause", "client_context", "protocol"}),
 	}
-	p.registry.MustRegister(p.active, p.started, p.requests, p.failures, p.attempts, p.latency, p.ttft, p.generation, p.output, p.tokens, p.requestTokens, p.cache, p.cacheHit, p.cacheHitStart, p.cacheHitDrops, p.cacheHitLastDrop, p.tasks, p.billed, p.refunded, p.upstreamHTTP, p.upstreamEnd,
+	p.registry.MustRegister(p.active, p.started, p.requests, p.attempts, p.latency, p.ttft, p.generation, p.output, p.tokens, p.requestTokens, p.cache, p.cacheHit, p.cacheHitStart, p.cacheHitDrops, p.cacheHitLastDrop, p.tasks, p.billed, p.refunded, p.upstreamHTTP, p.upstreamEnd,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "new_api_quota_per_usd", Help: "Configured quota units per billing USD."}, func() float64 { return common.QuotaPerUnit }),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "new_api_usd_to_cny", Help: "Configured CNY display value per billing USD; not a market or historical exchange rate."}, func() float64 {
@@ -122,6 +121,13 @@ func (p *prometheusMetrics) labels(modelName string, channel int) []string {
 			key = [2]string{"other", "other"}
 		} else {
 			p.series[key] = struct{}{}
+			// Publish a baseline for rare Fetch outcomes before their first
+			// occurrence so increase() can see transitions from zero.
+			if modelName == constant.DeepSeekFetchModel {
+				for _, outcome := range []Outcome{OutcomeSuccess, OutcomeFailure, OutcomeFetch404} {
+					p.requests.WithLabelValues(key[0], key[1], string(outcome))
+				}
+			}
 		}
 	}
 	p.mu.Unlock()
@@ -131,7 +137,7 @@ func (p *prometheusMetrics) labels(modelName string, channel int) []string {
 func (p *prometheusMetrics) recordResult(sample Sample, outcome Outcome) {
 	labels := p.labels(sample.Model, sample.ChannelID)
 	p.requests.WithLabelValues(labels[0], labels[1], string(outcome)).Inc()
-	if outcome == OutcomeIgnored {
+	if !outcome.countsForHealth() {
 		return
 	}
 	p.latency.WithLabelValues(labels...).Observe(float64(max(int64(0), sample.LatencyMs)) / 1000)
@@ -142,14 +148,6 @@ func (p *prometheusMetrics) recordResult(sample Sample, outcome Outcome) {
 			p.generation.WithLabelValues(labels...).Add(float64(sample.LatencyMs-sample.TtftMs) / 1000)
 		}
 	}
-}
-
-func (p *prometheusMetrics) recordFailure(sample Sample, class string) {
-	if class == "" {
-		class = "other"
-	}
-	labels := p.labels(sample.Model, sample.ChannelID)
-	p.failures.WithLabelValues(labels[0], labels[1], class).Inc()
 }
 
 func (p *prometheusMetrics) recordUsage(modelName string, channel int, input, output int64) {

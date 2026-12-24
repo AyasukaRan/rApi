@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -300,6 +301,8 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 		settled                    []int
 		refunded                   bool
 		invalidResponse            bool
+		missingTarget              bool
+		mapTo404                   bool
 	}{
 		{name: "search with results", path: search, body: `{"query":"deepseek","count":2,"future_field":{"nested":true}}`,
 			response: results, channelType: constant.ChannelTypeDeepSeek, status: http.StatusOK, settled: []int{375}},
@@ -317,6 +320,24 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 			response: `{"content":{"error":"no page"}}`, channelType: constant.ChannelTypeDeepSeek, status: http.StatusOK, refunded: true},
 		{name: "fetch failure keeps its status", path: fetch, body: `{"url":"https://example.com/missing"}`,
 			response:    `{"error":{"message":"failed to fetch URL","type":"not_found_error","param":null,"code":"invalid_request_error"}}`,
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusNotFound, missingTarget: true},
+		{name: "target missing by code", path: fetch, body: `{"url":"https://example.com/missing"}`,
+			response:    `{"error":{"message":"failed to fetch URL","type":"not_found_error","code":"not_found_error"}}`,
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusNotFound, missingTarget: true},
+		{name: "missing endpoint", path: fetch, body: `{"url":"https://example.com/"}`,
+			response:    `{"error":{"message":"route not found","type":"not_found_error","code":"not_found_error"}}`,
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusNotFound},
+		{name: "mapped status is not a target miss", path: fetch, body: `{"url":"https://example.com/"}`,
+			response:    `{"error":{"message":"failed to fetch URL","type":"not_found_error","code":"not_found_error"}}`,
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusBadGateway, mapTo404: true},
+		{name: "other provider 404", path: fetch, body: `{"url":"https://example.com/"}`,
+			response:    `{"error":{"message":"failed to fetch URL","type":"not_found_error","code":"not_found_error"}}`,
+			channelType: constant.ChannelTypeNewAPI, status: http.StatusNotFound},
+		{name: "fetch timeout", path: fetch, body: `{"url":"https://example.com/"}`,
+			response:    `{"error":{"message":"gateway timeout","code":"gateway_timeout_error"}}`,
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusGatewayTimeout},
+		{name: "search 404", path: search, body: `{"query":"deepseek"}`,
+			response:    `{"error":{"message":"failed to fetch URL","type":"not_found_error","code":"not_found_error"}}`,
 			channelType: constant.ChannelTypeDeepSeek, status: http.StatusNotFound},
 		{name: "search through a New API channel", path: search, body: `{"query":"deepseek"}`,
 			response: results, channelType: constant.ChannelTypeNewAPI, status: http.StatusOK, settled: []int{375}},
@@ -356,6 +377,9 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 			settlement := &recordedSettlement{}
 			info.Billing = settlement
 
+			if tc.mapTo404 {
+				c.Set("status_code_mapping", `{"502":404}`)
+			}
 			apiErr := DeepSeekToolsHelper(c, info)
 			if tc.status == 0 {
 				require.NotNil(t, apiErr)
@@ -382,9 +406,22 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 			}
 			if tc.status < 200 || tc.status >= 300 {
 				require.NotNil(t, apiErr)
-				assert.Equal(t, tc.status, apiErr.StatusCode)
-				if tc.path == fetch && tc.status == http.StatusNotFound {
+				if tc.mapTo404 {
+					assert.Equal(t, http.StatusNotFound, apiErr.StatusCode)
+				} else {
+					assert.Equal(t, tc.status, apiErr.StatusCode)
+				}
+				if tc.channelType == constant.ChannelTypeDeepSeek && tc.path == fetch && tc.status == http.StatusNotFound {
 					assert.True(t, types.IsSkipRetryError(apiErr))
+				}
+				observation := perfmetrics.RelayObservation(c.Request.Context(), info, apiErr)
+				if tc.missingTarget {
+					assert.Nil(t, observation)
+					assert.Equal(t, perfmetrics.OutcomeFetch404, perfmetrics.ClassifyRelayOutcome(c.Request.Context(), info, apiErr))
+					assert.Equal(t, "failed to fetch URL", apiErr.Error())
+				} else {
+					require.NotNil(t, observation)
+					assert.False(t, *observation)
 				}
 				return
 			}

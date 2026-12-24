@@ -105,6 +105,11 @@ func DeepSeekToolsHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIErr
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
 		if info.ChannelType == constant.ChannelTypeDeepSeek && info.RelayMode == relayconstant.RelayModeToolsFetch && httpResp.StatusCode == http.StatusNotFound {
+			// A missing gateway route or model is still a service error. Only
+			// the provider's explicit failure to fetch the target is neutral.
+			if info.OriginModelName == constant.DeepSeekFetchModel && strings.EqualFold(strings.TrimSpace(newAPIError.Error()), "failed to fetch URL") {
+				info.PerformanceFetchTarget404 = newAPIError.GetErrorCode() == "not_found_error" || newAPIError.ToOpenAIError().Type == "not_found_error"
+			}
 			types.ErrOptionWithSkipRetry()(newAPIError)
 		}
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)

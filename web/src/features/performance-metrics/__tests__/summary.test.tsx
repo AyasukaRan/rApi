@@ -386,6 +386,7 @@ describe('server performance summaries', () => {
             peak_concurrency: 7,
             request_count: 101,
             success_count: 100,
+            fetch_404_count: 12,
             avg_ttft_ms: 120,
             avg_latency_ms: 1009,
             avg_tps: 5,
@@ -396,6 +397,7 @@ describe('server performance summaries', () => {
               avg_ttft_ms: 120,
               request_count: 100,
               success_count: 100,
+              fetch_404_count: 12,
               avg_latency_ms: 1000,
               avg_tps: 5,
             },
@@ -424,7 +426,14 @@ describe('server performance summaries', () => {
     const health = within(
       screen.getByRole('region', { name: 'Request health' })
     )
-    expect(health.getByText('101')).toBeVisible()
+    expect(health.getByText('113')).toBeVisible()
+    expect(health.getByText('12')).toBeVisible()
+    await userEvent.hover(health.getByRole('button', { name: 'Fetch 404' }))
+    expect(
+      await screen.findByText(
+        'DeepSeek could not fetch the target URL. These requests are excluded from failures and the success rate.'
+      )
+    ).toBeVisible()
     expect(health.getByText('1')).toBeVisible()
     expect(health.getByText('99.01%')).toBeVisible()
     expect(
@@ -634,32 +643,44 @@ describe('server performance summaries', () => {
     expect(screen.queryByText('50.00%')).not.toBeInTheDocument()
   })
 
-  it('keeps an empty summary unknown instead of inventing a zero success rate', () => {
-    client.setQueryData(['perf-metrics-summary', 24, 'diagnostics'], {
-      success: true,
-      data: {
-        models: [],
-        summary: null,
-        diagnostics: {
-          total: {
-            request_count: 0,
-            success_count: 0,
-            avg_ttft_ms: null,
-            avg_latency_ms: 0,
-            avg_tps: 0,
-          },
-          hours: [],
+  it.each([0, 8])(
+    'keeps health unknown with no eligible requests and %i Fetch misses',
+    (misses) => {
+      client.setQueryData(['perf-metrics-summary', 24, 'diagnostics'], {
+        success: true,
+        data: {
           models: [],
+          summary: null,
+          diagnostics: {
+            total: {
+              request_count: 0,
+              success_count: 0,
+              fetch_404_count: misses,
+              avg_ttft_ms: null,
+              avg_latency_ms: 0,
+              avg_tps: 0,
+            },
+            hours: [],
+            models: [],
+          },
         },
-      },
-    })
-    render(
-      <QueryClientProvider client={client}>
-        <PerformanceHealthPanel />
-      </QueryClientProvider>
-    )
-    expect(screen.getByText('—')).toBeVisible()
-    expect(screen.getByText('No data available')).toBeVisible()
-    expect(screen.queryByText('0.00%')).not.toBeInTheDocument()
-  })
+      })
+      render(
+        <QueryClientProvider client={client}>
+          <PerformanceHealthPanel />
+        </QueryClientProvider>
+      )
+      expect(screen.getByText('—')).toBeVisible()
+      if (misses) {
+        expect(screen.getAllByText('8')).toHaveLength(2)
+        expect(
+          screen.getByRole('figure', { name: 'Hourly request outcomes' })
+        ).toBeVisible()
+      } else {
+        expect(screen.getByText('No data available')).toBeVisible()
+      }
+      expect(screen.queryByText('0.00%')).not.toBeInTheDocument()
+      expect(screen.queryByText('100.00%')).not.toBeInTheDocument()
+    }
+  )
 })

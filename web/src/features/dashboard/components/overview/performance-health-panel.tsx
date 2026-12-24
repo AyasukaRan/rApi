@@ -28,6 +28,11 @@ import {
   ChartTooltipContent,
 } from '@/components/ui/chart'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import type { GatewayCalendarPeriod } from '@/features/performance-metrics/api'
 import { usePerfMetricsSummary } from '@/features/performance-metrics/hooks'
 import {
@@ -35,6 +40,7 @@ import {
   formatThroughput,
   formatUptimePct,
   getSuccessRateTextClass,
+  requestHealthCounts,
 } from '@/features/performance-metrics/lib/format'
 import { MonitoringScope } from '@/features/performance-metrics/monitoring-scope'
 import { toIntlLocale } from '@/i18n/languages'
@@ -154,11 +160,7 @@ function GatewayMonitorPanel(
   const points = hours.map((hour) => ({
     time: hour.ts,
     ttft: hour.avg_ttft_ms ?? null,
-    success: hour.success_count,
-    failed:
-      hour.request_count != null && hour.success_count != null
-        ? Math.max(0, hour.request_count - hour.success_count)
-        : null,
+    ...requestHealthCounts(hour),
     latency:
       hour.request_count != null && hour.request_count > 0
         ? hour.avg_latency_ms
@@ -168,6 +170,8 @@ function GatewayMonitorPanel(
     throughput: hour.avg_tps != null && hour.avg_tps > 0 ? hour.avg_tps : null,
   }))
   const totals = diagnostics?.total
+  const counts = requestHealthCounts(totals)
+  const showFetch404 = counts.fetch404 != null && counts.fetch404 > 0
   const successRate =
     totals?.request_count != null &&
     totals.request_count > 0 &&
@@ -177,6 +181,7 @@ function GatewayMonitorPanel(
   const config = {
     success: { label: t('Success'), color: 'var(--color-emerald-500)' },
     failed: { label: t('Failed'), color: 'var(--color-rose-500)' },
+    fetch404: { label: t('Fetch 404'), color: 'var(--color-sky-500)' },
     ttft: { label: t('Average TTFT'), color: 'var(--color-violet-500)' },
     latency: { label: t('Average latency'), color: 'var(--color-blue-500)' },
     throughput: { label: t('Throughput'), color: 'var(--color-emerald-500)' },
@@ -204,8 +209,8 @@ function GatewayMonitorPanel(
         {
           label: t('Requests'),
           value:
-            totals?.request_count != null
-              ? formatNumber(totals.request_count, locale)
+            counts.requests != null
+              ? formatNumber(counts.requests, locale)
               : unavailable,
         },
         {
@@ -224,14 +229,23 @@ function GatewayMonitorPanel(
         {
           label: config.failed.label,
           value:
-            totals?.request_count != null && totals.success_count != null
-              ? formatNumber(
-                  Math.max(0, totals.request_count - totals.success_count),
-                  locale
-                )
+            counts.failed != null
+              ? formatNumber(counts.failed, locale)
               : unavailable,
           dot: config.failed.color,
         },
+        ...(showFetch404
+          ? [
+              {
+                label: config.fetch404.label,
+                value: formatNumber(counts.fetch404, locale),
+                dot: config.fetch404.color,
+                hint: t(
+                  'DeepSeek could not fetch the target URL. These requests are excluded from failures and the success rate.'
+                ),
+              },
+            ]
+          : []),
       ]
     : [
         {
@@ -266,7 +280,7 @@ function GatewayMonitorPanel(
         },
       ]
   const hasSeries = health
-    ? (totals?.request_count ?? 0) > 0
+    ? (counts.requests ?? 0) > 0
     : points.some(
         (point) =>
           point[metric] !== null || (metric === 'latency' && point.p95 !== null)
@@ -363,7 +377,7 @@ function GatewayMonitorPanel(
             <dl
               className={cn(
                 'bg-muted/55 grid gap-2 rounded-lg px-3 py-2.5',
-                health
+                health && !showFetch404
                   ? 'grid-cols-2 sm:grid-cols-4'
                   : 'grid-cols-[repeat(auto-fit,minmax(min(100%,5.5rem),1fr))]'
               )}
@@ -378,12 +392,23 @@ function GatewayMonitorPanel(
                         style={{ backgroundColor: kpi.dot }}
                       />
                     )}
-                    {kpi.label}
+                    {'hint' in kpi ? (
+                      <Tooltip>
+                        <TooltipTrigger className='cursor-help underline decoration-dotted underline-offset-4'>
+                          {kpi.label}
+                        </TooltipTrigger>
+                        <TooltipContent className='max-w-64'>
+                          {kpi.hint}
+                        </TooltipContent>
+                      </Tooltip>
+                    ) : (
+                      kpi.label
+                    )}
                   </dt>
                   <dd
                     className={cn(
                       'mt-1 text-sm font-semibold tabular-nums',
-                      kpi.tone
+                      'tone' in kpi && kpi.tone
                     )}
                   >
                     {kpi.value}
@@ -474,6 +499,16 @@ function GatewayMonitorPanel(
                             maxBarSize={20}
                             isAnimationActive={false}
                           />
+                          {showFetch404 && (
+                            <Bar
+                              dataKey='fetch404'
+                              name={config.fetch404.label}
+                              stackId='outcomes'
+                              fill='var(--color-fetch404)'
+                              maxBarSize={20}
+                              isAnimationActive={false}
+                            />
+                          )}
                         </>
                       ) : (
                         <Line

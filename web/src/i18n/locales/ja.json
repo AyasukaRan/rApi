@@ -2294,6 +2294,7 @@
     "Deducted by subscription": "サブスクリプションで控除",
     "Deduction type": "差し引き方式",
     "DeepSeek": "DeepSeek",
+    "DeepSeek could not fetch the target URL. These requests are excluded from failures and the success rate.": "DeepSeek が対象 URL の内容を取得できませんでした。これらのリクエストは失敗数と成功率の集計から除外されます。",
     "DeepSeek distributes requests across 1–32 HTTP/2 connection pools, preferring the least busy pool.": "DeepSeek は 1～32 個の HTTP/2 接続プールのうち、処理中のリクエストが最も少ないプールを優先します。",
     "DeepSeek files": "DeepSeek ファイル",
     "DeepSeek HTTP/2 connection shards must be between 1 and 32": "DeepSeek の HTTP/2 接続のシャード数は 1～32 にしてください",
@@ -3387,6 +3388,7 @@
     "Fee": "手数料",
     "Fee Amount": "料金額",
     "Fetch": "取得",
+    "Fetch 404": "Fetch 404",
     "Fetch available models for:": "利用可能なモデルを取得:",
     "Fetch available models from upstream": "アップストリームから利用可能なモデルを取得する",
     "Fetch from Upstream": "Upstreamからフェッチ",
@@ -9592,7 +9594,6 @@
     "Zoom": "ズーム",
     "Zoom in": "拡大",
     "Zoom into {{name}} ({{value}}, {{share}}%)": "{{name}} を拡大（{{value}}、{{share}}%）",
-    "Zoom out": "縮小",
-    "Fetch 404": "Fetch 404"
+    "Zoom out": "縮小"
   }
 }

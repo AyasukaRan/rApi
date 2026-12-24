@@ -1249,6 +1249,7 @@ func TestGlobalDashboardPrometheusAggregation(t *testing.T) {
 		assert.Contains(t, query, `node!="",slot=~"main|bridge|blue|green"`)
 		assert.Contains(t, query, `sum(increase(new_api_requests_total{`)
 		assert.Contains(t, query, `outcome=~"success|failure"`)
+		assert.Contains(t, query, `outcome="fetch_404"`)
 		assert.Contains(t, query, `histogram_quantile(0.95,sum by (le)(increase(`)
 		assert.Contains(t, query, `max_over_time((sum(new_api_requests_active{`)
 		assert.Contains(t, query, `new_api_request_duration_seconds_count`)
@@ -1277,6 +1278,7 @@ func TestGlobalDashboardPrometheusAggregation(t *testing.T) {
 		if r.URL.Path == "/api/v1/query" {
 			appendSeries("total", "", "requests", "6")
 			appendSeries("total", "", "success", "4")
+			appendSeries("total", "", "fetch_404", "8")
 			appendSeries("total", "", "latency", "2000")
 			appendSeries("total", "", "p95", "5000")
 			appendSeries("total", "", "samples", "6")
@@ -1286,6 +1288,7 @@ func TestGlobalDashboardPrometheusAggregation(t *testing.T) {
 			appendSeries("model", "a", "success", "4")
 			appendSeries("model", "a", "latency", "1000")
 			appendSeries("model", "b", "requests", "2")
+			appendSeries("model", "b", "fetch_404", "8")
 			appendSeries("model", "b", "latency", "4000")
 			appendSeries("", "ran-110", "up", "1")
 			appendSeries("", "ran-us2", "up", "1")
@@ -1293,6 +1296,7 @@ func TestGlobalDashboardPrometheusAggregation(t *testing.T) {
 			assert.Equal(t, strconv.FormatInt(end-3600+60, 10), r.Form.Get("start"))
 			assert.Equal(t, "60", r.Form.Get("step"))
 			appendSeries("total", "", "requests", "1.25", end-120, end)
+			appendSeries("total", "", "fetch_404", "8", end-180)
 			appendSeries("total", "", "latency", "1500", end-120, end)
 			appendSeries("total", "", "p95", "NaN", end-120, end)
 			appendSeries("total", "", "peak", "5", end-120, end)
@@ -1334,6 +1338,13 @@ func TestGlobalDashboardPrometheusAggregation(t *testing.T) {
 	assert.Nil(t, result.Summary[1].Concurrency, "model concurrency is not exported")
 	view := result.PerformanceSummary()
 	assert.Equal(t, 4.0, *view.Diagnostics.Total.SuccessCount)
+	assert.Equal(t, 6.0, *view.Diagnostics.Total.RequestCount)
+	require.NotNil(t, view.Diagnostics.Total.Fetch404Count)
+	assert.Equal(t, 8.0, *view.Diagnostics.Total.Fetch404Count)
+	assert.Equal(t, view.Diagnostics.Total.Fetch404Count, view.Diagnostics.Models[1].Fetch404Count)
+	assert.Equal(t, view.Diagnostics.Total.Fetch404Count, view.Diagnostics.Hours[56].Fetch404Count)
+	require.NotNil(t, view.Diagnostics.Hours[56].RequestCount)
+	assert.Zero(t, *view.Diagnostics.Hours[56].RequestCount)
 	assert.Nil(t, view.Diagnostics.Total.AvgTps)
 	assert.Nil(t, view.Summary)
 	assert.Empty(t, view.Models, "public model-summary DTOs remain separate from global diagnostics")
@@ -2357,36 +2368,35 @@ func TestClassifyRelayOutcome(t *testing.T) {
 	assert.Equal(t, OutcomeIgnored, ClassifyRelayOutcome(context.Background(), &relaycommon.RelayInfo{PerformanceBusinessRejection: true}, nil))
 }
 
-func TestRelayFailureClassSeparatesDeepSeekFetch404(t *testing.T) {
-	for _, tc := range []struct {
-		name, path, model string
-		status            int
-		want              string
-	}{
-		{name: "native fetch path", path: "/v1/tools/fetch", model: "deepseek-fetch", status: http.StatusNotFound, want: "fetch_404"},
-		{name: "fetch model alias", model: "deepseek-fetch", status: http.StatusNotFound, want: "fetch_404"},
-		{name: "other upstream not found", model: "deepseek-flash", status: http.StatusNotFound, want: "upstream_404"},
-		{name: "upstream service", model: "deepseek-flash", status: http.StatusBadGateway, want: "upstream_5xx"},
-		{name: "rate limit", model: "deepseek-flash", status: http.StatusTooManyRequests, want: "rate_limit"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			info := &relaycommon.RelayInfo{RequestURLPath: tc.path, OriginModelName: tc.model}
-			assert.Equal(t, tc.want, RelayFailureClass(info, types.InitOpenAIError("upstream", tc.status)))
-		})
-	}
-}
-
-func TestPrometheusFailureDiagnosticsRecordsFetch404(t *testing.T) {
+func TestPrometheusFetchTargetMissingIsNeutral(t *testing.T) {
 	old := exportedMetrics
-	exportedMetrics = newPrometheusMetrics("fetch-404-diagnostic-secret")
+	p := newPrometheusMetrics("fetch-404-diagnostic-secret")
+	exportedMetrics = p
 	t.Cleanup(func() { exportedMetrics = old })
-	info := &relaycommon.RelayInfo{OriginModelName: "deepseek-fetch", RequestURLPath: "/v1/tools/fetch", StartTime: time.Now()}
-	RecordRelayResult(context.Background(), info, types.InitOpenAIError("failed to fetch URL", http.StatusNotFound))
-	metric, err := exportedMetrics.failures.GetMetricWithLabelValues("deepseek-fetch", "0", "fetch_404")
+	info := &relaycommon.RelayInfo{OriginModelName: constant.DeepSeekFetchModel, PerformanceFetchTarget404: true, StartTime: time.Now()}
+	apiErr := types.WithOpenAIError(types.OpenAIError{Message: "failed to fetch URL", Code: "not_found_error"}, http.StatusNotFound)
+	RecordRelayResult(t.Context(), info, apiErr)
+	families, err := p.registry.Gather()
 	require.NoError(t, err)
-	var sample promdto.Metric
-	require.NoError(t, metric.(prometheus.Metric).Write(&sample))
-	assert.Equal(t, 1.0, sample.Counter.GetValue())
+	counts := map[string]float64{}
+	for _, family := range families {
+		if family.GetName() == "new_api_request_duration_seconds" {
+			require.FailNow(t, "a target miss must not contribute a latency sample")
+		}
+		if family.GetName() != "new_api_requests_total" {
+			continue
+		}
+		for _, metric := range family.Metric {
+			for _, label := range metric.Label {
+				if label.GetName() == "outcome" {
+					counts[label.GetValue()] += metric.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	assert.Equal(t, map[string]float64{"fetch_404": 1, "success": 0, "failure": 0}, counts)
+	assert.Equal(t, OutcomeSuccess, ClassifyRelayOutcome(t.Context(), info, nil))
+	assert.Equal(t, OutcomeFailure, ClassifyRelayOutcome(t.Context(), info, types.NewError(errors.New("relay panic"), types.ErrorCodeBadResponse)))
 }
 
 func TestStreamOutcomeClassification(t *testing.T) {

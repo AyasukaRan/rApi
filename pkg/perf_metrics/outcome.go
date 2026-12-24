@@ -5,7 +5,6 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -15,48 +14,14 @@ import (
 type Outcome string
 
 const (
-	OutcomeSuccess Outcome = "success"
-	OutcomeFailure Outcome = "failure"
-	OutcomeIgnored Outcome = "ignored"
+	OutcomeSuccess  Outcome = "success"
+	OutcomeFailure  Outcome = "failure"
+	OutcomeIgnored  Outcome = "ignored"
+	OutcomeFetch404 Outcome = "fetch_404"
 )
 
-// RelayFailureClass is a low-cardinality diagnostic label for failed logical
-// requests. It deliberately keeps the request path and model identity out of
-// the label except for the fetch-specific 404 case needed by the dashboard.
-func RelayFailureClass(info *relaycommon.RelayInfo, apiErr *types.NewAPIError) string {
-	if info == nil {
-		return "other"
-	}
-	status := 0
-	if apiErr != nil {
-		status = apiErr.StatusCode
-	}
-	if status == 0 && info.StreamStatus != nil {
-		status = info.StreamStatus.OutcomeSnapshot().ErrorStatus
-	}
-	if status == 404 && (info.RequestURLPath == "/v1/tools/fetch" || strings.EqualFold(info.OriginModelName, constant.DeepSeekFetchModel)) {
-		return "fetch_404"
-	}
-	if status == 404 {
-		return "upstream_404"
-	}
-	if status == 429 {
-		return "rate_limit"
-	}
-	if status >= 500 {
-		return "upstream_5xx"
-	}
-	message := ""
-	if apiErr != nil {
-		message = strings.ToLower(apiErr.Error())
-	}
-	if strings.Contains(message, "timeout") || strings.Contains(message, "connection reset") || strings.Contains(message, "connection refused") {
-		return "network"
-	}
-	if status >= 400 {
-		return "client_4xx"
-	}
-	return "other"
+func (outcome Outcome) countsForHealth() bool {
+	return outcome == OutcomeSuccess || outcome == OutcomeFailure
 }
 
 // ClassifyRelayOutcome decides whether one finished relay counts as a health
@@ -84,6 +49,9 @@ func ClassifyRelayOutcome(ctx context.Context, info *relaycommon.RelayInfo, apiE
 			return OutcomeIgnored
 		}
 		return OutcomeFailure
+	}
+	if info.PerformanceFetchTarget404 && apiErr != nil && !stream.HasErrors && apiErr.GetErrorType() == types.ErrorTypeOpenAIError {
+		return OutcomeFetch404
 	}
 	if isContentModerationStreamStop(info.StreamStatus) {
 		return OutcomeIgnored
