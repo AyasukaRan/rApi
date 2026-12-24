@@ -23,8 +23,10 @@ import (
 const (
 	satelliteTraceUploadLock    = ".upload.lock"
 	satelliteTraceSpoolEncoding = "spool_v1"
-	satelliteTraceSpoolMaxBytes = 48 << 30
-	satelliteTraceSpoolMaxFiles = 524288
+	// Validation ceilings only. The configured quotas and filesystem reserve
+	// still apply independently to every publication.
+	satelliteTraceSpoolMaxBytes = 80 << 30
+	satelliteTraceSpoolMaxFiles = 1 << 20
 )
 
 var satelliteTraceSpoolDiskSpace = getSatelliteTraceSpoolDiskSpace
@@ -104,7 +106,7 @@ func satelliteTraceSpoolCapacity(maxBytes, maxFiles int64) (int64, error) {
 
 // Scan is also the fallback when filesystem notifications cannot be trusted.
 // Count unknown regular files too; temporary files still consume capacity.
-func scanSatelliteTraceSpoolUsage(root *os.Root) (*satelliteTraceSpoolUsage, error) {
+func scanSatelliteTraceSpoolUsage(root *os.Root, watched bool) (*satelliteTraceSpoolUsage, error) {
 	dir, err := root.Open(".")
 	if err != nil {
 		return nil, errors.New("satellite trace spool directory cannot be read")
@@ -118,6 +120,11 @@ func scanSatelliteTraceSpoolUsage(root *os.Root) (*satelliteTraceSpoolUsage, err
 				continue
 			}
 			info, err := entry.Info()
+			// An old writer can retire a file during an advisory warm-up.
+			// New names and replacements are reconciled by the watcher.
+			if watched && errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			if err != nil || !info.Mode().IsRegular() || info.Size() < 0 {
 				return nil, errors.New("satellite trace spool contains an invalid file")
 			}

@@ -28,6 +28,43 @@ type satelliteTraceSpoolUsageWatch struct {
 	usage     *satelliteTraceSpoolUsage
 }
 
+// WarmSatelliteTraceSpoolIndex builds the process-local watch before the first
+// large conversation. No quota decision is made here. Live writers still
+// reconcile all pending events under the file lock before trusting the map.
+func WarmSatelliteTraceSpoolIndex() {
+	if !satelliteTraceSpoolEnabled() {
+		return
+	}
+	directory, err := satelliteTraceSpoolDirectory()
+	if err != nil {
+		return
+	}
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	dir, err := root.Open(".")
+	if err != nil {
+		return
+	}
+	defer dir.Close()
+	// Build privately. A concurrent writer must never hold the cross-process
+	// publication lock while waiting for an advisory directory scan.
+	candidate := satelliteTraceSpoolUsageWatch{fd: -1}
+	if _, err = candidate.load(root, dir); err != nil || candidate.fd < 0 {
+		candidate.close()
+		return
+	}
+	satelliteTraceSpoolUsageCache.Lock()
+	defer satelliteTraceSpoolUsageCache.Unlock()
+	if satelliteTraceSpoolUsageCache.watch.fd < 0 {
+		satelliteTraceSpoolUsageCache.watch = candidate
+	} else {
+		candidate.close()
+	}
+}
+
 func (watch *satelliteTraceSpoolUsageWatch) close() {
 	if watch.fd >= 0 {
 		_ = unix.Close(watch.fd)
@@ -41,7 +78,7 @@ func (watch *satelliteTraceSpoolUsageWatch) close() {
 func getSatelliteTraceSpoolUsage(root *os.Root, dir *os.File) (int64, int64, error) {
 	satelliteTraceSpoolUsageCache.Lock()
 	defer satelliteTraceSpoolUsageCache.Unlock()
-	usage, err := loadSatelliteTraceSpoolUsageLocked(root, dir)
+	usage, err := satelliteTraceSpoolUsageCache.watch.load(root, dir)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -68,9 +105,8 @@ func visitSatelliteTraceSpoolIndex(root *os.Root, dir *os.File, visit func(strin
 	return true
 }
 
-// The cache mutex protects the mutable map; callers only receive scalar snapshots.
-func loadSatelliteTraceSpoolUsageLocked(root *os.Root, dir *os.File) (*satelliteTraceSpoolUsage, error) {
-	watch := &satelliteTraceSpoolUsageCache.watch
+// The watch is private until installed, then protected by the cache mutex.
+func (watch *satelliteTraceSpoolUsageWatch) load(root *os.Root, dir *os.File) (*satelliteTraceSpoolUsage, error) {
 	info, err := dir.Stat()
 	if err != nil {
 		watch.close()
@@ -84,25 +120,25 @@ func loadSatelliteTraceSpoolUsageLocked(root *os.Root, dir *os.File) (*satellite
 	// Network/unknown filesystems do not guarantee local inotify delivery.
 	var filesystem unix.Statfs_t
 	if unix.Fstatfs(int(dir.Fd()), &filesystem) != nil {
-		return scanSatelliteTraceSpoolUsage(root)
+		return scanSatelliteTraceSpoolUsage(root, false)
 	}
 	switch filesystem.Type {
 	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.TMPFS_MAGIC, unix.OVERLAYFS_SUPER_MAGIC:
 	default:
-		return scanSatelliteTraceSpoolUsage(root)
+		return scanSatelliteTraceSpoolUsage(root, false)
 	}
 	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
 	if err != nil {
-		return scanSatelliteTraceSpoolUsage(root)
+		return scanSatelliteTraceSpoolUsage(root, false)
 	}
 	// Watch the exact opened inode, even if an external operator replaces its path.
 	wd, err := unix.InotifyAddWatch(fd, "/proc/self/fd/"+strconv.FormatUint(uint64(dir.Fd()), 10), satelliteTraceSpoolWatchMask|unix.IN_ONLYDIR)
 	if err != nil {
 		_ = unix.Close(fd)
-		return scanSatelliteTraceSpoolUsage(root)
+		return scanSatelliteTraceSpoolUsage(root, false)
 	}
 	watch.fd, watch.wd, watch.directory = fd, wd, info
-	watch.usage, err = scanSatelliteTraceSpoolUsage(root)
+	watch.usage, err = scanSatelliteTraceSpoolUsage(root, true)
 	if err != nil {
 		watch.close()
 		return nil, err
@@ -110,7 +146,7 @@ func loadSatelliteTraceSpoolUsageLocked(root *os.Root, dir *os.File) (*satellite
 	// Install before scanning, then reconcile events generated during that scan.
 	if !watch.refresh(root) {
 		watch.close()
-		return scanSatelliteTraceSpoolUsage(root)
+		return scanSatelliteTraceSpoolUsage(root, false)
 	}
 	return watch.usage, nil
 }

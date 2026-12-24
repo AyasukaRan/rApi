@@ -1191,6 +1191,34 @@ func TestSatelliteTraceSpoolCapacityBackpressure(t *testing.T) {
 	t.Cleanup(func() { satelliteTraceSpoolDiskSpace = previousDiskSpace })
 	body := strings.Repeat("A complete trace: \"quoted\", \\escaped, 中文\n", 4096)
 
+	t.Run("a warm directory still observes the other writer and the free space reserve", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("SATELLITE_TRACE_SPOOL_DIR", dir)
+		WarmSatelliteTraceSpoolIndex()
+		other := filepath.Join(dir, strings.Repeat("b", 64)+".tmp")
+		require.NoError(t, os.WriteFile(other, []byte("in progress"), 0600))
+		registered := 0
+		register := func(string) error { registered++; return nil }
+		_, err := storeSatelliteTraceSpool(body, SatelliteLogEventMaxBytes, register)
+		require.ErrorIs(t, err, errSatelliteTraceSpoolCapacity)
+		t.Setenv("SATELLITE_TRACE_SPOOL_MAX_FILES", "1048576")
+		t.Setenv("SATELLITE_TRACE_SPOOL_MAX_BYTES", "85899345920")
+		space := satelliteTraceSpoolDiskSpace
+		t.Cleanup(func() { satelliteTraceSpoolDiskSpace = space })
+		satelliteTraceSpoolDiskSpace = func(string) (uint64, uint64, error) { return 200 << 30, 30 << 30, nil }
+		_, err = storeSatelliteTraceSpool(body, SatelliteLogEventMaxBytes, register)
+		require.ErrorContains(t, err, "disk reserve")
+		assert.Zero(t, registered)
+		satelliteTraceSpoolDiskSpace = func(string) (uint64, uint64, error) { return 200 << 30, 120 << 30, nil }
+		value, err := storeSatelliteTraceSpool(body, SatelliteLogEventMaxBytes, register)
+		require.NoError(t, err)
+		assert.Equal(t, 1, registered)
+		retained, err := readSatelliteTraceSpool(t.Context(), value)
+		require.NoError(t, err)
+		assert.Equal(t, body, retained)
+		assert.FileExists(t, other)
+	})
+
 	t.Run("limits preserve stored bodies and recover after cleanup", func(t *testing.T) {
 		t.Setenv("SATELLITE_TRACE_SPOOL_DIR", t.TempDir())
 		registered := 0

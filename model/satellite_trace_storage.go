@@ -207,14 +207,33 @@ func CleanupSatelliteTraceSpool(ctx context.Context, afterID string) (string, in
 		if len(files) == 64 {
 			next = files[len(files)-1].ID
 		}
+		// During a long WAN outage most aged files still have a live outbox
+		// reference. Skip those in one read instead of locking and starting a
+		// transaction per file. Only the existing transactional check may delete.
+		cutoff := time.Now().Unix() - 3600
+		aged := make([]string, 0, len(files))
 		for _, file := range files {
+			if file.ModTime <= cutoff {
+				aged = append(aged, file.ID)
+			}
+		}
+		if len(aged) == 0 {
+			return nil
+		}
+		var live []string
+		if err := db.Model(&SatelliteLogReceipt{}).
+			Where("source_node = ? AND kind = ? AND source_id IN ? AND target_id > 0", node, satelliteLocalSpoolKind, aged).
+			Pluck("source_id", &live).Error; err != nil {
+			return err
+		}
+		for _, id := range aged {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if file.ModTime > time.Now().Unix()-3600 {
+			if slices.Contains(live, id) {
 				continue
 			}
-			reclaimed, err := reclaimSatelliteTraceSpoolOrphan(db, node, file.ID)
+			reclaimed, err := reclaimSatelliteTraceSpoolOrphan(db, node, id)
 			if reclaimed {
 				deleted++
 			}

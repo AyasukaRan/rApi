@@ -1884,4 +1884,21 @@ func TestSatelliteTraceUploadsContinueWhileAwaitingReceipt(t *testing.T) {
 	var remaining int64
 	require.NoError(t, database.Model(&model.SatelliteLogOutbox{}).Count(&remaining).Error)
 	assert.EqualValues(t, len(events), remaining)
+
+	// The oldest pending body exceeds the recovery budget on its own.
+	// It must still make progress, without bundling the next event on retry.
+	tail := model.SatelliteLogOutbox{Kind: "trace", SourceID: "3", Priority: -1, Payload: `{"body":"next"}`}
+	require.NoError(t, database.Create(&tail).Error)
+	satelliteProgressMu.Lock()
+	satelliteProgress.Traces.LastFailureAt = time.Now().Unix()
+	satelliteProgressMu.Unlock()
+	retry, err := prepareTraceUpload(t.Context(), false, []int64{events[0].ID})
+	require.NoError(t, err)
+	assert.Equal(t, []int64{events[1].ID}, retry.ids)
+	satelliteProgressMu.Lock()
+	satelliteProgress.Traces.LastFailureAt -= 120
+	satelliteProgressMu.Unlock()
+	recovered, err := prepareTraceUpload(t.Context(), false, []int64{events[0].ID})
+	require.NoError(t, err)
+	assert.Equal(t, []int64{events[1].ID, tail.ID}, recovered.ids)
 }

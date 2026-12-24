@@ -511,12 +511,17 @@ type traceUpload struct {
 func (p *SatelliteSyncProgress) traceUploadBudget(now int64) int {
 	const normal = model.SatelliteTraceBatchBytes
 	logs, traces := &p.Logs, &p.Traces
+	// On a slow tunnel, retry smaller groups to avoid timing out repeatedly
+	// on the same large batch. An individual large event is still sent whole.
+	if traces.LastFailureAt > 0 && traces.LastFailureAt <= now && now-traces.LastFailureAt < 60 {
+		return normal / 2
+	}
 	if p.queueSampleAt <= 0 || p.queueSampleAt > now || now-p.queueSampleAt > 30 ||
 		logs.ErrorCode != "" || traces.ErrorCode != "" ||
 		logs.PendingCount == nil || *logs.PendingCount >= 64 ||
 		(*logs.PendingCount > 0 && (logs.OldestPendingAt == nil || p.queueSampleAt-*logs.OldestPendingAt > 3)) ||
 		traces.LastSuccessAt == 0 || now-traces.LastSuccessAt > 30 ||
-		max(logs.LastFailureAt, traces.LastFailureAt) > now-60 ||
+		logs.LastFailureAt > now-60 || traces.LastFailureAt > now ||
 		traces.PendingCount == nil || *traces.PendingCount < 2048 ||
 		traces.OldestPendingAt == nil || *traces.OldestPendingAt <= 0 || p.queueSampleAt-*traces.OldestPendingAt < 30 {
 		return normal
@@ -691,7 +696,14 @@ func StartSatelliteSync(ctx context.Context) {
 		startComponentWorker(func() { runSatelliteSyncWorker(ctx, mode) })
 	}
 	if componentSyncLaneEnabled(SatelliteSyncModeLogs) || common.ComponentEnabled(common.ComponentTrace) {
-		startComponentWorker(func() { runSatelliteCleanupWorker(ctx) })
+		startComponentWorker(func() {
+			// Avoid running the first orphan scan against a cold directory in
+			// parallel with index construction. Upload and ACK workers stay live.
+			if common.ComponentEnabled(common.ComponentTrace) {
+				model.WarmSatelliteTraceSpoolIndex()
+			}
+			runSatelliteCleanupWorker(ctx)
+		})
 	}
 	if common.ComponentEnabled(common.ComponentTrace) && strings.TrimSpace(os.Getenv("SATELLITE_TRACE_SPOOL_DIR")) != "" {
 		startComponentWorker(func() { runAcknowledgedTraceCleanup(ctx) })

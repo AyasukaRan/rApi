@@ -4,8 +4,11 @@ package model
 
 import "os"
 
+// Filesystems without the Linux notification cache are scanned at publication.
+func WarmSatelliteTraceSpoolIndex() {}
+
 func getSatelliteTraceSpoolUsage(root *os.Root, _ *os.File) (int64, int64, error) {
-	usage, err := scanSatelliteTraceSpoolUsage(root)
+	usage, err := scanSatelliteTraceSpoolUsage(root, false)
 	if err != nil {
 		return 0, 0, err
 	}

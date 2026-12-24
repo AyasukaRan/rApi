@@ -233,8 +233,8 @@ func PendingSatelliteTraceBatch(ctx context.Context, maxBytes int, fifo bool, in
 	order := tracePriorityThenFiles
 	if fifo {
 		order = traceFIFO
-	} else if maxBytes > SatelliteTraceBatchBytes {
-		// In catch-up batches, keep priority traffic first but take the
+	} else if maxBytes != SatelliteTraceBatchBytes {
+		// In catch-up and recovery batches, keep priority traffic first but take the
 		// remainder in outbox order. Random spool IDs scatter related legs
 		// over many uploads, losing local compression and delaying playback.
 		order = tracePriorityThenFIFO
