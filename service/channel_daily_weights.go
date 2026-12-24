@@ -36,6 +36,7 @@ func ReconcileChannelDailyWeights(ctx context.Context, now time.Time) (int, erro
 	if common.IsSatellite() {
 		return 0, nil
 	}
+	started := time.Now()
 	local := now.In(time.FixedZone("Asia/Shanghai", 8*60*60))
 	end := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, local.Location()).Unix()
 	start := end - 24*3600
@@ -68,7 +69,9 @@ func ReconcileChannelDailyWeights(ctx context.Context, now time.Time) (int, erro
 			}
 			rolling.Day = day
 			if rolling.Status == "ready" {
-				rolling.AppliedSource, rolling.AppliedAt = rolling.Source, now.Unix()
+				// A balance read may complete during projection. Stamp the decision
+				// at publication, while keeping the caller's clock for replays.
+				rolling.AppliedSource, rolling.AppliedAt = rolling.Source, now.Add(time.Since(started)).Unix()
 				rolling.AppliedStartedAt, rolling.AppliedEndedAt = rolling.StartedAt, rolling.EndedAt
 				// Keep the daily spend period stable across all intra-day
 				// updates. Never reset pending reservations on a weight change.

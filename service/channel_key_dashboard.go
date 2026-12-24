@@ -1000,6 +1000,7 @@ func routingTargetHistory(hours map[int64]*channelKeyDashboardHour, ordered []in
 	}
 	var recorded []snapshot
 	seen := map[int64]bool{}
+	var lastObserved int64
 	for _, hour := range ordered {
 		data := hours[hour]
 		for _, sample := range data.balances {
@@ -1028,14 +1029,17 @@ func routingTargetHistory(hours map[int64]*channelKeyDashboardHour, ordered []in
 					shares[id] = float64(weight) * 100 / float64(total)
 				}
 			}
-			// Keep the transition at its original application time even after
-			// the next check. Carry neither old targets nor balances into gaps.
+			// Older jobs stamped their start time. A concurrent balance read
+			// may still have observed the preceding target afterwards. Keep
+			// the transition ordered after that observation, including on a
+			// same-second tie. Never change a later manual observation.
 			if appliedAt > 0 && appliedAt >= from && appliedAt < to && appliedAt <= sample.CheckedAt && !seen[appliedAt] {
-				recorded = append(recorded, snapshot{appliedAt, shares})
+				recorded = append(recorded, snapshot{max(appliedAt, lastObserved), shares})
 				seen[appliedAt] = true
 			}
 			if sample.CheckedAt < to {
 				recorded = append(recorded, snapshot{sample.CheckedAt, shares})
+				lastObserved = sample.CheckedAt
 			}
 		}
 	}
@@ -1049,7 +1053,7 @@ func routingTargetHistory(hours map[int64]*channelKeyDashboardHour, ordered []in
 			for id, n := range latest.targetWeights {
 				shares[id] = float64(n) * 100 / float64(total)
 			}
-			recorded = append(recorded, snapshot{at, shares})
+			recorded = append(recorded, snapshot{max(at, lastObserved), shares})
 		}
 	}
 	slices.SortStableFunc(recorded, func(a, b snapshot) int { return cmp.Compare(a.at, b.at) })

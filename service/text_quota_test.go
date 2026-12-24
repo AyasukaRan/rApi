@@ -524,6 +524,37 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 	}
 }
 
+func TestRollingTargetHistoryDuringReconciliation(t *testing.T) {
+	// The balance job can finish while the other job is still adding up spend.
+	// The earlier release stamped a change at job start, before it was visible.
+	sample := func(checked, applied int64, a, b int) model.ChannelBalanceSample {
+		return model.ChannelBalanceSample{CheckedAt: checked, KeyBalances: []model.ChannelKeyBalance{
+			{HistoryIdentity: "one", TargetWeight: &a, TargetAppliedAt: applied},
+			{HistoryIdentity: "two", TargetWeight: &b, TargetAppliedAt: applied},
+		}}
+	}
+	data := &channelKeyDashboardHour{
+		channelType: constant.ChannelTypeDeepSeek,
+		balanceIDs:  map[string]string{"a": "one", "b": "two"},
+		balances: []model.ChannelBalanceSample{
+			sample(1000, 0, 7, 93),
+			sample(1301, 0, 7, 93),
+			sample(1601, 1300, 10, 90),
+		},
+		appliedAt: 1600, targetWeights: map[string]int{"a": 12, "b": 88},
+	}
+	hours := map[int64]*channelKeyDashboardHour{0: data}
+	targets := routingTargetHistory(hours, []int64{0}, 900, 1800)
+	assert.Equal(t, [][2]float64{{1000000, 7}, {1301000, 10}, {1601000, 12}}, targets["a"])
+	assert.Equal(t, [][2]float64{{1000000, 93}, {1301000, 90}, {1601000, 88}}, targets["b"])
+	// A later observation must preserve the same steps. A true manual
+	// change has no activation timestamp and must still appear.
+	data.balances = append(data.balances, sample(1901, 1600, 12, 88), sample(1920, 0, 25, 75))
+	data.appliedAt = 0
+	history := routingTargetHistory(hours, []int64{0}, 900, 2000)
+	assert.Equal(t, [][2]float64{{1000000, 7}, {1301000, 10}, {1601000, 12}, {1901000, 12}, {1920000, 25}}, history["a"])
+}
+
 func TestRollingAccountShareLimits(t *testing.T) {
 	accounts := []model.ChannelDailyAccountUsage{
 		{KeyIdentities: []string{"disabled", "a", "b"}},
