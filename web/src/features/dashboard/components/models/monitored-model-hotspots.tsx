@@ -115,6 +115,9 @@ export function MonitoredModelHotspots(props: {
               )
             })}
             <TableHead scope='col' className='text-right'>
+              {t('Fetch 404')}
+            </TableHead>
+            <TableHead scope='col' className='text-right'>
               {t('Average TTFT')}
             </TableHead>
             <TableHead scope='col' className='text-right'>
@@ -146,6 +149,17 @@ export function MonitoredModelHotspots(props: {
               >
                 {model.failed != null
                   ? formatNumber(model.failed, locale)
+                  : '—'}
+              </TableCell>
+              <TableCell
+                className={
+                  model.fetch_404_count != null && model.fetch_404_count > 0
+                    ? 'text-destructive text-right'
+                    : 'text-muted-foreground text-right'
+                }
+              >
+                {model.fetch_404_count != null
+                  ? formatNumber(model.fetch_404_count, locale)
                   : '—'}
               </TableCell>
               <TableCell className='text-right'>

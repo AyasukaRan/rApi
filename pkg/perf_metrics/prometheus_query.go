@@ -53,6 +53,7 @@ type GlobalLivePoint struct {
 	P95Ms        *float64 `json:"p95_ms"`
 	Concurrency  *float64 `json:"concurrency"`
 	Samples      *float64 `json:"latency_sample_count"`
+	Fetch404     *float64 `json:"fetch_404_count"`
 }
 
 type MonitoringNode struct {
@@ -102,6 +103,7 @@ type globalRequestDiagnostics struct {
 	P95LatencyMs       *float64 `json:"p95_latency_ms"`
 	PeakConcurrency    *float64 `json:"peak_concurrency"`
 	LatencySampleCount *float64 `json:"latency_sample_count"`
+	Fetch404Count      *float64 `json:"fetch_404_count"`
 }
 
 type globalHourDiagnostics struct {
@@ -130,7 +132,7 @@ type GlobalPerformanceSummary struct {
 
 func (point GlobalLivePoint) diagnostics() globalRequestDiagnostics {
 	return globalRequestDiagnostics{RequestCount: point.Requests, SuccessCount: point.SuccessCount, AvgLatencyMs: point.LatencyMs, AvgTtftMs: point.TtftMs, AvgTps: point.Tps,
-		P95LatencyMs: point.P95Ms, PeakConcurrency: point.Concurrency, LatencySampleCount: point.Samples}
+		P95LatencyMs: point.P95Ms, PeakConcurrency: point.Concurrency, LatencySampleCount: point.Samples, Fetch404Count: point.Fetch404}
 }
 
 func (result *GlobalLiveDashboard) PerformanceSummary() GlobalPerformanceSummary {
@@ -312,6 +314,7 @@ func prometheusDashboardExpression(seconds int64, modelFilter string, totalRows,
 		fields := []struct{ name, expression string }{
 			{"requests", sum("new_api_requests_total", `,outcome=~"success|failure"`)},
 			{"success", sum("new_api_requests_total", `,outcome="success"`)},
+			{"fetch_404", sum("new_api_request_failures_total", `,class="fetch_404"`)},
 			{"latency", "1000*(" + sum("new_api_request_duration_seconds_sum", "") + ")/(" + latencyCount + " > 0)"},
 			{"ttft", "1000*(" + sum("new_api_ttft_seconds_sum", "") + ")/(" + sum("new_api_ttft_seconds_count", "") + " > 0)"},
 			{"tps", "(" + sum("new_api_generated_tokens_total", "") + ")/(" + sum("new_api_generation_seconds_total", "") + " > 0)"},
@@ -606,6 +609,8 @@ func setGlobalPoint(point *GlobalLivePoint, stat string, value float64) {
 		point.Concurrency = &value
 	case "samples":
 		point.Samples = &value
+	case "fetch_404":
+		point.Fetch404 = &value
 	}
 }
 

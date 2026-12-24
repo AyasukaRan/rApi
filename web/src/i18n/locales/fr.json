@@ -9592,6 +9592,7 @@
     "Zoom": "Zoom",
     "Zoom in": "Agrandir",
     "Zoom into {{name}} ({{value}}, {{share}}%)": "Agrandir {{name}} ({{value}}, {{share}} %)",
-    "Zoom out": "Réduire"
+    "Zoom out": "Réduire",
+    "Fetch 404": "Fetch 404"
   }
 }

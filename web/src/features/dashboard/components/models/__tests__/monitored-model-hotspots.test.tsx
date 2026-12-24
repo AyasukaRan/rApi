@@ -33,6 +33,7 @@ it('ranks monitored traffic by volume or failures and leaves unmeasured first-to
           model_name: 'high volume',
           request_count: 100,
           success_count: 99,
+          fetch_404_count: 0,
           avg_latency_ms: 2100,
           avg_ttft_ms: 334,
           avg_tps: 4,
@@ -41,6 +42,7 @@ it('ranks monitored traffic by volume or failures and leaves unmeasured first-to
           model_name: 'most failures',
           request_count: 5,
           success_count: 1,
+          fetch_404_count: 4,
           avg_latency_ms: 270,
           avg_ttft_ms: null,
           avg_tps: 0,
@@ -66,7 +68,8 @@ it('ranks monitored traffic by volume or failures and leaves unmeasured first-to
   expect(within(rows()[0]).getByRole('rowheader')).toHaveTextContent(
     'most failures'
   )
-  expect(within(rows()[0]).getByText('4')).toBeVisible()
+  expect(within(rows()[0]).getAllByText('4')).toHaveLength(2)
+  expect(screen.getByRole('columnheader', { name: 'Fetch 404' })).toBeVisible()
   expect(within(rows()[0]).getByText('—')).toBeVisible()
   expect(screen.getByRole('columnheader', { name: 'Failed' })).toHaveAttribute(
     'aria-sort',

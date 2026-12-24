@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -18,6 +19,45 @@ const (
 	OutcomeFailure Outcome = "failure"
 	OutcomeIgnored Outcome = "ignored"
 )
+
+// RelayFailureClass is a low-cardinality diagnostic label for failed logical
+// requests. It deliberately keeps the request path and model identity out of
+// the label except for the fetch-specific 404 case needed by the dashboard.
+func RelayFailureClass(info *relaycommon.RelayInfo, apiErr *types.NewAPIError) string {
+	if info == nil {
+		return "other"
+	}
+	status := 0
+	if apiErr != nil {
+		status = apiErr.StatusCode
+	}
+	if status == 0 && info.StreamStatus != nil {
+		status = info.StreamStatus.OutcomeSnapshot().ErrorStatus
+	}
+	if status == 404 && (info.RequestURLPath == "/v1/tools/fetch" || strings.EqualFold(info.OriginModelName, constant.DeepSeekFetchModel)) {
+		return "fetch_404"
+	}
+	if status == 404 {
+		return "upstream_404"
+	}
+	if status == 429 {
+		return "rate_limit"
+	}
+	if status >= 500 {
+		return "upstream_5xx"
+	}
+	message := ""
+	if apiErr != nil {
+		message = strings.ToLower(apiErr.Error())
+	}
+	if strings.Contains(message, "timeout") || strings.Contains(message, "connection reset") || strings.Contains(message, "connection refused") {
+		return "network"
+	}
+	if status >= 400 {
+		return "client_4xx"
+	}
+	return "other"
+}
 
 // ClassifyRelayOutcome decides whether one finished relay counts as a health
 // sample. Business rejections and cancellations during generation are not

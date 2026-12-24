@@ -2357,6 +2357,38 @@ func TestClassifyRelayOutcome(t *testing.T) {
 	assert.Equal(t, OutcomeIgnored, ClassifyRelayOutcome(context.Background(), &relaycommon.RelayInfo{PerformanceBusinessRejection: true}, nil))
 }
 
+func TestRelayFailureClassSeparatesDeepSeekFetch404(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, model string
+		status            int
+		want              string
+	}{
+		{name: "native fetch path", path: "/v1/tools/fetch", model: "deepseek-fetch", status: http.StatusNotFound, want: "fetch_404"},
+		{name: "fetch model alias", model: "deepseek-fetch", status: http.StatusNotFound, want: "fetch_404"},
+		{name: "other upstream not found", model: "deepseek-flash", status: http.StatusNotFound, want: "upstream_404"},
+		{name: "upstream service", model: "deepseek-flash", status: http.StatusBadGateway, want: "upstream_5xx"},
+		{name: "rate limit", model: "deepseek-flash", status: http.StatusTooManyRequests, want: "rate_limit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{RequestURLPath: tc.path, OriginModelName: tc.model}
+			assert.Equal(t, tc.want, RelayFailureClass(info, types.InitOpenAIError("upstream", tc.status)))
+		})
+	}
+}
+
+func TestPrometheusFailureDiagnosticsRecordsFetch404(t *testing.T) {
+	old := exportedMetrics
+	exportedMetrics = newPrometheusMetrics("fetch-404-diagnostic-secret")
+	t.Cleanup(func() { exportedMetrics = old })
+	info := &relaycommon.RelayInfo{OriginModelName: "deepseek-fetch", RequestURLPath: "/v1/tools/fetch", StartTime: time.Now()}
+	RecordRelayResult(context.Background(), info, types.InitOpenAIError("failed to fetch URL", http.StatusNotFound))
+	metric, err := exportedMetrics.failures.GetMetricWithLabelValues("deepseek-fetch", "0", "fetch_404")
+	require.NoError(t, err)
+	var sample promdto.Metric
+	require.NoError(t, metric.(prometheus.Metric).Write(&sample))
+	assert.Equal(t, 1.0, sample.Counter.GetValue())
+}
+
 func TestStreamOutcomeClassification(t *testing.T) {
 	for _, tc := range []struct {
 		name string

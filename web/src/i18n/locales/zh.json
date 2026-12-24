@@ -9592,6 +9592,7 @@
     "Zoom": "缩放",
     "Zoom in": "放大",
     "Zoom into {{name}} ({{value}}, {{share}}%)": "放大 {{name}}（{{value}}，{{share}}%）",
-    "Zoom out": "缩小"
+    "Zoom out": "缩小",
+    "Fetch 404": "Fetch 404"
   }
 }

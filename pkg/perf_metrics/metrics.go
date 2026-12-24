@@ -96,7 +96,11 @@ func InitContext(ctx context.Context) func() {
 func RecordRelayResult(ctx context.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) {
 	outcome := ClassifyRelayOutcome(ctx, info, apiErr)
 	if exportedMetrics != nil && info != nil && !info.IsChannelTest {
-		exportedMetrics.recordResult(RelaySample(info, outcome == OutcomeSuccess, info.PerformanceOutputTokens), outcome)
+		sample := RelaySample(info, outcome == OutcomeSuccess, info.PerformanceOutputTokens)
+		exportedMetrics.recordResult(sample, outcome)
+		if outcome == OutcomeFailure {
+			exportedMetrics.recordFailure(sample, RelayFailureClass(info, apiErr))
+		}
 		exportedMetrics.recordRequestTokens(info)
 	}
 	if outcome == OutcomeIgnored {

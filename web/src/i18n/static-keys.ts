@@ -1100,6 +1100,7 @@ export const STATIC_I18N_KEYS = [
   'Auto refresh',
   'Average TTFT',
   'Average latency',
+  'Fetch 404',
   'Bar chart',
   'Built-in dashboard',
   'Cache Read',

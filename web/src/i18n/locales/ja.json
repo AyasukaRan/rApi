@@ -9592,6 +9592,7 @@
     "Zoom": "ズーム",
     "Zoom in": "拡大",
     "Zoom into {{name}} ({{value}}, {{share}}%)": "{{name}} を拡大（{{value}}、{{share}}%）",
-    "Zoom out": "縮小"
+    "Zoom out": "縮小",
+    "Fetch 404": "Fetch 404"
   }
 }
