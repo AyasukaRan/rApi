@@ -509,7 +509,7 @@ type traceUpload struct {
 // upload path. Give an aging backlog more bytes per round trip only while
 // model logs are current and the dedicated inbox is acknowledging batches.
 func (p *SatelliteSyncProgress) traceUploadBudget(now int64) int {
-	const normal = 8 << 20
+	const normal = model.SatelliteTraceBatchBytes
 	logs, traces := &p.Logs, &p.Traces
 	if p.queueSampleAt <= 0 || p.queueSampleAt > now || now-p.queueSampleAt > 30 ||
 		logs.ErrorCode != "" || traces.ErrorCode != "" ||

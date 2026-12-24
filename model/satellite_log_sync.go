@@ -21,6 +21,15 @@ import (
 )
 
 const SatelliteLogEventMaxBytes = 64 << 20
+const SatelliteTraceBatchBytes = 8 << 20
+
+type traceDeliveryOrder uint8
+
+const (
+	traceFIFO traceDeliveryOrder = iota
+	tracePriorityThenFiles
+	tracePriorityThenFIFO
+)
 
 // This queue lives beside its source rows, including when LOG_SQL_DSN is separate.
 // A committed source row must never be left without a durable delivery record.
@@ -204,13 +213,13 @@ func createSatelliteTraceChunksInDB(db *gorm.DB, chunks []RequestTracePayloadChu
 // A byte budget bounds each delivery, while one larger event remains deliverable.
 // Read IDs first so pending large requests do not all enter memory at once.
 func PendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, kinds ...string) ([]SatelliteLogEvent, error) {
-	return pendingSatelliteLogEvents(ctx, limit, maxBytes, true, nil, kinds...)
+	return pendingSatelliteLogEvents(ctx, limit, maxBytes, tracePriorityThenFiles, nil, kinds...)
 }
 
 // Periodic FIFO delivery lets an older large trace use the full byte budget.
 // Otherwise it may never fit beside a continuous stream of priority events.
 func PendingSatelliteTraceEventsFIFO(ctx context.Context, limit, maxBytes int) ([]SatelliteLogEvent, error) {
-	return pendingSatelliteLogEvents(ctx, limit, maxBytes, false, nil, "trace", "trace_chunk")
+	return pendingSatelliteLogEvents(ctx, limit, maxBytes, traceFIFO, nil, "trace", "trace_chunk")
 }
 
 // PendingSatelliteTraceBatch lets a single dispatcher prepare the next
@@ -221,10 +230,19 @@ func PendingSatelliteTraceBatch(ctx context.Context, maxBytes int, fifo bool, in
 	if len(inFlight) > 5*128 {
 		return nil, errors.New("too many satellite trace events in flight")
 	}
-	return pendingSatelliteLogEvents(ctx, 128, maxBytes, !fifo, inFlight, "trace", "trace_chunk")
+	order := tracePriorityThenFiles
+	if fifo {
+		order = traceFIFO
+	} else if maxBytes > SatelliteTraceBatchBytes {
+		// In catch-up batches, keep priority traffic first but take the
+		// remainder in outbox order. Random spool IDs scatter related legs
+		// over many uploads, losing local compression and delaying playback.
+		order = tracePriorityThenFIFO
+	}
+	return pendingSatelliteLogEvents(ctx, 128, maxBytes, order, inFlight, "trace", "trace_chunk")
 }
 
-func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, prioritizeTraces bool, inFlight []int64, kinds ...string) ([]SatelliteLogEvent, error) {
+func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, order traceDeliveryOrder, inFlight []int64, kinds ...string) ([]SatelliteLogEvent, error) {
 	limit = min(max(limit, 1), 128)
 	maxBytes = min(max(maxBytes, 1), SatelliteLogEventMaxBytes)
 	query := satelliteLogStore(LOG_DB).WithContext(ctx).Model(&SatelliteLogOutbox{})
@@ -241,7 +259,7 @@ func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, priorit
 	}
 	var priorityIDs, spoolIDs, ids []int64
 	keyUsageDelivery := len(kinds) == 1 && kinds[0] == "key_usage"
-	traceDelivery := prioritizeTraces && len(kinds) == 2 && slices.Contains(kinds, "trace") && slices.Contains(kinds, "trace_chunk")
+	traceDelivery := order != traceFIFO && len(kinds) == 2 && slices.Contains(kinds, "trace") && slices.Contains(kinds, "trace_chunk")
 	if traceDelivery {
 		if err := prioritizeSatelliteTraceEvents(ctx); err != nil {
 			// Priority is an optimization, not a prerequisite for durable delivery.
@@ -260,7 +278,7 @@ func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, priorit
 			return nil, err
 		}
 		query = query.Where("priority NOT IN ?", priorities)
-		if traceDelivery && limit >= 3 && satelliteTraceSpoolEnabled() {
+		if traceDelivery && order == tracePriorityThenFiles && limit >= 3 && satelliteTraceSpoolEnabled() {
 			// Published file registrations bypass old inline previews without
 			// reading bodies or casting the indexed outbox source identity.
 			var targets []int

@@ -31,6 +31,14 @@ import { RequestTraceConversation } from '../components/dialogs/request-trace-co
 import { getTurnCapture, type RecordedTurn, type TurnCapture } from './api'
 import { recordedTurnSources } from './transcript'
 
+function hasRecordedExchange(capture: TurnCapture) {
+  return ['_request', '_response'].every((suffix) =>
+    capture.sources.some(
+      (s) => s.leg.direction.endsWith(suffix) && s.messages.length > 0
+    )
+  )
+}
+
 function useRecordedCapture(
   cache: Map<string, TurnCapture>,
   traceId?: string,
@@ -58,7 +66,7 @@ function useRecordedCapture(
           )
           if (
             bytes <= 4 * 1024 * 1024 &&
-            value.sources.length > 0 &&
+            hasRecordedExchange(value) &&
             value.sources.every((s) => !s.leg.truncated)
           ) {
             cache.set(traceId, value)
@@ -66,7 +74,7 @@ function useRecordedCapture(
               const oldest = cache.keys().next().value
               if (oldest !== undefined) cache.delete(oldest)
             }
-          }
+          } else cache.delete(traceId)
           return value
         }
       : skipToken,
@@ -122,14 +130,7 @@ export function RecordedTurnBody({
     return <LoadingState size='sm' className='min-h-24' />
   }
 
-  const missing =
-    current.isSuccess &&
-    ['_request', '_response'].some(
-      (suffix) =>
-        !capture.sources.some(
-          (s) => s.leg.direction.endsWith(suffix) && s.messages.length > 0
-        )
-    )
+  const missing = current.isSuccess && !hasRecordedExchange(capture)
 
   return (
     <div className='space-y-2'>

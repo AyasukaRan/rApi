@@ -296,6 +296,40 @@ test('cancels stale reads on selection change and identifies missing and truncat
   ).toBeVisible()
 })
 
+test('reopening an incomplete turn picks up a reply delivered in a later batch', async () => {
+  const user = userEvent.setup()
+  let delivered = false
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    let data
+    if (url === '/api/log/conversations') {
+      data = { items: [record('A')], next_cursor: '' }
+    } else if (url === '/api/log/conversations/turns') {
+      data = { items: [turn('Latest', 101)], next_cursor: '' }
+    } else {
+      const legs = [
+        leg(1, { messages: [{ role: 'user', content: 'Recorded prompt' }] }),
+      ]
+      if (delivered) {
+        legs.push(
+          leg(2, { choices: [{ message: { content: 'Later reply' } }] })
+        )
+      }
+      data = { legs }
+    }
+    return { data: { success: true, data } }
+  })
+  admin()
+  await user.click(await screen.findByRole('button', { name: /Discussion A/ }))
+  const warning = 'Some messages or replies were not captured.'
+  expect(await screen.findByText(warning)).toBeVisible()
+  const event = screen.getByRole('button', { name: /Main thread.*Latest/ })
+  await user.click(event)
+  delivered = true
+  await user.click(event)
+  expect(await screen.findByText('Later reply')).toBeVisible()
+  expect(screen.queryByText(warning)).not.toBeInTheDocument()
+})
+
 test('identifies a complete final upstream input when only a fragment of the client request survived', async () => {
   const user = userEvent.setup()
   const input = (text: string) => ({

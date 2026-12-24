@@ -26,6 +26,10 @@ var requestTraceSpoolChunks = make(chan []byte, 64)
 
 const traceSpoolChunkBytes = 64 << 10
 
+// A streamed exchange can have two distinct long responses. The combined
+// queue stays at 32 MiB regardless of the number of open spool files.
+const maxTraceSpools = 128
+
 type traceSpoolTracker struct {
 	mu      sync.Mutex
 	active  int
@@ -35,7 +39,7 @@ type traceSpoolTracker struct {
 func (t *traceSpoolTracker) reserve() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.drained != nil || t.active >= 64 {
+	if t.drained != nil || t.active >= maxTraceSpools {
 		return false
 	}
 	t.active++
@@ -249,53 +253,61 @@ func (b *traceCaptureBuffer) Write(p []byte) {
 	if common.RequestBodyDiskPressure() {
 		b.degradeToEmergencyPreview()
 	}
+	total := b.preview.total + int64(len(p))
 	limit := b.preview.headCap + b.preview.tailCap
-	want := int(min(int64(limit), b.preview.total+int64(len(p))))
-	if !b.degraded && !b.memory.grow(want, limit) {
-		b.degradeToEmergencyPreview()
-	}
-	if !b.degraded {
-		b.preview.allocationLimit = b.memory.size
-	}
-	defer b.preview.Write(p)
-	if b.failed {
-		return
-	}
-	if b.preview.total+int64(len(p)) > b.limit {
+	want := int(min(int64(limit), total))
+	fullPreview := !b.degraded && b.memory.grow(want, limit)
+	if total > b.limit {
 		b.failed = true
 		b.closeSpool()
-		return
 	}
-	if b.spool == nil && b.preview.total+int64(len(p)) > tracePreviewBytes {
-		if !requestTraceSpools.reserve() {
-			b.failed = true
-			return
-		}
-		b.spool = &traceSpool{
-			tracker: &requestTraceSpools,
-			chunks:  make(chan []byte, (32<<20)/traceSpoolChunkBytes),
-			done:    make(chan struct{}), release: make(chan struct{}), cleaned: make(chan struct{}),
-		}
-		go b.spool.run()
-		// Before spilling, the preview still contains every original byte.
-		if !b.spool.enqueue(b.preview.head) || !b.spool.enqueue(b.preview.tail) {
-			b.failed = true
-			b.closeSpool()
-			return
-		}
+	// If preview memory is busy, spill early while the entire prefix is
+	// still present. The queue is nonblocking; disk pressure never spills.
+	if !b.failed && b.spool == nil && (total > tracePreviewBytes || !fullPreview && total > traceSmallJobBytes) {
+		b.startSpool()
 	}
-	if b.spool != nil && !b.spool.enqueue(p) {
+	if fullPreview {
+		b.preview.allocationLimit = b.memory.size
+	} else if b.spool != nil && !b.failed {
+		b.shrinkPreview()
+	} else {
+		b.degradeToEmergencyPreview()
+	}
+	b.preview.Write(p)
+	if !b.failed && b.spool != nil && !b.spool.enqueue(p) {
 		b.failed = true
 		b.closeSpool()
 	}
 }
 
-// Both disk and memory pressure retain only a bounded diagnostic preview.
+func (b *traceCaptureBuffer) startSpool() {
+	if !requestTraceSpools.reserve() {
+		b.failed = true
+		return
+	}
+	b.spool = &traceSpool{
+		tracker: &requestTraceSpools,
+		chunks:  make(chan []byte, (32<<20)/traceSpoolChunkBytes),
+		done:    make(chan struct{}), release: make(chan struct{}), cleaned: make(chan struct{}),
+	}
+	go b.spool.run()
+	if !b.spool.enqueue(b.preview.head) || !b.spool.enqueue(b.preview.tail) {
+		b.failed = true
+		b.closeSpool()
+	}
+}
+
 func (b *traceCaptureBuffer) degradeToEmergencyPreview() {
+	b.failed = true
+	b.closeSpool()
+	b.shrinkPreview()
+}
+
+func (b *traceCaptureBuffer) shrinkPreview() {
 	if b.degraded {
 		return
 	}
-	b.degraded, b.failed = true, true
+	b.degraded = true
 	old := b.preview
 	b.memory.release()
 	size := 0
@@ -310,7 +322,6 @@ func (b *traceCaptureBuffer) degradeToEmergencyPreview() {
 	b.preview.Write(old.tail[old.tailStart:])
 	b.preview.Write(old.tail[:old.tailStart])
 	b.preview.total = old.total
-	b.closeSpool()
 }
 
 func (b *traceCaptureBuffer) Payload() (string, int64, bool) {

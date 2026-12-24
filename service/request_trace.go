@@ -496,12 +496,8 @@ func (leg *traceLeg) retainBody(contentType string, size int64, open func() (io.
 				leg.sourceMemory = traceBufferReservation{pool: traceUpstreamInputs, size: int(size)}
 			}
 		case model.TraceDirectionClientRequest:
-			// Reserve the preview as well, so materializing the source in the
-			// worker cannot immediately lose the input to the same pressure.
-			preview := min(size, int64(tracePreviewBytes))
-			if traceCompletedInputs.TryAcquire(size + preview) {
+			if traceCompletedInputs.TryAcquire(size) {
 				leg.sourceMemory = traceBufferReservation{pool: traceCompletedInputs, size: int(size)}
-				leg.buffer.memory = traceBufferReservation{pool: traceCompletedInputs, size: int(preview)}
 			}
 		}
 	}
@@ -513,9 +509,6 @@ func (leg *traceLeg) retainBody(contentType string, size int64, open func() (io.
 			return
 		}
 		leg.sourceMemory.release()
-		if leg.buffer != nil {
-			leg.buffer.memory.release()
-		}
 	}
 	if leg.buffer != nil {
 		leg.buffer.failed = true
@@ -660,6 +653,41 @@ func (leg *traceLeg) materializeSource() {
 	leg.sourceMemory.release()
 }
 
+// A retained reader is already an independent snapshot. Only the background
+// writer calls this method, processing one leg at a time. Read a bounded text
+// input directly instead of writing it to a second temporary file and then
+// reading it back. The extra byte detects an understated Content-Length.
+func (leg *traceLeg) textForStorage() (string, bool) {
+	b, size := leg.buffer, leg.sourceMemory.size
+	if leg.source == nil || size <= traceSmallJobBytes || int64(size) > b.limit || common.RequestBodyDiskPressure() {
+		leg.materializeSource()
+		return b.CompletePayload()
+	}
+	data := make([]byte, size+1)
+	n, err := io.ReadFull(leg.source, data)
+	if n != size || err != io.ErrUnexpectedEOF {
+		// Fall back to bounded streaming for extra data. A short read or
+		// source error must never be published as a complete request.
+		if err != nil {
+			b.failed = true
+		}
+		b.Write(data[:n])
+		leg.materializeSource()
+		return b.CompletePayload()
+	}
+	_ = leg.source.Close()
+	leg.source = nil
+	leg.sourceMemory.release()
+	// Keep only views for redaction and preview fallback on a storage error.
+	// Close drops these references before the next leg is materialized.
+	head := min(size, b.preview.headCap)
+	tail := max(head, size-b.preview.tailCap)
+	b.preview.total = int64(size)
+	b.preview.head = data[:head:head]
+	b.preview.tail = data[tail:size:size]
+	return normalizeTraceText(string(data[:size])), true
+}
+
 func (job *traceWriteJob) persist() {
 	if common.AppComponent == common.ComponentGateway {
 		for _, leg := range job.legs {
@@ -671,12 +699,11 @@ func (job *traceWriteJob) persist() {
 	records := make([]*model.RequestTrace, 0, len(job.legs))
 	redactor := requestTraceCollector{secrets: job.secrets}
 	for _, leg := range job.legs {
-		leg.materializeSource()
 		var conversationBody string
 		conversation := leg.record.Direction == model.TraceDirectionClientRequest && model.IsConversationTrace(leg.record.Format, leg.record.Url)
 		if b := leg.buffer; b != nil {
+			body, complete := leg.textForStorage()
 			leg.record.BodySize = b.preview.total
-			body, complete := b.CompletePayload()
 			if complete {
 				body = redactor.scrub(body)
 				if common.RequestBodyDiskPressure() {
@@ -702,6 +729,7 @@ func (job *traceWriteJob) persist() {
 			b.Close()
 		}
 		if leg.object != nil {
+			leg.materializeSource()
 			if common.RequestBodyDiskPressure() {
 				leg.object.overflow = true
 				leg.object.Close()

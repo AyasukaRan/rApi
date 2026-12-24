@@ -792,6 +792,11 @@ func TestTraceCaptureStreamingAllocationsStayWithinReservation(t *testing.T) {
 }
 
 func TestTraceCaptureMemoryPressurePreservesPreviewAndOtherSmallBodies(t *testing.T) {
+	config := common.GetDiskCacheConfig()
+	t.Cleanup(func() { common.SetDiskCacheConfig(config) })
+	current := config
+	current.Path = t.TempDir()
+	common.SetDiskCacheConfig(current)
 	require.True(t, traceLargeBuffers.TryAcquire(128<<20))
 	t.Cleanup(func() { traceLargeBuffers.Release(128 << 20) })
 	payload := "HEAD" + strings.Repeat("a", tracePreviewBytes) + "TAIL"
@@ -804,12 +809,15 @@ func TestTraceCaptureMemoryPressurePreservesPreviewAndOtherSmallBodies(t *testin
 	assert.EqualValues(t, len(payload), size)
 	assert.True(t, strings.HasPrefix(body, "HEAD"))
 	assert.True(t, strings.HasSuffix(body, "TAIL"))
-	_, complete := buffer.CompletePayload()
-	assert.False(t, complete)
-	assert.Nil(t, buffer.spool)
+	spool := buffer.spool
+	require.NotNil(t, spool)
+	stream, complete := buffer.CompletePayload()
+	require.True(t, complete)
+	assert.Equal(t, payload, stream, "early spill must include the entire prefix, once")
+	buffer.Close()
+	<-spool.cleaned
 
-	// A completed client request must be able to retain and then spool its
-	// entire input while in-flight streams hold the large-body budget.
+	// A retained request reader needs neither the stream memory nor a spool.
 	leg := &traceLeg{record: &model.RequestTrace{Direction: model.TraceDirectionClientRequest}}
 	job := &traceWriteJob{legs: []*traceLeg{leg}}
 	t.Cleanup(job.close)
@@ -818,15 +826,12 @@ func TestTraceCaptureMemoryPressurePreservesPreviewAndOtherSmallBodies(t *testin
 		return reader, nil
 	})
 	assert.Zero(t, reader.reads)
-	leg.materializeSource()
-	spool := leg.buffer.spool
-	require.NotNil(t, spool)
-	captured, ok := leg.buffer.CompletePayload()
+	captured, ok := leg.textForStorage()
 	require.True(t, ok)
 	assert.Equal(t, payload, captured)
+	assert.Nil(t, leg.buffer.spool)
 	assert.Equal(t, 1, reader.closes)
 	job.close()
-	<-spool.cleaned
 	require.True(t, traceCompletedInputs.TryAcquire(32<<20))
 	t.Cleanup(func() { traceCompletedInputs.Release(32 << 20) })
 	exhausted := &traceLeg{record: &model.RequestTrace{Direction: model.TraceDirectionClientRequest}}
@@ -849,6 +854,47 @@ func TestTraceCaptureMemoryPressurePreservesPreviewAndOtherSmallBodies(t *testin
 	object.Write([]byte(payload))
 	assert.True(t, object.overflow)
 	assert.Empty(t, object.data)
+}
+
+func TestTraceRetainedInputChecksLengthAndPreservesPreview(t *testing.T) {
+	const secret = "private-replay-secret"
+	body := "HEAD" + secret + strings.Repeat("文", tracePreviewBytes/3) + secret + "TAIL"
+	for _, tc := range []struct {
+		name     string
+		size     int
+		complete bool
+	}{
+		{"known", len(body), true},
+		{"shorter header", len(body) - 20, true},
+		{"short body", len(body) + 20, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leg := &traceLeg{record: &model.RequestTrace{Direction: model.TraceDirectionClientRequest}}
+			job := &traceWriteJob{legs: []*traceLeg{leg}}
+			t.Cleanup(job.close)
+			reader := &observedTraceReader{ReadCloser: io.NopCloser(strings.NewReader(body))}
+			leg.retainBody("application/json", int64(tc.size), func() (io.ReadCloser, error) { return reader, nil })
+			assert.Zero(t, reader.reads)
+			value, ok := leg.textForStorage()
+			require.Equal(t, tc.complete, ok)
+			if ok {
+				assert.Equal(t, body, value)
+			}
+			assert.Equal(t, 1, reader.closes)
+			spool := leg.buffer.spool
+			leg.buffer.degradeToEmergencyPreview()
+			redactor := &requestTraceCollector{}
+			redactor.addSecret(secret)
+			preview, size, truncated := leg.buffer.payload(redactor)
+			assert.True(t, truncated)
+			assert.EqualValues(t, len(body), size)
+			assert.NotContains(t, preview, secret)
+			assert.True(t, strings.HasPrefix(preview, "HEAD") && strings.HasSuffix(preview, "TAIL"))
+			if spool != nil {
+				<-spool.cleaned
+			}
+		})
+	}
 }
 
 func TestTraceRetainedUpstreamDoesNotStarveStreamedResponse(t *testing.T) {

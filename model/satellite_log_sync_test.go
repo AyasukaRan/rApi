@@ -1939,6 +1939,18 @@ func TestSatelliteTracePriorityDatabaseMatrix(t *testing.T) {
 				assert.Equal(t, strconv.Itoa(files[0].Id), selected[0].SourceID)
 				assert.Equal(t, strconv.Itoa(files[1].Id), selected[1].SourceID)
 				assert.Equal(t, strconv.Itoa(previews[0].Id), selected[2].SourceID)
+				catchup, err := PendingSatelliteTraceBatch(ctx, 16<<20, false, []int64{selected[2].ID})
+				require.NoError(t, err)
+				require.Len(t, catchup, 4)
+				assert.Equal(t, []string{
+					strconv.Itoa(files[0].Id), strconv.Itoa(previews[1].Id),
+					strconv.Itoa(previews[2].Id), strconv.Itoa(files[1].Id),
+				}, []string{catchup[0].SourceID, catchup[1].SourceID, catchup[2].SourceID, catchup[3].SourceID},
+					"catch-up preserves errors first, skips in-flight events and keeps ordinary records together")
+				oldest, err := PendingSatelliteTraceBatch(ctx, 16<<20, true, nil)
+				require.NoError(t, err)
+				require.Len(t, oldest, 5)
+				assert.Equal(t, strconv.Itoa(previews[0].Id), oldest[0].SourceID)
 				inFlight := []int64{selected[0].ID, selected[1].ID, selected[2].ID}
 				for len(inFlight) < 5*128 {
 					inFlight = append(inFlight, int64(10000+len(inFlight)))
