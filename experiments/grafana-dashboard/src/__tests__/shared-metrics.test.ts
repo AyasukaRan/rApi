@@ -41,6 +41,79 @@ function snapshot(input: MetricQueryRequest): MetricBatch {
 }
 
 describe("shared dashboard metric transport", () => {
+  it("keeps the last finished live user report during a brief refresh but never crosses midnight or a terminal failure", async () => {
+    const received: MetricUpdate[] = [];
+    vi.mocked(streamMetrics).mockImplementationOnce(async (input, signal, send) => {
+      const initial = snapshot(input);
+      for (const [index, reason] of [
+        "consumed_report_hourly",
+        "consumed_report_pending",
+        "consumed_report_pending",
+        "consumed_report_hourly",
+        "consumed_report_scope_unavailable",
+        "consumed_report_pending",
+        "consumed_report_hourly",
+        "consumed_report_pending",
+      ].entries()) {
+        const ok = reason === "consumed_report_hourly";
+        const to = input.to + [0, 5000, 25000, 30000, 35000, 40000, 45000, 50000][index];
+        const from = index === 7 ? input.to + 46000 : input.from;
+        const batch: MetricBatch = {
+          from,
+          to,
+          coverage: initial.coverage.map((c) => ({
+            ...c,
+            reason,
+            status: ok ? "ok" : "unavailable",
+          })),
+          series: initial.series.map((s) => ({
+            ...s,
+            points: [{ ts: from, value: ok ? 3 + index : null }],
+          })),
+        };
+        send({ event: "snapshot", id: String(index + 1), data: JSON.stringify(batch) });
+      }
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+    });
+    const transport = new SharedMetrics();
+    subscriptions.push(
+      transport
+        .observe(
+          {
+            ...request,
+            calendar_day_timezone: "Asia/Shanghai",
+            queries: [
+              {
+                refId: "users",
+                metric: "consumed_revenue_cny",
+                groupBy: "user",
+                instant: true,
+                topN: 10,
+              },
+            ],
+          },
+          true,
+        )
+        .subscribe((update) => received.push(update)),
+    );
+    await vi.waitFor(() => expect(received).toHaveLength(8));
+    expect(received.map((v) => v.batch?.series[0].points[0].value)).toEqual([
+      3,
+      3,
+      null,
+      6,
+      null,
+      null,
+      9,
+      null,
+    ]);
+    expect(received[1].reportAsOf).toBe(received[0].batch?.to);
+    expect(received[2].reportAsOf).toBeUndefined();
+    expect(streamMetrics).toHaveBeenCalledTimes(1);
+  });
+
   it("shares calendar-day panels without mixing their stream with a rolling window", async () => {
     vi.mocked(streamMetrics).mockImplementation(async (input, signal, onEvent) => {
       onEvent({ event: "snapshot", id: "1", data: JSON.stringify(snapshot(input)) });

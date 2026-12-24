@@ -39,6 +39,22 @@ func dashboardFixture() *dto.DashboardConfig {
 	return &dto.DashboardConfig{Version: 1, Active: "board-one", Boards: []dto.PersonalDashboard{{ID: "board-one", Name: "My board", Time: dto.DashboardTime{Range: "24h", Granularity: "minute", Refresh: 5}, Panels: []dto.DashboardPanel{panel}}}}
 }
 
+func TestDashboardStreamKeepsFixedRangeOpenUntilReportReady(t *testing.T) {
+	coverage := []model.DashboardCoverage{{RefID: "A", Metric: "consumed_requests", Status: "ok"}, {RefID: "B", Metric: "consumed_revenue_cny", Status: "unavailable", Reason: "consumed_report_pending"}}
+	assert.False(t, dashboardStreamComplete(true, false, coverage))
+	q := model.DashboardQuery{From: 1000, To: 5000, Queries: []model.DashboardTarget{{RefID: "A", Metric: "consumed_requests"}, {RefID: "B", Metric: "consumed_revenue_cny", GroupBy: "user"}, {RefID: "C", Metric: "requests"}}}
+	pending := pendingDashboardReports(q, coverage)
+	require.Len(t, pending.Queries, 1)
+	assert.Equal(t, q.Queries[1], pending.Queries[0])
+	assert.Equal(t, q.From, pending.From)
+	assert.Equal(t, q.To, pending.To)
+	assert.True(t, dashboardStreamComplete(true, true, coverage), "rolling windows continue to update after a snapshot")
+	coverage[1].Reason = "consumed_report_scope_unavailable"
+	assert.True(t, dashboardStreamComplete(true, false, coverage), "unsupported filters cannot be fixed by retrying")
+	coverage[1].Status, coverage[1].Reason = "ok", "consumed_report_hourly"
+	assert.True(t, dashboardStreamComplete(true, false, coverage))
+}
+
 func TestDashboardDataDeltaUnconfirmedAmounts(t *testing.T) {
 	zero, one, sameOne, two := 0.0, 1.0, 1.0, 2.0
 	for _, test := range []struct {

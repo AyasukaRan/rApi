@@ -431,10 +431,29 @@ type dashboardPointRemoval struct {
 	Timestamps []int64 `json:"timestamps"`
 }
 
-// Fixed-range clients disconnect after the first complete event. A finished
-// query can still be waiting on the shared channel-key worker.
+// Fixed-range clients disconnect after the first complete event. Key and
+// billing projections can still be warming after the initial query returns.
 func dashboardStreamComplete(queried, rolling bool, coverage []model.DashboardCoverage) bool {
-	return queried && (rolling || !dashboardKeysPending(coverage))
+	return queried && (rolling || !slices.ContainsFunc(coverage, func(item model.DashboardCoverage) bool {
+		return item.Reason == "channel_key_aggregation_pending" || item.Reason == "consumed_report_pending"
+	}))
+}
+
+func pendingDashboardReports(query model.DashboardQuery, coverage []model.DashboardCoverage) model.DashboardQuery {
+	pending := map[string]bool{}
+	for _, item := range coverage {
+		if item.Reason == "consumed_report_pending" {
+			pending[item.RefID] = true
+		}
+	}
+	original := query.Queries
+	query.Queries = nil
+	for _, target := range original {
+		if pending[target.RefID] && !target.Hide && model.IsDashboardConsumedMetric(target.Metric) {
+			query.Queries = append(query.Queries, target)
+		}
+	}
+	return query
 }
 
 func dashboardKeysPending(coverage []model.DashboardCoverage) bool {
@@ -848,22 +867,32 @@ func StreamDashboard(c *gin.Context) {
 		case <-ready:
 			continue
 		case <-updates.C:
-			if !queryComplete || !live && ready != nil {
+			if !queryComplete {
 				continue
+			}
+			refresh := query
+			if !live {
+				// Retry a pending report on the existing connection without
+				// re-reading already completed metrics or other report families.
+				if pending := pendingDashboardReports(query, previous.Coverage); len(pending.Queries) > 0 {
+					refresh = pending
+				} else if ready != nil {
+					continue
+				}
 			}
 			if !middleware.RevalidateDashboardStream(c) {
 				return
 			}
-			if query.CalendarDayTimezone != "" {
-				query.From, query.To, err = model.DashboardCalendarDayWindow(time.Now(), query.CalendarDayTimezone)
+			if live && query.CalendarDayTimezone != "" {
+				refresh.From, refresh.To, err = model.DashboardCalendarDayWindow(time.Now(), query.CalendarDayTimezone)
 				if err != nil {
 					return
 				}
 			} else if live {
-				query.To = time.Now().UnixMilli()
-				query.From = query.To - width
+				refresh.To = time.Now().UnixMilli()
+				refresh.From = refresh.To - width
 			}
-			next, err := authorizedDashboardQuery(c, ctx, query)
+			next, err := authorizedDashboardQuery(c, ctx, refresh)
 			if err != nil {
 				code := "dashboard_query_unavailable"
 				if errors.Is(err, model.ErrDashboardQueryLimit) {
@@ -871,6 +900,13 @@ func StreamDashboard(c *gin.Context) {
 				}
 				write("error", gin.H{"code": code})
 				return
+			}
+			if len(refresh.Queries) < len(query.Queries) {
+				next = mergeDashboardProgress(previous, next)
+				if next == previous {
+					write("error", gin.H{"code": "dashboard_query_limit"})
+					return
+				}
 			}
 			delta := dashboardDataDelta(previous, next, pointDeltas)
 			if !write("update", delta) {

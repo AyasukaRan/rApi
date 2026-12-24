@@ -69,6 +69,7 @@ export interface RoutingComparison {
     name: string;
     target: number | null;
     actual: number | null;
+    decrease: number | null;
     external: number | null;
     history: Array<[number, number]>;
     delta: number | null;
@@ -151,6 +152,23 @@ interface BalanceGroup {
   balances: KeySummaryRow[];
 }
 
+// Only collapse runs of three or more. A pair such as #1,3 must never imply #2.
+function accountKeyLabel(numbers: string[]): string {
+  const sorted = numbers.map(Number).sort((a, b) => a - b);
+  const runs: string[] = [];
+  for (let first = 0; first < sorted.length; first++) {
+    let last = first;
+    while (last + 1 < sorted.length && sorted[last + 1] === sorted[last] + 1) last++;
+    if (last - first < 2) {
+      runs.push(String(sorted[first]));
+    } else {
+      runs.push(`${sorted[first]}–${sorted[last]}`);
+      first = last;
+    }
+  }
+  return "Key #" + runs.join(",");
+}
+
 // A temporarily missing reading can split one account across several sets
 // of observations. Connect sets only by the server's stable key identities.
 // The server has already counted each change once in its collection interval.
@@ -196,7 +214,7 @@ function rowsForChannel({ total, keys, accounts }: ChannelRows): ReportRow[] {
       account_keys: [...group.ids].sort().join(","),
     };
     const name = numbers.every((n) => n !== undefined)
-      ? "Key #" + numbers.sort((a, b) => Number(a) - Number(b)).join(",")
+      ? accountKeyLabel(numbers)
       : (group.balances[0]?.key ?? i18n.t("Unknown key"));
     rows.push({
       channel: total.channel,
@@ -304,6 +322,7 @@ export function channelKeyReportFrame(
               name: row.name,
               target,
               actual,
+              decrease: row.balance?.share ?? null,
               history: row.cost?.history ?? [],
               external: row.external?.share ?? null,
               delta: actual !== null && target !== null ? actual - target : null,
@@ -329,26 +348,27 @@ export function channelKeyReportFrame(
       values: rows.map((r) => r.channel),
     });
   }
-  fields.push({
+  const keyField: Field = {
     name: "Key",
     type: FieldType.string,
     config: {
       displayNameFromDS: i18n.t("Key / account"),
-      custom: { minWidth: 205, wrapText: true },
+      custom: { minWidth: 118, wrapText: false },
     },
     values: rows.map((r, index) =>
       channels.size === 1 && index === 0 ? `${r.channel} · ${r.name}` : r.name,
     ),
-  });
+  };
+  fields.push(keyField);
   const partial = summaries.cost?.hasUnconfirmedAmount;
   const columns = [
     ["tokens", "Tokens", i18n.t("Tokens"), "Token share", i18n.t("Token share"), "blue"],
     [
       "cost",
       "Official cost",
-      partial ? i18n.t("Confirmed official cost") : i18n.t("Official cost"),
+      partial ? i18n.t("Confirmed site cost") : i18n.t("Official cost"),
       "Cost share",
-      partial ? i18n.t("Confirmed share") : i18n.t("Cost share"),
+      partial ? i18n.t("Site share") : i18n.t("Cost share"),
       "green",
     ],
     [
@@ -371,7 +391,7 @@ export function channelKeyReportFrame(
   for (const [kind, name, displayNameFromDS, share, shareLabel, color] of columns) {
     const tokens = kind === "tokens";
     if (kind === "external" && !rows.some((r) => r.external)) continue;
-    const width = { tokens: 80, cost: 146, balance: 120, external: 125 }[kind];
+    const width = { tokens: 82, cost: 123, balance: 131, external: 123 }[kind];
     fields.push(
       {
         name,
@@ -397,8 +417,8 @@ export function channelKeyReportFrame(
           max: 100,
           color: { mode: "fixed", fixedColor: color },
           custom: {
-            width: kind === "cost" ? 116 : 104,
-            cellOptions: { type: "gauge", mode: "basic", valueDisplayMode: "text" },
+            width: kind === "external" ? 112 : 96,
+            cellOptions: { type: "color-text" },
           },
         },
         values: rows.map((row) => row[kind]?.share ?? null),
@@ -421,10 +441,16 @@ export function channelKeyReportFrame(
     ].join(" · ");
   });
   if (notes.some(Boolean)) {
+    // Grafana can show a hidden field on hover. Keeping the text in the
+    // frame also keeps it available for inspection and export.
+    if (routingComparison.length) keyField.config.custom.tooltip = { field: "Note" };
     fields.push({
       name: "Note",
       type: FieldType.string,
-      config: { displayNameFromDS: i18n.t("Note"), custom: { minWidth: 225, wrapText: true } },
+      config: {
+        displayNameFromDS: i18n.t("Note"),
+        custom: routingComparison.length ? { hideFrom: { viz: true } } : { minWidth: 160 },
+      },
       values: notes,
     });
   }

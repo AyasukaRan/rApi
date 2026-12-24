@@ -9,6 +9,8 @@ const { alias } = nativeDashboardBuildOptions(path.resolve("."));
 
 export default defineConfig({
   resolve: {
+    // Shared web controls and the native dashboard must use one React dispatcher.
+    dedupe: ["@base-ui/react", "@base-ui/utils"],
     alias: [
       { find: "@", replacement: path.resolve("../../web/src") },
       ...Object.entries(alias).map(([name, replacement]) => ({

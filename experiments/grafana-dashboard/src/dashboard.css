@@ -66,22 +66,13 @@
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--foreground);
-  --share: var(--success);
-  --external: var(--chart-2);
-  --under: var(--chart-1);
-  --over: var(--warning);
-}
-.routing-comparison-toolbar,
-.routing-share-legend,
-.routing-gap-scale {
-  display: flex;
-  align-items: center;
 }
 .routing-comparison-toolbar {
+  display: flex;
+  align-items: center;
   flex: none;
-  gap: 12px;
-  padding: 0 8px 4px;
-  overflow-x: auto;
+  gap: 10px;
+  padding-inline: 4px;
   white-space: nowrap;
 }
 .routing-comparison-toolbar [data-slot="toggle-group"] {
@@ -89,66 +80,23 @@
   gap: 2px;
 }
 .routing-comparison-toolbar [data-slot="toggle-group-item"] {
-  height: 26px;
-  min-height: 26px;
+  height: 24px;
+  min-height: 24px;
   font-size: 12px;
-  padding-inline: 9px;
+  padding-inline: 8px;
+}
+.routing-comparison-toolbar > :last-child {
+  margin-inline-start: auto;
 }
 .routing-comparison-toolbar svg {
   width: 14px;
   height: 14px;
-}
-.routing-share-legend {
-  gap: 6px;
-  margin-inline-start: auto;
-  color: var(--muted-foreground);
-}
-.routing-share-legend b {
-  background: var(--share);
-  width: 14px;
-  height: 7px;
-  border-radius: 2px;
-  margin-inline-start: 7px;
-}
-.routing-share-legend i,
-.routing-share-track i {
-  width: 2px;
-  height: 14px;
-  background: var(--foreground);
-}
-.routing-external-mark {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  background: var(--external);
-  transform: rotate(45deg);
-  flex: none;
-}
-.routing-share-legend .routing-external-mark {
-  margin-inline-start: 8px;
-}
-.routing-share-track .routing-external-mark {
-  position: absolute;
-  top: 50%;
-  transform: translate(-50%, -50%) rotate(45deg);
-  box-shadow: 0 0 0 1px var(--background);
-}
-.routing-external {
-  color: var(--external);
-}
-.routing-unconfirmed {
-  color: var(--muted-foreground);
-  margin-inline-start: 4px;
 }
 .routing-comparison-body {
   overflow: auto;
   min-height: 0;
   flex: 1;
   scrollbar-width: thin;
-}
-.routing-member {
-  display: inline-block;
-  white-space: nowrap;
 }
 .routing-channel {
   max-width: 22%;
@@ -157,149 +105,107 @@
   font-weight: 500;
 }
 .routing-comparison-body h4 {
-  margin: 6px 8px;
+  margin: 4px 8px;
   font-size: 13px;
-}
-.routing-comparison-body p {
-  color: var(--muted-foreground);
-  margin: 6px 8px;
-  line-height: 1.4;
 }
 .routing-comparison .routing-comparison-table {
   border: 0;
   border-radius: 0;
-  overflow-x: auto;
 }
 .routing-comparison-table table {
   width: 100%;
+  table-layout: fixed;
 }
 .routing-comparison-table th,
 .routing-comparison-table td {
-  height: 33px;
-  padding: 3px 8px;
+  padding: 3px 9px;
   font-size: 12px;
   line-height: 1.35;
   white-space: nowrap;
   vertical-align: middle;
 }
 .routing-comparison-table th {
+  height: 30px;
+  white-space: normal;
+  overflow-wrap: anywhere;
   color: var(--muted-foreground);
   font-weight: 500;
 }
+.routing-comparison-table tbody tr,
+.routing-comparison-table td {
+  height: 35px;
+}
 .routing-comparison-table tr {
-  height: 33px;
   border-bottom: 1px solid var(--border);
 }
 .routing-comparison-table .routing-share-value {
   text-align: right;
-  width: 1%;
 }
-.routing-comparison-table .routing-account-name {
-  min-width: 85px;
-  max-width: 180px;
-  width: 17%;
-  white-space: normal;
-  overflow-wrap: anywhere;
+.routing-comparison-table .routing-primary {
+  width: 23%;
 }
-.routing-account-name .truncate {
-  white-space: normal;
-  overflow-wrap: anywhere;
-  text-align: left;
+.routing-amount {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
 }
-.routing-comparison-table .routing-gap-chart {
-  width: 24%;
-  min-width: 105px;
+.routing-amount > :last-child {
+  min-width: 7.5ch;
 }
-.routing-share-track,
-.routing-gap-track {
-  position: relative;
-  background: color-mix(in srgb, var(--foreground) 6%, transparent);
-  border-radius: 2px;
-  height: 10px;
+.routing-amount[data-kind="actual"] {
+  font-weight: 600;
 }
 .routing-share-track {
-  min-width: 104px;
-}
-.routing-share-track span,
-.routing-gap-track span {
-  position: absolute;
-  height: 100%;
-  background: var(--share);
+  flex: 1;
   border-radius: 2px;
-  left: 0;
+  height: 6px;
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
 }
-.routing-share-track i,
-.routing-gap-track::after {
-  position: absolute;
-  top: -2px;
-  transform: translateX(-50%);
-}
-.routing-gap-scale {
-  justify-content: space-between;
-  position: relative;
-  font-size: 11px;
-}
-.routing-gap-scale span:nth-child(2) {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-}
-.routing-gap-track::after {
-  content: "";
-  left: 50%;
-  width: 1px;
-  height: 14px;
+.routing-share-track span {
+  display: block;
+  border-radius: inherit;
+  height: 100%;
   background: var(--muted-foreground);
 }
-.routing-gap-track [data-direction="under"] {
-  left: auto;
-  right: 50%;
-  background: var(--under);
-}
-.routing-gap-track [data-direction="over"] {
-  left: 50%;
-  background: var(--over);
+.routing-amount[data-kind="actual"] .routing-share-track span {
+  background: var(--success);
 }
 .routing-share-value [data-direction="under"] {
-  color: color-mix(in srgb, var(--under) 72%, var(--foreground));
+  color: color-mix(in srgb, var(--chart-1) 72%, var(--foreground));
 }
 .routing-share-value [data-direction="over"] {
-  color: color-mix(in srgb, var(--over) 72%, var(--foreground));
+  color: color-mix(in srgb, var(--warning) 72%, var(--foreground));
 }
-
-@container (max-width: 660px) {
+@container (max-width: 810px) {
+  .routing-comparison-table .routing-primary {
+    width: auto;
+  }
   .routing-comparison-table th,
   .routing-comparison-table td {
     padding-inline: 4px;
   }
-  .routing-comparison-table .routing-account-name {
-    min-width: 82px;
-    max-width: 120px;
-  }
-  .routing-comparison-table th.routing-share-value {
-    white-space: normal;
-  }
-  .routing-comparison-table .routing-share-value {
-    min-width: 66px;
-    width: 17%;
-  }
-  .routing-comparison-table .routing-gap-chart {
-    min-width: 90px;
-    width: auto;
+  .routing-share-track {
+    display: none;
   }
 }
-@container (max-width: 430px) {
-  .routing-comparison-table .routing-share-value {
-    min-width: 51px;
-    font-size: 11px;
+@container (max-width: 460px) {
+  .routing-comparison-toolbar {
+    gap: 4px;
   }
-  .routing-comparison-table .routing-gap-chart {
-    min-width: 68px;
+  .routing-comparison-toolbar [data-slot="toggle-group-item"] {
+    padding-inline: 5px;
+  }
+  .routing-comparison-toolbar [data-slot="toggle-group-item"] svg {
+    display: none;
   }
   .routing-comparison-table .routing-account-name {
-    min-width: 67px;
+    width: 27%;
   }
-  .routing-gap-scale {
-    font-size: 10px;
+}
+@container (max-width: 370px) {
+  .routing-comparison-table :is(th, td) {
+    font-size: 11px;
+    padding-inline: 2px;
   }
 }

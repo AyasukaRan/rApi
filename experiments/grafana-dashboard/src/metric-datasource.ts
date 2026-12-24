@@ -516,6 +516,14 @@ export class NewApiDataSource extends RuntimeDataSource {
                 (item) => item.refId === series.refId && item.channel_id === undefined,
               );
             const notices = [];
+            if (update.reportAsOf !== undefined) {
+              notices.push({
+                severity: "warning" as const,
+                text: i18n.t("Refreshing. Showing the report through {{time}}.", {
+                  time: formatTimestamp(update.reportAsOf / 1000),
+                }),
+              });
+            }
             if (series.metric === "monitor_billing_cny_per_minute")
               notices.push({
                 severity: "info" as const,

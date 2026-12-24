@@ -2,6 +2,7 @@ import { Observable, type Subscriber } from "rxjs";
 import { dateMath } from "@grafana/data";
 import { getServerErrorStatus } from "@/lib/server-error-message";
 import { streamMetrics } from "./dashboard-api";
+import { isConsumedMetric } from "./dashboard-config";
 import {
   mergeMetricBatch,
   parseMetricBatch,
@@ -13,12 +14,14 @@ export interface MetricUpdate {
   batch?: MetricBatch;
   error?: Error;
   streaming: boolean;
+  reportAsOf?: number;
 }
 interface Listener {
   id: string;
   request: MetricQueryRequest;
   live: boolean;
   observer: Subscriber<MetricUpdate>;
+  lastReport?: MetricBatch;
 }
 interface Job {
   controller: AbortController;
@@ -128,6 +131,34 @@ export class SharedMetrics {
             .filter((item) => refs.has(item.refId))
             .map((item) => ({ ...item, refId: refs.get(item.refId)! })),
         };
+      }
+      // The writer can be between two ledger batches. Retain a complete
+      // report only for this subscription, never in the shared delta base.
+      if (live && listener.request.queries.every((q) => isConsumedMetric(q.metric))) {
+        const last = listener.lastReport;
+        const coverage = batch?.coverage ?? [];
+        if (
+          !error &&
+          batch &&
+          last &&
+          coverage.length > 0 &&
+          coverage.every((item) => item.reason === "consumed_report_pending") &&
+          (!listener.request.calendar_day_timezone || last.from === batch.from) &&
+          batch.from < last.to &&
+          batch.to >= last.to &&
+          batch.to - last.to <= 15_000
+        ) {
+          listener.observer.next({ batch: last, streaming: true, reportAsOf: last.to });
+          continue;
+        }
+        listener.lastReport =
+          !error &&
+          batch &&
+          coverage.length > 0 &&
+          coverage.every((item) => item.status !== "unavailable") &&
+          batch.series.some((s) => s.points.some((p) => p.value != null))
+            ? batch
+            : undefined;
       }
       listener.observer.next({ batch, error, streaming: live });
     }

@@ -761,7 +761,32 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 	require.NoError(t, db.Create(&QuotaData{UserID: 42, Username: "renamed", ModelName: "ds", CreatedAt: hour, Count: 99, Quota: 99999, TokenUsed: 77}).Error)
 	_, err := GetQuotaDataByUserId(42, hour, hour+20)
 	require.ErrorIs(t, err, errDashboardConsumedPending)
+	// A fixed period must become usable as soon as its ledger is published.
+	// A preceding "preparing" response must not keep the report blank.
+	request := DashboardQuery{From: hour * 1000, To: (hour + 3600) * 1000, IntervalMS: 5000,
+		Queries: []DashboardTarget{
+			{RefID: "users", Metric: "consumed_revenue_cny", GroupBy: "user", Instant: true, Filters: DashboardFilters{Users: []string{"renamed"}}},
+			{RefID: "models", Metric: "consumed_revenue_cny", GroupBy: "model", Instant: true, Filters: DashboardFilters{Users: []string{"renamed"}}},
+			{RefID: "calls", Metric: "consumed_requests", GroupBy: "source", Instant: true, Filters: DashboardFilters{Users: []string{"renamed"}}},
+		}}
+	firstReport, err := QueryDashboardConsumedReports(t.Context(), request)
+	require.NoError(t, err)
+	require.Equal(t, "consumed_report_pending", firstReport.Coverage[0].Reason)
+	assert.NotEqual(t, "unavailable", firstReport.Coverage[2].Status)
 	require.NoError(t, refreshDashboardFinanceHour(t.Context(), hour))
+	finished, err := QueryDashboardConsumedReports(t.Context(), request)
+	require.NoError(t, err)
+	require.NotEqual(t, "unavailable", finished.Coverage[0].Status, "published user view must replace pending immediately")
+	for _, ref := range []string{"users", "models"} {
+		var revenue float64
+		for _, series := range finished.Series {
+			if series.RefID == ref {
+				require.NotNil(t, series.Points[0].Value)
+				revenue += *series.Points[0].Value
+			}
+		}
+		assert.InDelta(t, 350/common.QuotaPerUnit*operation_setting.USDExchangeRate, revenue, 1e-10)
+	}
 	rows, err := GetQuotaDataByUserId(42, hour, hour+20)
 	require.NoError(t, err)
 	var quota, count, tokens int
@@ -808,8 +833,9 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 	assert.Zero(t, flow[0].UserID)
 	// Money and its denominator come from the same exact snapshot even when
 	// the old hourly counters have not been exported yet.
-	report, err := loadDashboardConsumedReport(t.Context(), hour, hour+20, "renamed", "model")
-	require.NoError(t, err)
+	loaded := loadDashboardConsumedReports(t.Context(), hour, hour+20, "renamed", map[string]bool{"model": true})
+	require.NoError(t, loaded["model"].err)
+	report := loaded["model"].report
 	require.True(t, report.LedgerReady)
 	require.True(t, report.FinanceReady)
 	value := report.Values[dashboardConsumedKey{hour, "ds"}]
@@ -822,6 +848,57 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 	require.NotNil(t, value.value("consumed_mean_billed_cny", true))
 	assert.InDelta(t, 150/common.QuotaPerUnit*operation_setting.USDExchangeRate, *value.value("consumed_mean_billed_cny", true), 1e-10)
 	assert.Nil(t, value.value("consumed_upstream_cost_cny", false), "unknown costs stay unknown")
+	t.Run("live-range-reuses-closed-hours-and-invalidates-repaired-amounts", func(t *testing.T) {
+		const bucket int64 = 38 * 86400
+		invoices := []Log{
+			{CreatedAt: bucket + 1, Type: LogTypeConsume, UserId: 42, Username: "renamed", ModelName: "ds", Quota: 12, Other: "{}"},
+			{CreatedAt: bucket + 121, Type: LogTypeConsume, UserId: 42, Username: "renamed", ModelName: "ds", Quota: 7, Other: "{}"},
+			{CreatedAt: bucket + 3601, Type: LogTypeConsume, UserId: 43, Username: "old-name", ModelName: "ds", Quota: 81, Other: "{}"},
+			{CreatedAt: bucket + 3602, Type: LogTypeConsume, UserId: 42, Username: "renamed", ModelName: "ds", Quota: 5, Other: "{}"},
+		}
+		require.NoError(t, db.Create(&invoices).Error)
+		for _, h := range []int64{bucket, bucket + 3600} {
+			require.NoError(t, refreshDashboardFinanceHour(t.Context(), h))
+		}
+		q := DashboardQuery{From: bucket * 1000, To: (bucket + 3602) * 1000, IntervalMS: 5000,
+			Queries: []DashboardTarget{{RefID: "user", Metric: "consumed_revenue_cny", GroupBy: "user", Instant: true},
+				{RefID: "model", Metric: "consumed_revenue_cny", GroupBy: "model", Instant: true},
+				{RefID: "source", Metric: "consumed_revenue_cny", GroupBy: "source", Instant: true}}}
+		factor := operation_setting.USDExchangeRate / common.QuotaPerUnit
+		check := func(want float64) {
+			t.Helper()
+			result, err := QueryDashboardConsumedReports(t.Context(), q)
+			require.NoError(t, err)
+			sums := map[string]float64{}
+			for _, s := range result.Series {
+				require.NotNil(t, s.Points[0].Value)
+				sums[s.RefID] += *s.Points[0].Value
+			}
+			for _, target := range q.Queries {
+				assert.InDelta(t, want*factor, sums[target.RefID], 1e-10, target.RefID)
+			}
+		}
+		check(100)
+		q.To += 1000
+		check(105)
+		q.From += 2000
+		check(93)
+		q.From = bucket * 1000
+		require.NoError(t, db.Model(&Log{}).Where("id = ?", invoices[0].Id).Update("quota", 22).Error)
+		pending, err := QueryDashboardConsumedReports(t.Context(), q)
+		require.NoError(t, err)
+		for _, coverage := range pending.Coverage {
+			assert.Equal(t, "consumed_report_pending", coverage.Reason)
+		}
+		require.NoError(t, refreshDashboardFinanceHour(t.Context(), bucket))
+		check(115)
+		q.Queries[0].Filters.Users = []string{"renamed"}
+		filtered, err := QueryDashboardConsumedReports(t.Context(), q)
+		require.NoError(t, err)
+		require.Equal(t, "renamed", filtered.Series[0].Labels["user"])
+		require.NotNil(t, filtered.Series[0].Points[0].Value)
+		assert.InDelta(t, 34*factor, *filtered.Series[0].Points[0].Value, 1e-10)
+	})
 	costs, err := getDashboardFinance(t.Context(), hour+20, hour+20, "renamed")
 	require.NoError(t, err)
 	for _, cost := range costs {

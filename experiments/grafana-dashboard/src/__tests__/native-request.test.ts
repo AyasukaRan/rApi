@@ -817,6 +817,9 @@ describe("retained Grafana runRequest", () => {
         "Unconfirmed: 3 · External usage is an upper bound",
       ]);
       expect(field("Note").values[2]).toBe("");
+      expect(field("Note").config.custom?.hideFrom?.viz).toBe(true);
+      expect(field("Key").config.custom?.tooltip?.field).toBe("Note");
+      expect(field("Key").config.custom?.wrapText).not.toBe(true);
       // The pair has a 30% target. Its interval share is 6.173% of
       // confirmed official cost, independent of the 75% balance decrease.
       const comparison = table.meta?.custom?.routingComparison;
@@ -831,6 +834,7 @@ describe("retained Grafana runRequest", () => {
           expect.objectContaining({
             name: "Key #1,3",
             target: 30,
+            decrease: 75,
             external: 80,
             history: [
               [1000, 28],

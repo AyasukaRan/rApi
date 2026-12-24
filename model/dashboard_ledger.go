@@ -13,6 +13,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/samber/hot"
 	"gorm.io/gorm"
 )
 
@@ -274,7 +275,7 @@ func queryDashboardLedger(ctx context.Context, query DashboardQuery, target Dash
 	storedBuckets := 0
 	step := max(int64(1), (query.IntervalMS+999)/1000, (query.To-query.From+1_999_999)/2_000_000)
 	coverage.EffectiveIntervalMS = step * 1000
-	computed, stale, err := visitDashboardLedger(ctx, start, end, func(key dashboardLedgerKey, usage dashboardLedgerUsage, at int64) error {
+	computed, stale, err := visitDashboardLedger(ctx, start, end, target.Instant, func(key dashboardLedgerKey, usage dashboardLedgerUsage, at int64) error {
 		node := key.Node
 		if node == "" {
 			node = source.LogLocalNode
@@ -435,10 +436,77 @@ func queryDashboardLedger(ctx context.Context, query DashboardQuery, target Dash
 	return series, coverage
 }
 
-// Every reader uses a single published snapshot; absent or invalidated hours
-// are unavailable, never silently zero. Range endpoints are integer seconds,
-// start inclusive and end exclusive. Legacy APIs adapt their inclusive end.
-func visitDashboardLedger(ctx context.Context, start, end int64, visit func(dashboardLedgerKey, dashboardLedgerUsage, int64) error) (int64, bool, error) {
+// Only fully covered hours can use collapsed seconds. The identity, channel,
+// model, source, node and group remain distinct so filtering still happens
+// against this request's current owner, before labels and invoice adjustments.
+type dashboardHourTotals struct {
+	computedAt int64
+	values     map[dashboardLedgerKey]dashboardLedgerUsage
+}
+
+var dashboardTotalsByHour = hot.NewHotCache[logLedgerWindow, dashboardHourTotals](hot.LRU, 768).WithTTL(2 * time.Hour).Build()
+
+// Called by the historical worker while the validated ledger is already
+// decoded, or on a cold read. Cache only numeric totals and short labels.
+func (row DashboardFinanceHour) summarizeLedgerHour(value dashboardLedgerHour) (dashboardHourTotals, bool) {
+	if !value.Complete || value.LogCount != row.LogCount || value.LastID != row.LastID || row.Revision != row.LedgerRevision {
+		return dashboardHourTotals{}, false
+	}
+	totals := dashboardHourTotals{computedAt: value.ComputedAt, values: make(map[dashboardLedgerKey]dashboardLedgerUsage)}
+	labelBudget := 32 << 10
+	for _, cell := range value.Cells {
+		key := cell.Key
+		if key.Minute < row.Hour || key.Minute >= row.Hour+3600 || key.Minute%60 != 0 {
+			return dashboardHourTotals{}, false
+		}
+		if len(cell.Seconds) == 0 {
+			continue
+		}
+		key.Minute = row.Hour
+		sum, found := totals.values[key]
+		if !found {
+			labelBudget -= len(key.User) + len(key.Group) + len(key.Model) + len(key.ClientTool) + len(key.Node) + len(key.FinanceNode)
+			if labelBudget < 0 || len(totals.values) >= 128 {
+				return dashboardHourTotals{}, false
+			}
+		}
+		for second, usage := range cell.Seconds {
+			if second < 0 || second >= 60 || sum.add(usage) != nil {
+				return dashboardHourTotals{}, false
+			}
+		}
+		totals.values[key] = sum
+	}
+	window := row.logWindow(value.Source, row.Hour, row.Hour+3599)
+	dashboardTotalsByHour.Set(window, totals)
+	return totals, true
+}
+
+func cachedDashboardHours(tx *gorm.DB, start, end int64, source string) (map[int64]dashboardHourTotals, error) {
+	from, to := (start+3599)/3600*3600, end/3600*3600
+	if from >= to {
+		return nil, nil
+	}
+	// Read the revision in the same transaction as any uncached payloads.
+	// Never serve a cached total for a deleted or invalidated projection.
+	var rows []DashboardFinanceHour
+	err := tx.Select("hour, revision, log_count, last_id").
+		Where("hour >= ? AND hour < ? AND ledger_revision = revision AND ledger_payload IS NOT NULL", from, to).Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	hits := make(map[int64]dashboardHourTotals, len(rows))
+	for _, row := range rows {
+		if value, found, _ := dashboardTotalsByHour.Get(row.logWindow(source, start, end-1)); found {
+			hits[row.Hour] = value
+		}
+	}
+	return hits, nil
+}
+
+// Read one consistent snapshot, start inclusive and end exclusive. An absent
+// or invalidated hour is unavailable, never silently zero.
+func visitDashboardLedger(ctx context.Context, start, end int64, hourly bool, visit func(dashboardLedgerKey, dashboardLedgerUsage, int64) error) (int64, bool, error) {
 	now := time.Now().UnixMilli()
 	computed, stale := now, false
 	if start < 0 || end < start {
@@ -460,22 +528,56 @@ func visitDashboardLedger(ctx context.Context, start, end int64, visit func(dash
 		opts.Isolation = sql.LevelSerializable
 	}
 	err := LOG_DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var cached map[int64]dashboardHourTotals
+		closedEnd := min(end, now/3_600_000*3600)
+		if hourly {
+			var err error
+			cached, err = cachedDashboardHours(tx, start, closedEnd, dashboardLedgerSource())
+			if err != nil {
+				return err
+			}
+		}
 		for page := first; page <= last; page += 6 * 3600 {
 			pageEnd := min(last, page+5*3600)
+			var missing []int64
+			for hour := page; hour <= pageEnd; hour += 3600 {
+				if _, ok := cached[hour]; !ok {
+					missing = append(missing, hour)
+				}
+			}
 			var rows []DashboardFinanceHour
-			if err := tx.Select("hour, revision, ledger_revision, ledger_payload").Where("hour >= ? AND hour <= ?", page, pageEnd).Find(&rows).Error; err != nil {
-				return err
+			if len(missing) > 0 {
+				if err := tx.Select("hour, revision, ledger_revision, log_count, last_id, ledger_payload").Where("hour IN ?", missing).Find(&rows).Error; err != nil {
+					return err
+				}
 			}
 			hours := make(map[int64]DashboardFinanceHour, len(rows))
 			for _, row := range rows {
 				hours[row.Hour] = row
 			}
 			for hour := page; hour <= pageEnd; hour += 3600 {
-				row, found := hours[hour]
-				value, valid := decodeDashboardLedgerHour(row)
-				if !found || !valid || !value.Complete {
-					requestDashboardLedgerHour(hour)
-					return errDashboardConsumedPending
+				totals, hit := cached[hour]
+				var value dashboardLedgerHour
+				if !hit {
+					row, found := hours[hour]
+					var valid bool
+					value, valid = decodeDashboardLedgerHour(row)
+					if !found || !valid || !value.Complete {
+						requestDashboardLedgerHour(hour)
+						return errDashboardConsumedPending
+					}
+					if hourly && start <= hour && hour+3600 <= closedEnd {
+						totals, hit = row.summarizeLedgerHour(value)
+					}
+				}
+				if hit {
+					computed = min(computed, totals.computedAt)
+					for key, usage := range totals.values {
+						if err := visit(key, usage, hour); err != nil {
+							return err
+						}
+					}
+					continue
 				}
 				computed = min(computed, value.ComputedAt)
 				if hour >= now/3_600_000*3600 {
@@ -601,7 +703,7 @@ func loadDashboardLedgerUsage(ctx context.Context, start, end int64, username st
 		}
 	}
 	result := map[dashboardLedgerKey]dashboardLedgerUsage{}
-	_, stale, err := visitDashboardLedger(ctx, start, end, func(key dashboardLedgerKey, usage dashboardLedgerUsage, _ int64) error {
+	_, stale, err := visitDashboardLedger(ctx, start, end, true, func(key dashboardLedgerKey, usage dashboardLedgerUsage, _ int64) error {
 		if userID != nil && key.UserID != *userID {
 			return nil
 		}

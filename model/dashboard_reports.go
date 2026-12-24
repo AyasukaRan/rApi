@@ -11,7 +11,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/samber/hot"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -138,14 +137,38 @@ type dashboardConsumedReport struct {
 	LedgerReady  bool
 }
 
-var dashboardConsumedCache = hot.NewHotCache[string, *dashboardConsumedReport](hot.LRU, 8).WithTTL(5 * time.Second).Build()
 var dashboardConsumedLoads singleflight.Group
 var dashboardConsumedSlots = make(chan struct{}, 2)
 var errDashboardConsumedPending = errors.New("Billing reports are being prepared.")
 
+type consumedReportPlan struct {
+	family   string
+	username string
+}
+
+func consumedReportScope(target DashboardTarget) (consumedReportPlan, bool) {
+	family := target.GroupBy
+	if family == "" {
+		family = "model"
+	}
+	f := target.Filters
+	if !slices.Contains([]string{"model", "user", "source"}, family) || len(f.Users) > 1 || len(f.Groups) > 0 || len(f.Channels) > 0 || len(f.Nodes) > 0 || len(f.Models) > 0 && family != "model" {
+		return consumedReportPlan{}, false
+	}
+	scope := consumedReportPlan{family: family}
+	if len(f.Users) == 1 {
+		scope.username = f.Users[0]
+	}
+	return scope, true
+}
+
+func dashboardReportNeedsLedger(metric string) bool {
+	return !slices.Contains([]string{"consumed_requests", "consumed_tokens", "consumed_mean_tokens", "consumed_cache_read_tokens", "consumed_cache_write_tokens"}, metric)
+}
+
 // Reports keep the legacy consumption basis, separately from request attempts
 // and sampled performance. Every database operation runs outside the relay.
-func loadDashboardConsumedReport(ctx context.Context, start, end int64, username, family string) (*dashboardConsumedReport, error) {
+func loadDashboardConsumedCounters(ctx context.Context, start, end int64, username, family string) (*dashboardConsumedReport, error) {
 	column := map[string]string{"model": "model_name", "user": "username", "source": "client_tool"}[family]
 	var rows []struct {
 		CreatedAt                            int64
@@ -174,17 +197,17 @@ func loadDashboardConsumedReport(ctx context.Context, start, end int64, username
 		}
 		report.Values[dashboardConsumedKey{row.CreatedAt, row.Dimension}] = values
 	}
-	facts, err := loadDashboardLedgerUsage(ctx, start, end+1, username, nil)
-	if err != nil {
-		return report, nil
-	}
+	return report, nil
+}
+
+func (report *dashboardConsumedReport) attachLedger(ctx context.Context, family string, facts map[dashboardLedgerKey]dashboardLedgerUsage, finance map[dashboardFinanceKey]DashboardFinance) error {
 	// Monetary means use their own ledger denominator; cached token means stay hourly.
-	finance := map[dashboardFinanceKey]DashboardFinance{}
 	var userLabels map[int]string
 	if family == "user" {
+		var err error
 		userLabels, err = dashboardLedgerUserLabels(ctx, facts)
 		if err != nil {
-			return report, nil
+			return nil
 		}
 	}
 	for key, usage := range facts {
@@ -199,16 +222,10 @@ func loadDashboardConsumedReport(ctx context.Context, start, end int64, username
 		values.LedgerCount += float64(usage.Count)
 		values.Quota += float64(usage.Quota)
 		report.Values[index] = values
-		costKey := key.financeKey()
-		cost := finance[costKey]
-		cost.add(usage.Finance)
-		finance[costKey] = cost
 	}
 	report.LedgerReady = true
-	if end >= start && start <= time.Now().Unix() {
-		if err := applySub2APIDashboardBills(ctx, finance, start, min(end, time.Now().Unix()), username); err != nil {
-			return report, nil
-		}
+	if finance == nil {
+		return nil
 	}
 
 	if family == "user" {
@@ -221,7 +238,7 @@ func loadDashboardConsumedReport(ctx context.Context, start, end int64, username
 		if len(missing) > 0 {
 			labels, err := dashboardLedgerUserLabels(ctx, missing)
 			if err != nil {
-				return report, nil
+				return nil
 			}
 			for id, name := range labels {
 				userLabels[id] = name
@@ -240,11 +257,11 @@ func loadDashboardConsumedReport(ctx context.Context, start, end int64, username
 		values := report.Values[index]
 		values.add(dashboardConsumedValues{Free: float64(costs.FreeQuota), Cost: costs.CostQuota, Covered: costs.CoveredRevenueQuota, Actual: float64(costs.ActualCount), Estimated: float64(costs.EstimatedCount), Unrecorded: float64(costs.UnrecordedCount)})
 		if !values.valid() {
-			return nil, ErrDashboardInvalid
+			return ErrDashboardInvalid
 		}
 		report.Values[index] = values
 		if len(report.Values) > 20_000 {
-			return nil, ErrDashboardQueryLimit
+			return ErrDashboardQueryLimit
 		}
 	}
 	for key, values := range report.Values {
@@ -255,10 +272,65 @@ func loadDashboardConsumedReport(ctx context.Context, start, end int64, username
 		report.Values[key] = values
 	}
 	report.FinanceReady = true
-	return report, nil
+	return nil
 }
 
-func getDashboardConsumedReport(ctx context.Context, start, end int64, username, family string) (*dashboardConsumedReport, error) {
+type dashboardReportResult struct {
+	report    *dashboardConsumedReport
+	err       error
+	ledgerErr error
+}
+
+// Every family in a scope uses the same exact ledger snapshot, including the
+// current partial hour. Only the summaries of completed hours are cached.
+// A pending report must not mask a subsequent publication for a fixed range.
+func loadDashboardConsumedReports(ctx context.Context, start, end int64, username string, families map[string]bool) map[string]dashboardReportResult {
+	results := make(map[string]dashboardReportResult, len(families))
+	needsLedger := false
+	for family, monetary := range families {
+		report, err := loadDashboardConsumedCounters(ctx, start, end, username, family)
+		results[family] = dashboardReportResult{report: report, err: err}
+		needsLedger = needsLedger || monetary && err == nil
+	}
+	if !needsLedger {
+		return results
+	}
+	facts, err := loadDashboardLedgerUsage(ctx, start, end+1, username, nil)
+	if err != nil {
+		for family, monetary := range families {
+			if monetary {
+				item := results[family]
+				item.ledgerErr = err
+				results[family] = item
+			}
+		}
+		return results
+	}
+
+	finance := map[dashboardFinanceKey]DashboardFinance{}
+	for key, usage := range facts {
+		k := key.financeKey()
+		cost := finance[k]
+		cost.add(usage.Finance)
+		finance[k] = cost
+	}
+	now := time.Now().Unix()
+	if end >= start && start <= now {
+		if err := applySub2APIDashboardBills(ctx, finance, start, min(end, now), username); err != nil {
+			finance = nil
+		}
+	}
+	for family, monetary := range families {
+		item := results[family]
+		if monetary && item.err == nil {
+			item.err = item.report.attachLedger(ctx, family, facts, finance)
+			results[family] = item
+		}
+	}
+	return results
+}
+
+func getDashboardConsumedReports(ctx context.Context, start, end int64, username string, families map[string]bool) (map[string]dashboardReportResult, error) {
 	var names []string
 	if username != "" {
 		names = []string{username}
@@ -271,30 +343,22 @@ func getDashboardConsumedReport(ctx context.Context, start, end int64, username,
 	for id := range ownerIDs {
 		ownerID = id
 	}
-	key := fmt.Sprintf("%p/%p/%d/%d/%s/%q/%d", DB, LOG_DB, start, end, family, username, ownerID)
-	if cached, found, _ := dashboardConsumedCache.Get(key); found {
-		return cached, nil
-	}
 	if ctx.Err() != nil {
 		return nil, errDashboardConsumedPending
 	}
+	key := fmt.Sprintf("%p/%p/%d/%d/%v/%q/%d", DB, LOG_DB, start, end, families, username, ownerID)
 	loaded := dashboardConsumedLoads.DoChan(key, func() (any, error) {
-		if cached, found, _ := dashboardConsumedCache.Get(key); found {
-			return cached, nil
-		}
+		// Queue behind an existing report within the caller's budget. There
+		// are still at most two active readers across dashboard streams.
 		select {
 		case dashboardConsumedSlots <- struct{}{}:
 			defer func() { <-dashboardConsumedSlots }()
-		default:
+		case <-ctx.Done():
 			return nil, errDashboardConsumedPending
 		}
 		work, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		report, err := loadDashboardConsumedReport(work, start, end, username, family)
-		if err == nil {
-			dashboardConsumedCache.Set(key, report)
-		}
-		return report, err
+		return loadDashboardConsumedReports(work, start, end, username, families), nil
 	})
 	select {
 	case <-ctx.Done():
@@ -303,7 +367,7 @@ func getDashboardConsumedReport(ctx context.Context, start, end int64, username,
 		if result.Err != nil {
 			return nil, result.Err
 		}
-		return result.Val.(*dashboardConsumedReport), nil
+		return result.Val.(map[string]dashboardReportResult), nil
 	}
 }
 
@@ -317,6 +381,20 @@ func QueryDashboardConsumedReports(ctx context.Context, query DashboardQuery) (*
 	result := &DashboardQueryResult{From: query.From, To: query.To, Series: []DashboardSeries{}, Coverage: []DashboardCoverage{}}
 	start, end := (query.From+999)/1000, min((query.To+999)/1000-1, time.Now().Unix())
 	step := max(int64(3600), ((query.IntervalMS+3_599_999)/3_600_000)*3600)
+	plans := map[string]map[string]bool{}
+	for _, target := range query.Queries {
+		if target.Hide || !IsDashboardConsumedMetric(target.Metric) {
+			continue
+		}
+		if scope, ok := consumedReportScope(target); ok {
+			if plans[scope.username] == nil {
+				plans[scope.username] = map[string]bool{}
+			}
+			plan := plans[scope.username]
+			plan[scope.family] = plan[scope.family] || dashboardReportNeedsLedger(target.Metric)
+		}
+	}
+	loaded := map[consumedReportPlan]dashboardReportResult{}
 	pointCount := 0
 	for _, target := range query.Queries {
 		if target.Hide || !IsDashboardConsumedMetric(target.Metric) {
@@ -331,37 +409,46 @@ func QueryDashboardConsumedReports(ctx context.Context, query DashboardQuery) (*
 		} else if strings.HasSuffix(target.Metric, "_tokens") {
 			coverage.Unit = "sishort"
 		}
-		needsFinance := !slices.Contains([]string{"consumed_requests", "consumed_tokens", "consumed_billed_cny", "consumed_mean_billed_cny", "consumed_mean_tokens", "consumed_cache_read_tokens", "consumed_cache_write_tokens"}, target.Metric)
-		family := target.GroupBy
-		if family == "" {
-			family = "model"
-		}
+		needsLedger := dashboardReportNeedsLedger(target.Metric)
+		needsFinance := needsLedger && target.Metric != "consumed_billed_cny" && target.Metric != "consumed_mean_billed_cny"
+		scope, supported := consumedReportScope(target)
 		var report *dashboardConsumedReport
-		var err error
-		if !slices.Contains([]string{"model", "user", "source"}, family) || len(target.Filters.Users) > 1 || len(target.Filters.Groups) > 0 || len(target.Filters.Channels) > 0 || len(target.Filters.Nodes) > 0 || (len(target.Filters.Models) > 0 && family != "model") {
+		if !supported {
 			coverage.Status, coverage.Reason = "unavailable", "consumed_report_scope_unavailable"
 		} else if start > end {
 			report = &dashboardConsumedReport{Values: map[dashboardConsumedKey]dashboardConsumedValues{}, FinanceReady: true, LedgerReady: true}
 		} else {
-			username := ""
-			if len(target.Filters.Users) == 1 {
-				username = target.Filters.Users[0]
+			if _, ok := loaded[scope]; !ok {
+				plan := plans[scope.username]
+				families, err := getDashboardConsumedReports(ctx, start, end, scope.username, plan)
+				for family := range plan {
+					item := families[family]
+					if err != nil {
+						item.err = err
+					}
+					loaded[consumedReportPlan{family, scope.username}] = item
+				}
 			}
-			report, err = getDashboardConsumedReport(ctx, start, end, username, family)
+			item := loaded[scope]
+			report = item.report
+			err := item.err
+			if needsLedger && err == nil {
+				err = item.ledgerErr
+			}
 			if err != nil {
 				coverage.Status, coverage.Reason = "unavailable", "consumed_report_unavailable"
-				if errors.Is(err, errDashboardConsumedPending) {
+				if errors.Is(err, errDashboardConsumedPending) || errors.Is(err, context.DeadlineExceeded) {
 					coverage.Reason = "consumed_report_pending"
-				} else if errors.Is(err, ErrDashboardQueryLimit) {
+				} else if errors.Is(err, ErrDashboardQueryLimit) || errors.Is(err, errDashboardLedgerLimit) {
 					coverage.Reason = "consumed_report_limit"
 				}
-			} else if (strings.HasSuffix(target.Metric, "_cny") || needsFinance) && !report.LedgerReady {
+			} else if needsLedger && !report.LedgerReady {
 				coverage.Status, coverage.Reason = "unavailable", "consumed_report_pending"
 			} else if needsFinance && !report.FinanceReady {
 				coverage.Status, coverage.Reason = "unavailable", "consumed_report_finance_unavailable"
 			}
 		}
-		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) && (strings.HasSuffix(target.Metric, "_cny") || needsFinance) {
+		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) && needsLedger {
 			coverage.Status, coverage.Reason = "unavailable", "ledger_scope_unavailable"
 		}
 		if coverage.Status == "unavailable" {

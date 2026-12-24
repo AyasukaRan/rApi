@@ -279,6 +279,9 @@ func refreshDashboardFinanceHour(ctx context.Context, hour int64) (err error) {
 				// fall back to the original rows for an invalid snapshot.
 				window := state.logWindow(ledger.Source, hour, hour+3599)
 				_, _ = window.cachePublishedTotal(ledger)
+				if hour+3600 <= ledger.ComputedAt/1000 {
+					state.summarizeLedgerHour(ledger)
+				}
 			}
 			return update.Error
 		}
