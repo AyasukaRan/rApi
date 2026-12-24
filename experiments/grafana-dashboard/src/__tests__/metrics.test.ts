@@ -160,6 +160,40 @@ describe("metric data protocol", () => {
     },
   );
 
+  it("keeps recorded targets separate from the observation interval and rejects fabricated shares", () => {
+    const target_history = [
+      [1100, 30],
+      [2400, 33],
+    ];
+    const series = { ...initial.series[0], metric: "channel_key_official_cost", target_history };
+    const batch = parseMetricBatch({ ...initial, series: [series] });
+    expect(batch.series[0].target_history).toEqual(target_history);
+    for (const bad of [
+      [[1100, -1]],
+      [[1100, 101]],
+      [[1100, "3"]],
+      [
+        [1, 10],
+        [1, 10],
+      ],
+      [
+        [3, 5],
+        [2, 6],
+      ],
+    ]) {
+      expect(() =>
+        parseMetricBatch({ ...initial, series: [{ ...series, target_history: bad }] }),
+      ).toThrow();
+    }
+    const points = [{ ts: 1000, value: 44, external_usage: 21.25, external_upper_bound: true }];
+    expect(
+      parseMetricBatch({
+        ...initial,
+        series: [{ ...initial.series[0], metric: "channel_account_balance_decrease", points }],
+      }).series[0].points,
+    ).toEqual(points);
+  });
+
   it.each([NaN, Infinity, "12", undefined])(
     "rejects an invalid point value %s instead of rendering zero",
     (value) => {
@@ -171,7 +205,14 @@ describe("metric data protocol", () => {
 
   it("preserves confirmed subtotals and unconfirmed counts through parsing and stream updates", () => {
     const points = [
-      { ts: 1000, value: null, partial_value: 0, unconfirmed_count: 2 },
+      {
+        ts: 1000,
+        value: null,
+        partial_value: 0,
+        unconfirmed_count: 2,
+        estimated_count: 1,
+        confirmed_free_count: 3,
+      },
       { ts: 2000, value: null, unconfirmed_count: 3 },
     ];
     const parsed = parseMetricBatch({
@@ -196,6 +237,10 @@ describe("metric data protocol", () => {
   });
 
   it.each([
+    { value: null, unconfirmed_count: 1, estimated_count: 2 },
+    { value: 0, confirmed_free_count: -1 },
+    { value: 0, external_usage: -1 },
+    { value: 0, external_upper_bound: true },
     { value: null, partial_value: -1, unconfirmed_count: 1 },
     { value: null, partial_value: Infinity, unconfirmed_count: 1 },
     { value: null, partial_value: "1", unconfirmed_count: 1 },

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -33,10 +34,13 @@ type channelKeyDashboardAmount struct {
 	Tokens, Cost               float64
 	UnknownTokens, UnknownCost int64
 	KnownCost                  int64
+	Estimated, ConfirmedFree   int64
+	native                     balanceSpend
 }
 type channelKeyDashboardSecond struct {
-	at  int64
-	key string
+	at    int64
+	key   string
+	probe bool
 }
 type channelKeyFlowRoute struct {
 	UserID                 int
@@ -70,6 +74,9 @@ type channelKeyDashboardHour struct {
 	balanceIDs     map[string]string
 	sharedAccounts map[string]string
 	targetWeights  map[string]int
+	spend          balanceSpendHour
+	probes         int64
+	appliedAt      int64
 }
 type channelKeyDashboardEntry struct {
 	used, checked, detailUsed time.Time
@@ -128,13 +135,15 @@ func (amount channelKeyDashboardAmount) add(other channelKeyDashboardAmount) cha
 	amount.UnknownTokens += other.UnknownTokens
 	amount.UnknownCost += other.UnknownCost
 	amount.KnownCost += other.KnownCost
+	amount.Estimated += other.Estimated
+	amount.ConfirmedFree += other.ConfirmedFree
 	return amount
 }
 
 // Called with the cache lock held. Pending hours also consume the global budget.
 func channelKeyDashboardWithinCapacity() bool {
 	seen := map[*channelKeyDashboardHour]bool{}
-	seconds, cells, readings := 0, 0, 0
+	seconds, cells, readings, spendCells := 0, 0, 0, 0
 	for _, entry := range channelKeyDashboardCache.entries {
 		for _, state := range []*channelKeyDashboardHour{entry.published, entry.working} {
 			if state == nil || seen[state] {
@@ -142,11 +151,12 @@ func channelKeyDashboardWithinCapacity() bool {
 			}
 			seen[state] = true
 			seconds += len(state.seconds)
+			spendCells += len(state.spend.ByKey) * (len(state.spend.Cuts) + 1)
 			cells += max(len(state.amounts), len(state.labels))
 			for _, sample := range state.balances {
 				readings += len(sample.KeyBalances)
 			}
-			if seconds > 250000 || cells > 131072 || readings > 250000 {
+			if seconds > 250000 || cells > 131072 || readings > 250000 || spendCells > 1250000 {
 				return false
 			}
 		}
@@ -177,7 +187,7 @@ func channelKeyFlowWithinCapacity() bool {
 
 // Read only confirmed identities. An absent/invalid identity stays in an
 // explicit unknown bucket; an index can be reassigned after a Key is replaced.
-func channelKeyDashboardLog(log *model.Log, channelType int) (string, channelKeyDashboardAmount, string) {
+func channelKeyDashboardLog(log *model.Log, channelType int, currency string) (string, channelKeyDashboardAmount, string) {
 	var metadata struct {
 		Input    *int64 `json:"input_tokens_total"`
 		Semantic string `json:"usage_semantic"`
@@ -191,12 +201,14 @@ func channelKeyDashboardLog(log *model.Log, channelType int) (string, channelKey
 		} `json:"root_info"`
 		Admin struct {
 			Identity string `json:"official_usage_key_identity"`
+			Local    bool   `json:"local_count_tokens"`
+			Path     string `json:"usage_billing_path"`
 			Routing  struct {
 				Identity string `json:"key_identity"`
 			} `json:"key_routing"`
 		} `json:"admin_info"`
 	}
-	amount := channelKeyDashboardAmount{UnknownTokens: 1, UnknownCost: 1}
+	amount := channelKeyDashboardAmount{UnknownTokens: 1, UnknownCost: 1, native: balanceSpend{Requests: 1, Unknown: 1}}
 	if common.UnmarshalJsonStr(log.Other, &metadata) != nil {
 		return "unknown", amount, ""
 	}
@@ -224,8 +236,27 @@ func channelKeyDashboardLog(log *model.Log, channelType int) (string, channelKey
 		amount.Tokens, amount.UnknownTokens = float64(input)+float64(log.CompletionTokens), 0
 	}
 	if channelType == constant.ChannelTypeDeepSeek {
-		if cost, _, err := DeepSeekOfficialLogCost(log, "CNY"); err == nil {
+		cost, quote, err := DeepSeekOfficialLogCost(log, "CNY")
+		if err == nil {
 			amount.Cost, amount.UnknownCost, amount.KnownCost = cost.InexactFloat64(), 0, 1
+			if quote.Tier == "rejected" {
+				amount.ConfirmedFree = 1
+			}
+		} else if metadata.Admin.Local || slices.Contains([]string{usageBillingPathLocal, usageBillingPathOpenAIEstimated, usageBillingPathAnthropicEstimated}, metadata.Admin.Path) {
+			// Local estimates are a subset of unconfirmed spend. They never
+			// increase confirmed cost or rewrite what the customer paid.
+			amount.Estimated = 1
+		}
+		if currency == "USD" {
+			cost, quote, err = DeepSeekOfficialLogCost(log, currency)
+		}
+		if err == nil {
+			amount.native.Amount, amount.native.Unknown = cost, 0
+			if quote.Tier == "rejected" {
+				amount.native.Free = 1
+			}
+		} else {
+			amount.native.Estimated = amount.Estimated
 		}
 	}
 	return identity, amount, metadata.Root.Node
@@ -248,6 +279,50 @@ func RefreshChannelKeyDashboardHour(ctx context.Context, channelID int, hour int
 		channelKeyDashboardCache.Unlock()
 	}
 	return refreshChannelKeyDashboardHour(ctx, key)
+}
+
+func (work *channelKeyDashboardHour) readBalanceRounds(ctx context.Context, key channelKeyDashboardKey, balanceChannel *model.Channel) error {
+	work.sharedAccounts = balanceChannel.DashboardSharedAccounts(key.hour)
+	var cursor int64
+	for {
+		rows, err := model.ListChannelKeyDashboardBalances(ctx, key.main, key.channel, key.hour, key.hour+3600+120, cursor)
+		if err != nil {
+			return err
+		}
+		for i := range rows {
+			if err := common.UnmarshalJsonStr(rows[i].KeyBalancesJSON, &rows[i].KeyBalances); err != nil && rows[i].KeyBalancesJSON != "" {
+				return err
+			}
+			rows[i].KeyBalancesJSON = ""
+		}
+		if err := model.PopulateChannelBalanceHistoryIdentities(balanceChannel, rows); err != nil {
+			return err
+		}
+		work.balances = append(work.balances, rows...)
+		if len(work.balances) > 4096 {
+			return errors.New("channel balance dashboard capacity exceeded")
+		}
+		if len(rows) < 256 {
+			break
+		}
+		cursor = rows[len(rows)-1].ID
+	}
+	if balanceChannel.Type == constant.ChannelTypeDeepSeek {
+		work.spend = newBalanceSpendHour(key.hour, work.balances)
+	}
+	// Read a two-minute overlap only for the spend cuts of checks that
+	// crossed the hour. The next hour owns the observation itself.
+	work.balances = slices.DeleteFunc(work.balances, func(s model.ChannelBalanceSample) bool { return s.CheckedAt >= key.hour+3600 })
+	if len(work.balances) > 0 {
+		// Resolve the observed balance history against the same channel used
+		// above. Key positions and masked previews can change between hours.
+		history, err := balanceChannel.BalanceHistoryIdentityByKey()
+		if err != nil {
+			return err
+		}
+		work.balanceIDs = history
+	}
+	return nil
 }
 
 func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboardKey) (bool, error) {
@@ -286,6 +361,9 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 			return false, err
 		}
 		work = &channelKeyDashboardHour{builtAt: time.Now(), source: source, channelType: channel.Type, labels: map[string]string{}, amounts: map[string]channelKeyDashboardAmount{}, flow: map[channelKeyFlowRoute]channelKeyFlowAmount{}, detailed: detailed}
+		if err := work.readBalanceRounds(ctx, key, &channel); err != nil {
+			return false, err
+		}
 		// Configuration belongs to this read, never to the historical
 		// usage snapshot. Disabled members keep their past consumption.
 		if channel.Type == constant.ChannelTypeDeepSeek && channel.ChannelInfo.IsMultiKey && channel.ChannelInfo.MultiKeyMode == constant.MultiKeyModeWeightedUsage {
@@ -298,6 +376,7 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 					work.targetWeights[view.KeyIdentity] = 0
 				}
 			}
+			work.appliedAt = channel.RoutingTargetAppliedAt(work.targetWeights)
 		}
 		for _, view := range views {
 			work.labels[view.KeyIdentity] = fmt.Sprintf("Key #%d · %s", view.KeyIndex+1, view.KeyPreview)
@@ -306,12 +385,28 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 			work.seconds = map[channelKeyDashboardSecond]channelKeyDashboardAmount{}
 			work.flowSeconds = map[channelKeyFlowSecond]channelKeyFlowAmount{}
 		}
-		if previous.canExtend(source, channel.Type, detailed) {
+		if previous.canExtend(source, channel.Type, detailed) && work.spend.Currency == previous.spend.Currency &&
+			(detailed || slices.Equal(work.spend.Cuts, previous.spend.Cuts)) {
 			work.builtAt = previous.builtAt
 			work.count, work.cursor.AfterID = previous.count, last
 			work.persisted = previous.persisted && previous.count == source.Count
 			work.flowInvalid = previous.flowInvalid
 			work.flowLimited = previous.flowLimited
+			work.probes = previous.probes
+			if previous.spend.ByKey == nil || work.spend.ByKey == nil {
+				work.spend.ByKey = nil
+			} else if slices.Equal(work.spend.Cuts, previous.spend.Cuts) {
+				for id, rows := range previous.spend.ByKey {
+					work.spend.ByKey[id] = slices.Clone(rows)
+				}
+			} else {
+				// An extra reading split the open hour. Re-bin its in-memory
+				// seconds without fetching any log bodies again.
+				for second, amount := range previous.seconds {
+					work.spend.record(second.at, second.key, amount)
+				}
+				work.persisted = false
+			}
 			for id, amount := range previous.amounts {
 				work.amounts[id] = amount
 			}
@@ -358,7 +453,7 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 		decode := func(start, end int) {
 			for i := start; i < end; i++ {
 				p := &decoded[i]
-				p.key, p.amount, p.node = channelKeyDashboardLog(&rows[i], work.channelType)
+				p.key, p.amount, p.node = channelKeyDashboardLog(&rows[i], work.channelType, work.spend.Currency)
 			}
 		}
 		if lanes := min(3, runtime.GOMAXPROCS(0)/4, len(rows)/80); lanes > 1 && work.channelType == constant.ChannelTypeDeepSeek {
@@ -376,10 +471,18 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 		for i, item := range decoded {
 			row := &rows[i]
 			identity, amount, node := item.key, item.amount, item.node
-			work.amounts[identity] = work.amounts[identity].add(amount)
+			probe := row.Type == model.LogTypeTestConsume
+			work.spend.record(row.CreatedAt, identity, amount)
+			if probe {
+				work.probes++
+			} else {
+				work.amounts[identity] = work.amounts[identity].add(amount)
+			}
 			if work.detailed {
-				second := channelKeyDashboardSecond{row.CreatedAt, identity}
-				work.seconds[second] = work.seconds[second].add(amount)
+				second := channelKeyDashboardSecond{row.CreatedAt, identity, probe}
+				value := work.seconds[second].add(amount)
+				value.native.add(amount.native)
+				work.seconds[second] = value
 			}
 			// Keep the actual joint route, never allocate a user's usage using
 			// the channel's marginal Key shares. Flow follows quota_data's token
@@ -447,47 +550,6 @@ func refreshChannelKeyDashboardHour(ctx context.Context, key channelKeyDashboard
 	// Never discard a completed fixed watermark solely because the shared
 	// finance projector advanced. Retaining the source revision makes the next
 	// refresh rebuild a corrected stable source, without starving busy hours.
-	// Balance observations are small and separately paginated. Keep their exact
-	// sample times, including failures; do not interpolate missing observations.
-	work.balances = nil
-	var balanceChannel model.Channel
-	if err := key.main.WithContext(ctx).First(&balanceChannel, key.channel).Error; err != nil {
-		return false, err
-	}
-	work.sharedAccounts = balanceChannel.DashboardSharedAccounts(key.hour)
-	var cursor int64
-	for {
-		rows, err := model.ListChannelKeyDashboardBalances(ctx, key.main, key.channel, key.hour, key.hour+3600, cursor)
-		if err != nil {
-			return false, err
-		}
-		for i := range rows {
-			if err := common.UnmarshalJsonStr(rows[i].KeyBalancesJSON, &rows[i].KeyBalances); err != nil && rows[i].KeyBalancesJSON != "" {
-				return false, err
-			}
-			rows[i].KeyBalancesJSON = ""
-		}
-		if err := model.PopulateChannelBalanceHistoryIdentities(&balanceChannel, rows); err != nil {
-			return false, err
-		}
-		work.balances = append(work.balances, rows...)
-		if len(work.balances) > 4096 {
-			return false, errors.New("channel balance dashboard capacity exceeded")
-		}
-		if len(rows) < 256 {
-			break
-		}
-		cursor = rows[len(rows)-1].ID
-	}
-	if len(work.balances) > 0 {
-		// Resolve the observed balance history against the same channel used
-		// above. Key positions and masked previews can change between hours.
-		history, err := balanceChannel.BalanceHistoryIdentityByKey()
-		if err != nil {
-			return false, err
-		}
-		work.balanceIDs = history
-	}
 	if !work.persisted {
 		work.persisted = storeChannelKeyHour(ctx, key, work)
 	}
@@ -822,6 +884,10 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 		ordered = append(ordered, hour)
 	}
 	slices.Sort(ordered)
+	var history map[string][][2]float64
+	if target.Instant && target.Metric == "channel_key_official_cost" && len(ordered) > 0 {
+		history = routingTargetHistory(hours, ordered, from, to)
+	}
 	for _, hour := range ordered {
 		data := hours[hour]
 		for key, label := range data.labels {
@@ -832,7 +898,7 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 		if hour < from || hour+3600 > to {
 			amounts = map[string]channelKeyDashboardAmount{}
 			for second, amount := range data.seconds {
-				if second.at >= from && second.at < to {
+				if !second.probe && second.at >= from && second.at < to {
 					amounts[second.key] = amounts[second.key].add(amount)
 				}
 			}
@@ -879,6 +945,7 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 			if weight, ok := latest.targetWeights[id]; ok && target.Metric == "channel_key_official_cost" {
 				item.Labels["target_weight"] = strconv.Itoa(weight)
 			}
+			item.TargetHistory = history[id]
 			if group := latest.sharedAccounts[id]; group != "" && latest.labels[id] != "" {
 				item.Labels["shared_account"] = group
 			}
@@ -896,6 +963,10 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 			point := model.DashboardPoint{Ts: at * 1000}
 			if target.Instant {
 				point.Ts = query.From
+			}
+			if target.Metric == "channel_key_official_cost" {
+				point.EstimatedCount = amount.Estimated
+				point.ConfirmedFreeCount = amount.ConfirmedFree
 			}
 			if unknown == 0 {
 				point.Value = &value
@@ -916,6 +987,86 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 	return series
 }
 
+// Only record targets actually observed with a complete denominator. Keep the
+// first and last observations in each bin for long ranges, never backfill.
+func routingTargetHistory(hours map[int64]*channelKeyDashboardHour, ordered []int64, from, to int64) map[string][][2]float64 {
+	latest := hours[ordered[len(ordered)-1]]
+	if latest.channelType != constant.ChannelTypeDeepSeek || len(latest.targetWeights) == 0 {
+		return nil
+	}
+	type snapshot struct {
+		at     int64
+		shares map[string]float64
+	}
+	var recorded []snapshot
+	seen := map[int64]bool{}
+	for _, hour := range ordered {
+		data := hours[hour]
+		for _, sample := range data.balances {
+			if sample.CheckedAt < from || len(sample.KeyBalances) == 0 {
+				continue
+			}
+			appliedAt := sample.KeyBalances[0].TargetAppliedAt
+			if sample.CheckedAt >= to && (appliedAt < from || appliedAt >= to) {
+				continue
+			}
+			weights := make(map[string]int, len(sample.KeyBalances))
+			total := 0
+			for _, key := range sample.KeyBalances {
+				if key.TargetWeight == nil || key.TargetAppliedAt != appliedAt || key.HistoryIdentity == "" || *key.TargetWeight < 0 || *key.TargetWeight > 1000 {
+					break
+				}
+				weights[key.HistoryIdentity] = *key.TargetWeight
+				total += *key.TargetWeight
+			}
+			if total <= 0 || len(weights) != len(sample.KeyBalances) {
+				continue
+			}
+			shares := make(map[string]float64, len(weights))
+			for id, history := range data.balanceIDs {
+				if weight, ok := weights[history]; ok {
+					shares[id] = float64(weight) * 100 / float64(total)
+				}
+			}
+			// Keep the transition at its original application time even after
+			// the next check. Carry neither old targets nor balances into gaps.
+			if appliedAt > 0 && appliedAt >= from && appliedAt < to && appliedAt <= sample.CheckedAt && !seen[appliedAt] {
+				recorded = append(recorded, snapshot{appliedAt, shares})
+				seen[appliedAt] = true
+			}
+			if sample.CheckedAt < to {
+				recorded = append(recorded, snapshot{sample.CheckedAt, shares})
+			}
+		}
+	}
+	if at := latest.appliedAt; at > 0 && at >= from && at < to && !seen[at] {
+		total := 0
+		for _, weight := range latest.targetWeights {
+			total += weight
+		}
+		if total > 0 {
+			shares := make(map[string]float64, len(latest.targetWeights))
+			for id, n := range latest.targetWeights {
+				shares[id] = float64(n) * 100 / float64(total)
+			}
+			recorded = append(recorded, snapshot{at, shares})
+		}
+	}
+	slices.SortStableFunc(recorded, func(a, b snapshot) int { return cmp.Compare(a.at, b.at) })
+	result := make(map[string][][2]float64)
+	maxPoints := max(2, 16000/len(latest.targetWeights))
+	stride := max(1, (len(recorded)*2+maxPoints-1)/maxPoints)
+	for i, row := range recorded {
+		if i+1 < len(recorded) && (row.at == recorded[i+1].at || i%stride != 0 && (i+1)%stride != 0) {
+			continue
+		}
+		for id, share := range row.shares {
+			result[id] = append(result[id], [2]float64{float64(row.at * 1000), share})
+		}
+	}
+	return result
+}
+
 // Missing historical members must never assign a shared account's entire
 // decrease to just its surviving keys. Use only the Key series' opaque IDs.
 func dashboardAccountMembers(histories []string, keyByHistory map[string]string) string {
@@ -934,13 +1085,13 @@ func channelKeyDashboardBalances(query model.DashboardQuery, target model.Dashbo
 	coverage.Source, coverage.Reason = "channel_history", "channel_balance_shared_inference"
 	var samples []model.ChannelBalanceSample
 	keyByHistory := make(map[string]string)
-	for _, data := range hours {
+	latestHour := int64(0)
+	for hour, data := range hours {
+		latestHour = max(latestHour, hour)
 		samples = append(samples, data.balances...)
-		if target.Instant {
-			for key, history := range data.balanceIDs {
-				if data.labels[key] != "" {
-					keyByHistory[history] = key
-				}
+		for key, history := range data.balanceIDs {
+			if data.labels[key] != "" {
+				keyByHistory[history] = key
 			}
 		}
 	}
@@ -959,6 +1110,15 @@ func channelKeyDashboardBalances(query model.DashboardQuery, target model.Dashbo
 		}
 		return 0
 	})
+	if latest := hours[latestHour]; latest != nil && latest.channelType == constant.ChannelTypeDeepSeek {
+		known := map[string]string{}
+		for history, id := range keyByHistory {
+			if group := latest.sharedAccounts[id]; group != "" {
+				known[history] = group
+			}
+		}
+		alignSharedBalances(samples, known)
+	}
 	type observation struct {
 		balance      decimal.Decimal
 		currency     string
@@ -969,6 +1129,9 @@ func channelKeyDashboardBalances(query model.DashboardQuery, target model.Dashbo
 	values := map[string]map[int64]float64{}
 	labels := map[string]string{}
 	members := map[string]string{}
+	external := map[string]float64{}
+	unpriced := map[string]bool{}
+	upperBound := map[string]bool{}
 	from, to, step := (query.From+999)/1000, (query.To+999)/1000, max(int64(1), coverage.EffectiveIntervalMS/1000)
 	coverage.ObservedFrom, coverage.ObservedUntil = 0, 0
 	for _, sample := range samples {
@@ -977,11 +1140,11 @@ func channelKeyDashboardBalances(query model.DashboardQuery, target model.Dashbo
 		}
 		previousConfiguration = sample.ConfigurationHash
 		type interval struct {
-			decrease  decimal.Decimal
-			ids       []string
-			numbers   []int
-			at, start int64
-			currency  string
+			decrease             decimal.Decimal
+			ids                  []string
+			numbers              []int
+			at, start, costStart int64
+			currency             string
 		}
 		intervals := map[string]*interval{}
 		current := map[string]observation{}
@@ -1021,14 +1184,16 @@ func channelKeyDashboardBalances(query model.DashboardQuery, target model.Dashbo
 				intervals[group] = entry
 			}
 			entry.start, entry.at = min(entry.start, before.at), max(entry.at, now.at)
+			entry.costStart = max(entry.costStart, before.at)
 			entry.ids = append(entry.ids, id)
 			entry.numbers = append(entry.numbers, reading.Index+1)
 		}
 		previous = current // failures, removed keys and missing readings break continuity
 		for _, entry := range intervals {
 			decrease := entry.decrease
+			rate := 1.0
 			if entry.currency == "USD" {
-				rate := operation_setting.USDExchangeRate
+				rate = operation_setting.USDExchangeRate
 				if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
 					continue
 				}
@@ -1060,6 +1225,18 @@ func channelKeyDashboardBalances(query model.DashboardQuery, target model.Dashbo
 			bucket := max(from, entry.at-entry.at%step)
 			if target.Instant {
 				bucket = from
+				// Subtract only usage in the exact accepted intervals, including
+				// probes. A top-up, gap or partial trailing minute cannot distort
+				// the estimate by subtracting a whole calendar day's cost.
+				ids := strings.Split(members[id], ",")
+				spend, ok := accountSpend(hours, ids, entry.currency, entry.costStart, entry.at)
+				unknown, complete := accountSpend(hours, []string{"unknown"}, entry.currency, entry.costStart, entry.at)
+				if !ok || !complete || unknown.Requests > 0 {
+					unpriced[id] = true
+				} else {
+					external[id] += amount - spend.Amount.InexactFloat64()*rate
+					upperBound[id] = upperBound[id] || spend.Unknown > 0
+				}
 			}
 			values[id][bucket] += amount
 		}
@@ -1092,6 +1269,11 @@ func channelKeyDashboardBalances(query model.DashboardQuery, target model.Dashbo
 			}
 			if value, exists := values[id][at]; exists {
 				point.Value = &value
+				if target.Instant && !unpriced[id] && external[id] >= 0 {
+					cost := external[id]
+					point.ExternalUsage = &cost
+					point.ExternalUpperBound = upperBound[id]
+				}
 			}
 			item.Points = append(item.Points, point)
 			if target.Instant {

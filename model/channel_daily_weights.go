@@ -11,27 +11,33 @@ import (
 	"gorm.io/gorm"
 )
 
+const RollingBalanceSource = "rolling_1h_6h_24h"
+
 type ChannelDailyBalanceWeighting struct {
 	Enabled bool `json:"enabled"`
 }
 
 type ChannelDailyAccountUsage struct {
-	Account                 string   `json:"account"`
-	KeyIdentities           []string `json:"key_identities"`
-	Currency                string   `json:"currency"`
-	StartBalance            string   `json:"start_balance"`
-	EndBalance              string   `json:"end_balance"`
-	GatewayUsage            string   `json:"gateway_usage"`
-	ExternalUsage           string   `json:"external_usage"`
-	Requests                int64    `json:"requests"`
-	EstimatedRequests       int64    `json:"estimated_requests,omitempty"`
-	UnconfirmedRequests     int64    `json:"unconfirmed_requests,omitempty"`
-	ExternalUsageUpperBound bool     `json:"external_usage_upper_bound,omitempty"`
-	PriceVersions           []string `json:"price_versions"`
-	Status                  string   `json:"status"`
-	StartedAt               int64    `json:"started_at"`
-	EndedAt                 int64    `json:"ended_at"`
-	Evidence                string   `json:"evidence,omitempty"`
+	Account               string   `json:"account"`
+	KeyIdentities         []string `json:"key_identities"`
+	Currency              string   `json:"currency"`
+	StartBalance          string   `json:"start_balance"`
+	EndBalance            string   `json:"end_balance"`
+	GatewayUsage          string   `json:"gateway_usage"`
+	ExternalUsage         string   `json:"external_usage"`
+	Requests              int64    `json:"requests"`
+	EstimatedRequests     int64    `json:"estimated_requests,omitempty"`
+	ConfirmedFreeRequests int64    `json:"confirmed_free_requests,omitempty"`
+	// Percentages follow the result's ordered rolling windows.
+	WindowShares            []float64 `json:"window_shares,omitempty"`
+	TargetShare             *float64  `json:"target_share,omitempty"`
+	UnconfirmedRequests     int64     `json:"unconfirmed_requests,omitempty"`
+	ExternalUsageUpperBound bool      `json:"external_usage_upper_bound,omitempty"`
+	PriceVersions           []string  `json:"price_versions"`
+	Status                  string    `json:"status"`
+	StartedAt               int64     `json:"started_at"`
+	EndedAt                 int64     `json:"ended_at"`
+	Evidence                string    `json:"evidence,omitempty"`
 }
 
 func ListDailyBalanceWeightChannels(ctx context.Context) ([]*Channel, error) {
@@ -63,9 +69,17 @@ type ChannelDailyWeightResult struct {
 	AppliedSource            string                     `json:"applied_source,omitempty"`
 	AppliedStartedAt         int64                      `json:"applied_started_at,omitempty"`
 	AppliedEndedAt           int64                      `json:"applied_ended_at,omitempty"`
+	AppliedAt                int64                      `json:"applied_at,omitempty"`
+	Windows                  []ChannelWeightWindow      `json:"windows,omitempty"`
 	Accounts                 []ChannelDailyAccountUsage `json:"accounts,omitempty"`
 	Weights                  map[string]int             `json:"weights,omitempty"`
 	BalanceConfigurationHash string                     `json:"balance_configuration_hash,omitempty"`
+}
+
+type ChannelWeightWindow struct {
+	Hours     int     `json:"hours"`
+	StartedAt int64   `json:"started_at"`
+	Weight    float64 `json:"weight"`
 }
 
 // PendingUsage distinguishes a provisional allocation from a settled day.
@@ -127,6 +141,28 @@ func (channel *Channel) EffectiveRoutingWeightForKey(key string) int {
 	return channel.RoutingWeightForKey(key)
 }
 
+// RoutingTargetAppliedAt refuses to date a manual status edit back to an
+// earlier weight update. Disabled Keys have no assigned rolling weight.
+func (channel *Channel) RoutingTargetAppliedAt(weights map[string]int) int64 {
+	applied := channel.ChannelInfo.DailyBalanceWeights
+	if applied == nil || applied.AppliedSource != RollingBalanceSource || applied.AppliedAt <= 0 {
+		return 0
+	}
+	active := 0
+	for id, weight := range weights {
+		if applied.Weights[id] != weight {
+			return 0
+		}
+		if weight > 0 {
+			active++
+		}
+	}
+	if active != len(applied.Weights) {
+		return 0
+	}
+	return applied.AppliedAt
+}
+
 // SaveChannelDailyWeights rejects a result computed across an administrator edit.
 func SaveChannelDailyWeights(ctx context.Context, source *Channel, result *ChannelDailyWeightResult) error {
 	if source == nil || result == nil || common.IsSatellite() {
@@ -170,6 +206,16 @@ func SaveChannelDailyWeights(ctx context.Context, source *Channel, result *Chann
 			if result.Status != "ready" && previous.BalanceConfigurationHash == currentConfiguration {
 				result.Weights, result.AppliedDay = maps.Clone(previous.Weights), previous.AppliedDay
 				result.AppliedSource, result.AppliedStartedAt, result.AppliedEndedAt = previous.AppliedSource, previous.AppliedStartedAt, previous.AppliedEndedAt
+				result.AppliedAt = previous.AppliedAt
+				if previous.AppliedSource == RollingBalanceSource && result.Source == RollingBalanceSource {
+					result.Accounts, result.Windows = previous.Accounts, previous.Windows
+					result.StartedAt, result.EndedAt = previous.AppliedStartedAt, previous.AppliedEndedAt
+				}
+			}
+			if result.Status == "ready" && result.Source == RollingBalanceSource &&
+				(previous.AppliedSource == RollingBalanceSource && previous.AppliedEndedAt >= result.EndedAt ||
+					source.ChannelInfo.DailyBalanceWeights == nil || previous.CheckedAt != source.ChannelInfo.DailyBalanceWeights.CheckedAt) {
+				return errors.New("rolling weights changed during calculation")
 			}
 			comparable := *previous
 			comparable.CheckedAt = result.CheckedAt

@@ -736,25 +736,38 @@ describe("retained Grafana runRequest", () => {
           refId: "C",
           metric: official,
           labels: { ...third, target_weight: "200" },
+          target_history: [
+            [1000, 16],
+            [2000, 15],
+            [3000, 20],
+          ],
           points: [{ ts: 0, value: null, unconfirmed_count: 1 }],
         },
         {
           refId: "C",
           metric: official,
           labels: { ...second, target_weight: "700" },
+          target_history: [
+            [1000, 72],
+            [3000, 70],
+          ],
           points: [{ ts: 0, value: 1.87654 }],
         },
         {
           refId: "C",
           metric: official,
           labels: { ...first, target_weight: "100" },
+          target_history: [
+            [1000, 12],
+            [3000, 10],
+          ],
           points: [{ ts: 0, value: null, partial_value: 0.12346, unconfirmed_count: 2 }],
         },
         {
           refId: "B",
           metric: balance,
           labels: { ...labels, account: "Key #2", account_identity: "solo", account_keys: "b" },
-          points: [{ ts: 0, value: 2 }],
+          points: [{ ts: 0, value: 2, external_usage: 1 }],
         },
         {
           refId: "B",
@@ -765,7 +778,7 @@ describe("retained Grafana runRequest", () => {
             account_identity: "pair",
             account_keys: "c,a",
           },
-          points: [{ ts: 0, value: 6 }],
+          points: [{ ts: 0, value: 6, external_usage: 4, external_upper_bound: true }],
         },
         { refId: "T", metric: tokens, labels: elsewhere, points: [{ ts: 0, value: 500 }] },
         {
@@ -800,8 +813,8 @@ describe("retained Grafana runRequest", () => {
       expect(field("Balance decrease").values).toEqual([8, 6, 2, 5, null, 5]);
       expect(field("Balance share").values).toEqual([100, 75, 25, 100, null, 100]);
       expect(field("Note").values.slice(0, 2)).toEqual([
-        i18n.t("Unconfirmed: {{requests}}", { requests: 3 }),
-        i18n.t("Unconfirmed: {{requests}}", { requests: 3 }),
+        "Unconfirmed: 3 · External usage is an upper bound",
+        "Unconfirmed: 3 · External usage is an upper bound",
       ]);
       expect(field("Note").values[2]).toBe("");
       // The pair has a 30% target. Its interval share is 6.173% of
@@ -809,18 +822,27 @@ describe("retained Grafana runRequest", () => {
       const comparison = table.meta?.custom?.routingComparison;
       expect(comparison).toHaveLength(1);
       expect(comparison[0].unconfirmed).toBe(3);
+      expect(comparison[0].upperBound).toBe(true);
+      expect(field("Estimated external usage").values).toEqual([5, 4, 1, null, null, null]);
+      expect(field("Estimated external share").values).toEqual([100, 80, 20, null, null, null]);
       expect(comparison[0].items).toHaveLength(2);
       expect(comparison[0].items).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
             name: "Key #1,3",
             target: 30,
+            external: 80,
+            history: [
+              [1000, 28],
+              [3000, 30],
+            ],
             actual: expect.closeTo(6.173, 3),
             delta: expect.closeTo(-23.827, 3),
           }),
           expect.objectContaining({
             name: "Key #2",
             target: 70,
+            external: 20,
             actual: expect.closeTo(93.827, 3),
             delta: expect.closeTo(23.827, 3),
           }),

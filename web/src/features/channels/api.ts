@@ -949,7 +949,7 @@ export async function getChannelMonitoring(
 ): Promise<ChannelMonitoring> {
   const response = await api.get<{ success: boolean; data: ChannelMonitoring }>(
     `/api/channel/monitoring/${id}`,
-    { params: { hours, progressive: true } }
+    { params: { hours, progressive: true, compact_balances: true } }
   )
   return response.data.data
 }

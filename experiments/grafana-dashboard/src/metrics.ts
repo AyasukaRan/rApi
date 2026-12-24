@@ -5,12 +5,17 @@ export interface MetricPoint {
   value: number | null;
   partial_value?: number;
   unconfirmed_count?: number;
+  confirmed_free_count?: number;
+  estimated_count?: number;
+  external_usage?: number;
+  external_upper_bound?: boolean;
 }
 export interface MetricSeries {
   refId: string;
   metric: MetricName;
   labels: Record<string, string>;
   points: MetricPoint[];
+  target_history?: Array<[number, number]>;
 }
 export interface MetricCoverage {
   refId: string;
@@ -146,6 +151,31 @@ function parseSeries(value: unknown, removed = false): MetricSeries {
   const points = removed ? [] : value.points;
   if (!Array.isArray(points) || points.length > 10000) throw new Error("Invalid metric points");
   const unique = new Map<number, MetricPoint>();
+  let history: MetricSeries["target_history"];
+  if (value.target_history !== undefined) {
+    if (
+      value.metric !== "channel_key_official_cost" ||
+      !Array.isArray(value.target_history) ||
+      value.target_history.length > 10000
+    )
+      throw new Error("Invalid target history");
+    history = [];
+    let last = -1;
+    for (const row of value.target_history) {
+      if (
+        !Array.isArray(row) ||
+        row.length !== 2 ||
+        !Number.isSafeInteger(row[0]) ||
+        row[0] <= last ||
+        !Number.isFinite(row[1]) ||
+        row[1] < 0 ||
+        row[1] > 100
+      )
+        throw new Error("Invalid target history");
+      history.push([row[0], row[1]]);
+      last = row[0];
+    }
+  }
   for (const point of points) {
     if (
       !isRecord(point) ||
@@ -167,6 +197,23 @@ function parseSeries(value: unknown, removed = false): MetricSeries {
           point.partial_value < 0))
     )
       throw new Error("Invalid metric point");
+    if (
+      (point.estimated_count !== undefined &&
+        (!Number.isSafeInteger(point.estimated_count) ||
+          Number(point.estimated_count) < 1 ||
+          Number(point.estimated_count) > Number(point.unconfirmed_count ?? 0))) ||
+      (point.confirmed_free_count !== undefined &&
+        (!Number.isSafeInteger(point.confirmed_free_count) ||
+          Number(point.confirmed_free_count) < 1)) ||
+      (point.external_usage !== undefined &&
+        (value.metric !== "channel_account_balance_decrease" ||
+          point.value === null ||
+          !Number.isFinite(point.external_usage) ||
+          Number(point.external_usage) < 0)) ||
+      (point.external_upper_bound !== undefined &&
+        (typeof point.external_upper_bound !== "boolean" || point.external_usage === undefined))
+    )
+      throw new Error("Invalid metric point");
     unique.set(Number(point.ts), {
       ts: Number(point.ts),
       value: point.value as number | null,
@@ -176,12 +223,23 @@ function parseSeries(value: unknown, removed = false): MetricSeries {
       ...(point.unconfirmed_count !== undefined
         ? { unconfirmed_count: point.unconfirmed_count as number }
         : {}),
+      ...(point.estimated_count !== undefined
+        ? { estimated_count: Number(point.estimated_count) }
+        : {}),
+      ...(point.confirmed_free_count !== undefined
+        ? { confirmed_free_count: Number(point.confirmed_free_count) }
+        : {}),
+      ...(point.external_usage !== undefined
+        ? { external_usage: Number(point.external_usage) }
+        : {}),
+      ...(point.external_upper_bound === true ? { external_upper_bound: true } : {}),
     });
   }
   return {
     refId: value.refId,
     metric: value.metric as MetricName,
     labels: value.labels as Record<string, string>,
+    ...(history ? { target_history: history } : {}),
     points: [...unique.values()].sort((a, b) => a.ts - b.ts),
   };
 }
@@ -354,6 +412,13 @@ export function mergeMetricBatch(
     coverage: incoming.coverage,
     series: [...series.values()].map((entry) => ({
       ...entry,
+      ...(entry.target_history
+        ? {
+            target_history: entry.target_history.filter(
+              ([ts]) => ts >= incoming.from && ts < incoming.to,
+            ),
+          }
+        : {}),
       points: entry.points.filter((point) => point.ts >= incoming.from && point.ts < incoming.to),
     })),
   };

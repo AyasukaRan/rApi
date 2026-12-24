@@ -21,6 +21,7 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(channelTestHandler{})
 	service.RegisterSystemTaskHandler(channelBalanceHandler{})
 	service.RegisterSystemTaskHandler(channelDailyBalanceBoundaryHandler{})
+	service.RegisterSystemTaskHandler(channelRollingBalanceHandler{})
 	service.RegisterSystemTaskHandler(channelDailyWeightReconcileHandler{})
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})

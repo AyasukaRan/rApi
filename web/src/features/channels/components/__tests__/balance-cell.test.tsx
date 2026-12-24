@@ -856,6 +856,42 @@ test('key usage distinguishes zero and unknown costs, changes metric and keeps r
   expect(within(dailyTable).getByText(/¥40$/)).toBeVisible()
   expect(screen.getByText('Daily weights updated')).toBeVisible()
   rerender(
+    <ChannelDailyWeightSummary
+      data={{
+        ...data,
+        daily_balance_weighting: { enabled: true },
+        daily_balance_weights: {
+          ...daily,
+          source: 'rolling_1h_6h_24h',
+          applied_source: 'rolling_1h_6h_24h',
+          applied_at: 86680,
+          windows: [
+            { hours: 1, started_at: 82900, weight: 0.5 },
+            { hours: 6, started_at: 64900, weight: 0.3 },
+            { hours: 24, started_at: 100, weight: 0.2 },
+          ],
+          accounts: [
+            {
+              ...daily.accounts[0],
+              target_share: 27.3,
+              window_shares: [38, 31, 22],
+              estimated_requests: 2,
+              unconfirmed_requests: 3,
+              confirmed_free_requests: 6,
+            },
+          ],
+        },
+      }}
+    />
+  )
+  const rolling = screen.getByRole('table', { name: 'Rolling key weights' })
+  expect(within(rolling).getByText('27.3%')).toBeVisible()
+  expect(within(rolling).getByText('38%')).toBeVisible()
+  expect(within(rolling).getByText('22%')).toBeVisible()
+  expect(
+    within(rolling).getByText('Estimated 2 · Unknown 1 · No charge 6')
+  ).toBeVisible()
+  rerender(
     <ChannelKeyUsageMonitoring
       data={{
         ...data,
@@ -917,7 +953,9 @@ test('key usage distinguishes zero and unknown costs, changes metric and keeps r
     />
   )
   expect(
-    screen.getByText('Waiting for midnight balance snapshots')
+    screen.getByText(
+      'Waiting for complete balance samples. Previous weights retained.'
+    )
   ).toBeVisible()
 })
 
@@ -1113,6 +1151,36 @@ test('the first monitor response can show balances without inventing zero usage'
     screen.queryByText('No key usage recorded yet')
   ).not.toBeInTheDocument()
   expect(screen.queryByText('Request attempts')).not.toBeInTheDocument()
+})
+
+test('a long balance interval pages its newest readings without losing the oldest one', async () => {
+  const user = userEvent.setup()
+  const history = Array.from({ length: 11 }, (_, i) => ({
+    ...complete,
+    id: i + 1,
+    channel_id: 1,
+    checked_at: 10000 + 300 * i,
+    used_quota: 0,
+    key_balances: [{ index: 0, balance: 1234 - i }],
+  }))
+  render(
+    <ChannelMonitoringContent
+      multiKey
+      data={{
+        used_quota: 0,
+        balance: complete,
+        balance_history: history,
+        balance_currency: 'CNY',
+      }}
+    />
+  )
+  const region = within(screen.getByRole('region', { name: 'Balance history' }))
+  expect(region.getAllByRole('row')).toHaveLength(11)
+  expect(region.getByText('CN¥1,224')).toBeVisible()
+  expect(region.queryByText('CN¥1,234')).not.toBeInTheDocument()
+  await user.click(region.getByRole('button', { name: 'Go to next page' }))
+  expect(region.getAllByRole('row')).toHaveLength(2)
+  expect(region.getByText('CN¥1,234')).toBeVisible()
 })
 
 test('24h monitoring uses older balance readings for daily averages without expanding the chart period', async () => {

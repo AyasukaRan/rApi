@@ -48,6 +48,10 @@ func TestDashboardDataDeltaUnconfirmedAmounts(t *testing.T) {
 	}{
 		{"confirmed subtotal increases", model.DashboardPoint{PartialValue: &one, UnconfirmedCount: 1}, model.DashboardPoint{PartialValue: &two, UnconfirmedCount: 1}, true},
 		{"unconfirmed count increases", model.DashboardPoint{PartialValue: &one, UnconfirmedCount: 1}, model.DashboardPoint{PartialValue: &one, UnconfirmedCount: 2}, true},
+		{"local estimate identified", model.DashboardPoint{UnconfirmedCount: 1}, model.DashboardPoint{UnconfirmedCount: 1, EstimatedCount: 1}, true},
+		{"free call confirmed", model.DashboardPoint{Value: &zero}, model.DashboardPoint{Value: &zero, ConfirmedFreeCount: 1}, true},
+		{"external estimate corrected", model.DashboardPoint{ExternalUsage: &one}, model.DashboardPoint{ExternalUsage: &two}, true},
+		{"external estimate unchanged", model.DashboardPoint{ExternalUsage: &one}, model.DashboardPoint{ExternalUsage: &sameOne}, false},
 		{"known zero arrives", model.DashboardPoint{UnconfirmedCount: 1}, model.DashboardPoint{PartialValue: &zero, UnconfirmedCount: 1}, true},
 		{"usage becomes fully confirmed", model.DashboardPoint{PartialValue: &one, UnconfirmedCount: 1}, model.DashboardPoint{Value: &two}, true},
 		{"confirmed evidence removed", model.DashboardPoint{PartialValue: &one, UnconfirmedCount: 1}, model.DashboardPoint{UnconfirmedCount: 1}, true},

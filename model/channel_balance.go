@@ -18,13 +18,17 @@ import (
 // ChannelKeyBalance identifies an account by its position and an opaque HMAC. Never store
 // credentials, upstream response bodies, or upstream errors in monitoring data.
 type ChannelKeyBalance struct {
-	Index            int      `json:"index"`
-	HistoryIdentity  string   `json:"history_identity,omitempty"`
-	Balance          *float64 `json:"balance"`
-	RawBalance       string   `json:"raw_balance,omitempty"`
-	RawCurrency      string   `json:"raw_currency,omitempty"`
-	ObservedAt       int64    `json:"observed_at,omitempty"`
-	BoundaryAt       int64    `json:"boundary_at,omitempty"`
+	Index           int      `json:"index"`
+	HistoryIdentity string   `json:"history_identity,omitempty"`
+	Balance         *float64 `json:"balance"`
+	RawBalance      string   `json:"raw_balance,omitempty"`
+	RawCurrency     string   `json:"raw_currency,omitempty"`
+	ObservedAt      int64    `json:"observed_at,omitempty"`
+	BoundaryAt      int64    `json:"boundary_at,omitempty"`
+	// Snapshot the effective weight at this check. A missing weight predates
+	// history recording, whereas zero explicitly marks a disabled Key.
+	TargetWeight     *int     `json:"target_weight,omitempty"`
+	TargetAppliedAt  int64    `json:"target_applied_at,omitempty"`
 	Error            string   `json:"error,omitempty"`
 	LastKnownBalance *float64 `json:"last_known_balance,omitempty"`
 }
@@ -177,6 +181,11 @@ func channelBalanceConfigurationHash(channel *Channel) (string, error) {
 		return "", err
 	}
 	return common.GenerateHMAC(string(encoded)), nil
+}
+
+func (channel *Channel) MatchesBalanceConfiguration(hash string) bool {
+	active, err := channelBalanceConfigurationHash(channel)
+	return err == nil && active != "" && active == hash
 }
 
 func channelBalanceConfiguration(channel *Channel) ([]byte, error) {
@@ -408,8 +417,37 @@ func RecordChannelBalanceSampleWithDetail(channel *Channel, sample *ChannelBalan
 				}
 			}
 		}
+		var weights map[int]int
+		var appliedAt int64
+		if config := current.ChannelInfo.DailyBalanceWeighting; config != nil && config.Enabled &&
+			current.Type == constant.ChannelTypeDeepSeek && current.ChannelInfo.IsMultiKey &&
+			current.ChannelInfo.MultiKeyMode == constant.MultiKeyModeWeightedUsage {
+			keys := current.GetKeys()
+			weights = make(map[int]int, len(keys))
+			for _, i := range current.OrderedKeyIndices() {
+				weight := current.EffectiveRoutingWeightForKey(keys[i])
+				if status, ok := current.ChannelInfo.MultiKeyStatusList[i]; ok && status != common.ChannelStatusEnabled {
+					weight = 0
+				}
+				weights[i] = weight
+			}
+			currentTargets := make(map[string]int, len(weights))
+			for i, weight := range weights {
+				currentTargets[current.KeyIdentity(keys[i])] = weight
+			}
+			appliedAt = current.RoutingTargetAppliedAt(currentTargets)
+			if appliedAt > sample.CheckedAt {
+				appliedAt = 0
+			}
+		}
 		for index := range sample.KeyBalances {
 			key := &sample.KeyBalances[index]
+			key.TargetWeight = nil
+			key.TargetAppliedAt = 0
+			if weight, recorded := weights[key.Index]; recorded {
+				key.TargetWeight = &weight
+				key.TargetAppliedAt = appliedAt
+			}
 			known := previousBalances[key.Index]
 			if key.Balance != nil && key.Error == "" {
 				known = key.Balance

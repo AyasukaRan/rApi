@@ -137,7 +137,7 @@ export function ChannelKeyBalanceHistory(props: {
             dataKey='balance'
             stroke='var(--color-balance)'
             strokeWidth={2}
-            dot={{ r: 3 }}
+            dot={points.length > 160 ? false : { r: 3 }}
             connectNulls={false}
             isAnimationActive={false}
           />

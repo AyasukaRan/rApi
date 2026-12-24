@@ -218,7 +218,26 @@ func deepSeekOfficialLogCost(log *model.Log, currency string, historical bool) (
 		other.MeteredEstimated || len(other.Metered) > 0 || other.Audio {
 		return decimal.Zero, quote, errors.New("DeepSeek official usage is estimated or has unsupported metering")
 	}
+	directEndpoint := other.Path == "/v1/tools/search" || other.Path == "/v1/tools/fetch"
+	directTool := !log.IsStream && log.PromptTokens == 0 && log.CompletionTokens == 0 &&
+		(other.InputTotal == nil || *other.InputTotal == 0) && other.Semantic == "" &&
+		!other.Mapped && (other.UpstreamModel == "" || other.UpstreamModel == log.ModelName) &&
+		(other.ResponseModel.Upstream == "" || other.ResponseModel.Upstream == log.ModelName) &&
+		len(other.Tools) == 0 &&
+		((other.Path == "/v1/tools/search" && log.ModelName == constant.DeepSeekSearchModel) ||
+			(other.Path == "/v1/tools/fetch" && log.ModelName == constant.DeepSeekFetchModel))
 	if log.Type == model.LogTypeError {
+		// https://api-docs.deepseek.com/guides/search/ bills direct tools
+		// only on a 200 with results/content. Never infer this from a client
+		// status, a local timeout or a response interrupted after HTTP 200.
+		if directTool && (currency == "CNY" || currency == "USD") &&
+			other.Admin.UpstreamStatus >= 400 && other.Admin.UpstreamStatus < 600 &&
+			!other.Admin.Unconfirmed && !other.Admin.Verified && (other.Admin.Path == "" || other.Admin.Path == usageBillingPathUpstream) &&
+			(other.Cache == nil || *other.Cache == 0) && other.CacheCreation == 0 && other.CacheCreation5m == 0 &&
+			other.CacheCreation1h == 0 && other.CacheCreation12h == 0 && other.CacheWrite == 0 &&
+			other.Stream.Status == "" && other.Stream.ResponseStatus == "" {
+			return decimal.Zero, billing_setting.DeepSeekOfficialQuote{Currency: currency, Version: "deepseek-tool-rejection-v1", Tier: "rejected"}, nil
+		}
 		// Original HTTP rejection, before status remapping and generation:
 		// https://api-docs.deepseek.com/quick_start/error_codes/
 		if (currency == "CNY" || currency == "USD") && log.PromptTokens == 0 && log.CompletionTokens == 0 &&
@@ -236,18 +255,10 @@ func deepSeekOfficialLogCost(log *model.Log, currency string, historical bool) (
 	}
 	// The direct Tools handler writes consumption only for HTTP 200 with
 	// non-empty Search results or Fetch content; model-response tools are free.
-	directEndpoint := other.Path == "/v1/tools/search" || other.Path == "/v1/tools/fetch"
-	directRequest := directEndpoint && !log.IsStream && log.Type != model.LogTypeError &&
-		log.PromptTokens == 0 && log.CompletionTokens == 0 && other.Cache != nil && *other.Cache == 0 &&
-		(other.InputTotal == nil || *other.InputTotal == 0) && other.Semantic == "" &&
+	directRequest := directTool && log.Type != model.LogTypeError && other.Cache != nil && *other.Cache == 0 &&
 		other.Admin.Path == usageBillingPathUpstream && !other.Admin.Unconfirmed &&
 		(other.Admin.UpstreamStatus == 0 || other.Admin.UpstreamStatus == 200) &&
-		(other.Stream.ResponseStatus == "" || other.Stream.ResponseStatus == "completed") &&
-		!other.Mapped && (other.UpstreamModel == "" || other.UpstreamModel == log.ModelName) &&
-		(other.ResponseModel.Upstream == "" || other.ResponseModel.Upstream == log.ModelName) &&
-		len(other.Tools) == 0 &&
-		((other.Path == "/v1/tools/search" && log.ModelName == constant.DeepSeekSearchModel) ||
-			(other.Path == "/v1/tools/fetch" && log.ModelName == constant.DeepSeekFetchModel))
+		(other.Stream.ResponseStatus == "" || other.Stream.ResponseStatus == "completed")
 	if directEndpoint && !directRequest {
 		return decimal.Zero, quote, errors.New("DeepSeek direct tool usage is incomplete or inconsistent")
 	}

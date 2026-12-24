@@ -22,15 +22,30 @@ import { z } from 'zod'
 // Channel Schema & Types
 // ============================================================================
 
+const weightSource = z.enum([
+  'history_24h',
+  'calendar_day',
+  'rolling_1h_6h_24h',
+])
 const channelDailyWeightResultSchema = z.object({
   day: z.string(),
   checked_at: z.number(),
   status: z.string(),
   applied_day: z.string().optional(),
-  source: z.enum(['history_24h', 'calendar_day']).optional(),
+  source: weightSource.optional(),
   started_at: z.number().optional(),
   ended_at: z.number().optional(),
-  applied_source: z.enum(['history_24h', 'calendar_day']).optional(),
+  applied_source: weightSource.optional(),
+  applied_at: z.number().optional(),
+  windows: z
+    .array(
+      z.object({
+        hours: z.number(),
+        started_at: z.number(),
+        weight: z.number(),
+      })
+    )
+    .optional(),
   applied_started_at: z.number().optional(),
   applied_ended_at: z.number().optional(),
   accounts: z
@@ -52,6 +67,9 @@ const channelDailyWeightResultSchema = z.object({
         requests: z.number(),
         unconfirmed_requests: z.number().optional(),
         estimated_requests: z.number().optional(),
+        confirmed_free_requests: z.number().optional(),
+        window_shares: z.array(z.number()).optional(),
+        target_share: z.number().optional(),
         external_usage_upper_bound: z.boolean().optional(),
         price_versions: z.array(z.string()).nullish(),
         status: z.string(),

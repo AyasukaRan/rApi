@@ -26,13 +26,13 @@ type ChannelKeyDashboardSnapshot struct {
 var channelKeySnapshotDB atomic.Pointer[gorm.DB]
 
 // DashboardSharedAccounts supplies membership only, never a balance or cost.
-// A daily reconciliation covers its own day and the following day, until a
-// new pair of midnight observations is due. Reject edits to the balance source.
+// Accept only the period covered by the observation and the following day.
+// A pending rolling update may retain the last applied account membership.
 func (channel *Channel) DashboardSharedAccounts(hour int64) map[string]string {
 	config, day := channel.ChannelInfo.DailyBalanceWeighting, channel.ChannelInfo.DailyBalanceWeights
 	if channel.Type != constant.ChannelTypeDeepSeek || !channel.ChannelInfo.IsMultiKey ||
 		channel.ChannelInfo.MultiKeyMode != constant.MultiKeyModeWeightedUsage ||
-		config == nil || !config.Enabled || day == nil || day.Status != "ready" || day.Source != "calendar_day" ||
+		config == nil || !config.Enabled || day == nil || !(day.Status == "ready" && day.Source == "calendar_day" || day.AppliedSource == RollingBalanceSource) ||
 		day.StartedAt <= 0 || day.EndedAt <= day.StartedAt || hour < day.StartedAt/3600*3600 || hour >= day.EndedAt/3600*3600+86400 {
 		return nil
 	}
@@ -146,8 +146,8 @@ func ListChannelKeyDashboardChannels(ctx context.Context, ids []int) ([]ChannelK
 }
 
 func channelKeyDashboardLogs(db *gorm.DB, channelID int, hour int64) *gorm.DB {
-	return applyLogSourceFilter(db.Model(&Log{}).Table("?", clause.Table{Name: db.NamingStrategy.TableName("logs"), Alias: "logs"}).Where("channel_id = ? AND created_at >= ? AND created_at < ?", channelID, hour, hour+3600).
-		Where("type IN ?", []int{LogTypeConsume, LogTypeError}))
+	return db.Model(&Log{}).Table("?", clause.Table{Name: db.NamingStrategy.TableName("logs"), Alias: "logs"}).Where("channel_id = ? AND created_at >= ? AND created_at < ?", channelID, hour, hour+3600).
+		Where("type IN ?", []int{LogTypeConsume, LogTypeError, LogTypeTestConsume})
 }
 
 func ReadChannelKeyDashboardSource(ctx context.Context, db *gorm.DB, channelID int, hour int64, after int) (ChannelKeyDashboardSource, error) {
@@ -175,6 +175,24 @@ func ReadChannelKeyDashboardSource(ctx context.Context, db *gorm.DB, channelID i
 	return result, err
 }
 
+// Revalidate the cached prefix and detect late imports before applying a
+// routing target. Appends after the sampled time must not starve a busy hour.
+func ChannelKeySpendCurrent(ctx context.Context, channelID int, hour, until int64, source ChannelKeyDashboardSource) (bool, error) {
+	current, err := ReadChannelKeyDashboardSource(ctx, LOG_DB, channelID, hour, source.LastID)
+	if err != nil || current.PrefixCount != source.Count || current.PrefixVersion != source.RowVersion {
+		return false, err
+	}
+	if current.Count == source.Count {
+		return true, nil
+	}
+	if until >= hour+3600 {
+		return false, nil
+	}
+	var rows []int
+	err = channelKeyDashboardLogs(LOG_DB.WithContext(ctx), channelID, hour).Where("id > ? AND created_at < ?", source.LastID, until).Limit(1).Pluck("id", &rows).Error
+	return len(rows) == 0, err
+}
+
 // The ID lower bound is fixed for an incremental refresh. A synchronized
 // record can have a higher ID but an earlier request time than its neighbors.
 type ChannelKeyDashboardCursor struct {
@@ -185,8 +203,10 @@ type ChannelKeyDashboardCursor struct {
 
 func ListChannelKeyDashboardPage(ctx context.Context, db *gorm.DB, channelID int, hour int64, cursor ChannelKeyDashboardCursor, until int) ([]Log, error) {
 	var rows []Log
+	// Probes spend provider funds but must stay out of user traffic, flow,
+	// and dashboard usage totals. Classify legacy probes without fetching content.
 	query := channelKeyDashboardLogs(db.WithContext(ctx), channelID, hour).
-		Select("id", "channel_id", "created_at", "type", "user_id", "username", "token_id", "group", "quota", "model_name", "prompt_tokens", "completion_tokens", "is_stream", "other").
+		Select("id, channel_id, created_at, CASE WHEN ("+testLogCondition+") THEN ? ELSE logs.type END AS type, user_id, username, token_id, ?, quota, model_name, prompt_tokens, completion_tokens, is_stream, other", LogTypeTestConsume, LogTypeConsume, 0, "模型测试", "模型测试", LogTypeTestConsume, clause.Column{Name: "group"}).
 		Where("id > ? AND id <= ?", cursor.AfterID, until)
 	if cursor.ID > 0 {
 		// Give the (created_at, id) index a seek bound, including on engines

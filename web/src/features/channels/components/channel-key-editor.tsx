@@ -215,7 +215,7 @@ export function ChannelKeyEditor(props: ChannelKeyEditorProps) {
         <FieldDescription>
           {isDeepSeek && props.dailyBalanceWeightingEnabled
             ? t(
-                'Balance keys by spend at DeepSeek’s official prices. Each new daily allocation starts fresh and uses the last 15 minutes of spend to smooth spikes. Session affinity, permissions and health take priority.'
+                'Route by spend at DeepSeek’s official prices, using the last 15 minutes to smooth spikes. Session affinity, permissions and health take priority.'
               )
             : t(
                 'Balance each key’s share using tokens and upstream cost equally over a rolling 24 hours. Session affinity, key permissions and health take precedence.'
@@ -228,7 +228,7 @@ export function ChannelKeyEditor(props: ChannelKeyEditorProps) {
           <div className='space-y-2'>
             <Field orientation='horizontal'>
               <FieldLabel htmlFor={`${id}-daily-weight`}>
-                {t('Adjust key weights daily')}
+                {t('Adjust key weights automatically')}
               </FieldLabel>
               <Switch
                 id={`${id}-daily-weight`}
@@ -239,17 +239,17 @@ export function ChannelKeyEditor(props: ChannelKeyEditorProps) {
             </Field>
             <FieldDescription>
               {t(
-                'Start with recent 24h history when complete, then replace it with midnight calculations.'
+                'Check balances every 5 minutes. Estimate external usage by subtracting confirmed gateway cost from each shared balance decrease.'
               )}
             </FieldDescription>
             <FieldDescription>
               {t(
-                'Use midnight balances in Beijing time, subtract gateway usage at official prices, and prioritize accounts with higher external consumption. Keys with matching opening and closing balances are grouped automatically.'
+                'Combine external usage shares over 1h (50%), 6h (30%) and 24h (20%). Move halfway toward the result, up to 3 percentage points per update.'
               )}
             </FieldDescription>
             <FieldDescription>
               {t(
-                'Incomplete daily data keeps the previous weights. Manual weights remain the fallback.'
+                'Incomplete data keeps the last target. Manual weights apply until the first calculation.'
               )}
             </FieldDescription>
           </div>

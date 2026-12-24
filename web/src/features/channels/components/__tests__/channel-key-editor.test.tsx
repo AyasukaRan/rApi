@@ -243,18 +243,19 @@ test('weighted usage shows invalid input and honors a locked editor', async () =
   expect(weight).toBeDisabled()
 })
 
-test('saved DeepSeek keys can opt into daily weighting while retaining editable fallback weights', async () => {
+test('saved DeepSeek keys can opt into rolling weighting while retaining editable fallback weights', async () => {
   const user = userEvent.setup()
   const { rerender } = render(
     <Harness saved channelType={43} initialMode='weighted_usage' />
   )
   const toggle = screen.getByRole('switch', {
-    name: 'Adjust key weights daily',
+    name: 'Adjust key weights automatically',
   })
   expect(toggle).not.toBeChecked()
   expect(screen.getByText(/rolling 24 hours/)).toBeVisible()
   await user.click(toggle)
   expect(toggle).toBeChecked()
+  expect(screen.getByText(/50%.*30%.*20%/)).toBeVisible()
   expect(screen.queryByText(/rolling 24 hours/)).not.toBeInTheDocument()
   expect(
     screen.getByText(/DeepSeek’s official prices.*15 minutes/)
@@ -264,7 +265,7 @@ test('saved DeepSeek keys can opt into daily weighting while retaining editable 
   ).toHaveValue(1)
   expect(
     screen.getByText(
-      'Incomplete daily data keeps the previous weights. Manual weights remain the fallback.'
+      'Incomplete data keeps the last target. Manual weights apply until the first calculation.'
     )
   ).toBeVisible()
   rerender(
@@ -274,7 +275,7 @@ test('saved DeepSeek keys can opt into daily weighting while retaining editable 
   rerender(<Harness saved channelType={1} initialMode='weighted_usage' />)
   expect(screen.getByText(/rolling 24 hours/)).toBeVisible()
   expect(
-    screen.queryByRole('switch', { name: 'Adjust key weights daily' })
+    screen.queryByRole('switch', { name: 'Adjust key weights automatically' })
   ).not.toBeInTheDocument()
 })
 

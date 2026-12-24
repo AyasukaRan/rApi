@@ -21,7 +21,11 @@ import { useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { CartesianGrid, Line, LineChart, XAxis, YAxis } from 'recharts'
 
-import { StaticDataTable } from '@/components/data-table'
+import {
+  DataTablePagination,
+  StaticDataTable,
+  useDataTable,
+} from '@/components/data-table'
 import { Dialog } from '@/components/dialog'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
@@ -62,6 +66,32 @@ export function ChannelMonitoringContent(props: {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const data = props.data
+  const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: 10 })
+  const count = data.balance_history.length
+  const end = Math.max(0, count - pagination.pageIndex * pagination.pageSize)
+  // One row can contain dozens of Keys. Limit only the rendered rows,
+  // leaving the full interval available to both charts.
+  const readings = data.balance_history
+    .slice(Math.max(0, end - pagination.pageSize), end)
+    .reverse()
+  const { table } = useDataTable({
+    data: readings,
+    columns: [],
+    totalCount: count,
+    manualPagination: true,
+    pagination,
+    onPaginationChange: setPagination,
+    columnVisibilityStorageKey: false,
+    columnSizingStorageKey: false,
+    ensurePageInRange: (pageCount) => {
+      if (pagination.pageIndex >= Math.max(1, pageCount)) {
+        setPagination((previous) => ({
+          ...previous,
+          pageIndex: Math.max(0, pageCount - 1),
+        }))
+      }
+    },
+  })
   const multiplier =
     data.balance_recharge_multiplier ?? props.balanceRechargeMultiplier
   const multiKey =
@@ -239,15 +269,18 @@ export function ChannelMonitoringContent(props: {
                     dataKey='balance'
                     stroke='var(--color-balance)'
                     strokeWidth={2}
-                    dot={{ r: 3 }}
+                    dot={chartData.length > 160 ? false : { r: 3 }}
                     connectNulls={false}
                     isAnimationActive={false}
                   />
                 </LineChart>
               </ChartContainer>
             ))}
+          {count > pagination.pageSize && (
+            <DataTablePagination table={table} compact />
+          )}
           <StaticDataTable
-            data={[...data.balance_history].reverse()}
+            data={readings}
             getRowKey={(sample) => sample.id}
             columns={[
               {
@@ -346,6 +379,7 @@ export function ChannelMonitoringDialog(props: {
   } else if (query.data) {
     content = (
       <ChannelMonitoringContent
+        key={`${currentRow.id}-${hours}`}
         balanceRechargeMultiplier={
           parseChannelSettings(currentRow.setting)?.balance_recharge_multiplier
         }

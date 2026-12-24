@@ -34,10 +34,14 @@ type DashboardQuery struct {
 }
 
 type DashboardPoint struct {
-	Ts               int64    `json:"ts"`
-	Value            *float64 `json:"value"`
-	PartialValue     *float64 `json:"partial_value,omitempty"`
-	UnconfirmedCount int64    `json:"unconfirmed_count,omitempty"`
+	Ts                 int64    `json:"ts"`
+	Value              *float64 `json:"value"`
+	PartialValue       *float64 `json:"partial_value,omitempty"`
+	UnconfirmedCount   int64    `json:"unconfirmed_count,omitempty"`
+	EstimatedCount     int64    `json:"estimated_count,omitempty"`
+	ConfirmedFreeCount int64    `json:"confirmed_free_count,omitempty"`
+	ExternalUsage      *float64 `json:"external_usage,omitempty"`
+	ExternalUpperBound bool     `json:"external_upper_bound,omitempty"`
 }
 
 type DashboardSeries struct {
@@ -45,6 +49,8 @@ type DashboardSeries struct {
 	Metric string            `json:"metric"`
 	Labels map[string]string `json:"labels"`
 	Points []DashboardPoint  `json:"points"`
+	// Recorded shares at balance checks, never today's target projected backwards.
+	TargetHistory [][2]float64 `json:"target_history,omitempty"`
 }
 
 type DashboardCoverage struct {

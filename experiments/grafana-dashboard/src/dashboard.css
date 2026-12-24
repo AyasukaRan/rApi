@@ -67,6 +67,7 @@
   font-variant-numeric: tabular-nums;
   color: var(--foreground);
   --share: var(--success);
+  --external: var(--chart-2);
   --under: var(--chart-1);
   --over: var(--warning);
 }
@@ -114,6 +115,26 @@
   width: 2px;
   height: 14px;
   background: var(--foreground);
+}
+.routing-external-mark {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  background: var(--external);
+  transform: rotate(45deg);
+  flex: none;
+}
+.routing-share-legend .routing-external-mark {
+  margin-inline-start: 8px;
+}
+.routing-share-track .routing-external-mark {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%) rotate(45deg);
+  box-shadow: 0 0 0 1px var(--background);
+}
+.routing-external {
+  color: var(--external);
 }
 .routing-unconfirmed {
   color: var(--muted-foreground);
@@ -186,7 +207,7 @@
   text-align: left;
 }
 .routing-comparison-table .routing-gap-chart {
-  width: 31%;
+  width: 24%;
   min-width: 105px;
 }
 .routing-share-track,

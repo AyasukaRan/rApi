@@ -119,14 +119,15 @@ const (
 	LogSourceTest  LogSource = "test"
 )
 
+const testLogCondition = "COALESCE(logs.type, 0) = ? OR (COALESCE(logs.type, 0) = ? AND COALESCE(logs.token_id, 0) = ? AND COALESCE(logs.token_name, '') = ? AND COALESCE(logs.content, '') = ?)"
+
 // Tests now have a server-assigned type. Older probes had no type of their own;
 // recognize their complete signature, never a user-controlled token name alone.
 func applyLogSourceFilter(tx *gorm.DB, sources ...LogSource) *gorm.DB {
-	const condition = "COALESCE(logs.type, 0) = ? OR (COALESCE(logs.type, 0) = ? AND COALESCE(logs.token_id, 0) = ? AND COALESCE(logs.token_name, '') = ? AND COALESCE(logs.content, '') = ?)"
 	if len(sources) > 0 && sources[0] == LogSourceTest {
-		return tx.Where("("+condition+")", LogTypeTestConsume, LogTypeConsume, 0, "模型测试", "模型测试")
+		return tx.Where("("+testLogCondition+")", LogTypeTestConsume, LogTypeConsume, 0, "模型测试", "模型测试")
 	}
-	return tx.Where("NOT ("+condition+")", LogTypeTestConsume, LogTypeConsume, 0, "模型测试", "模型测试")
+	return tx.Where("NOT ("+testLogCondition+")", LogTypeTestConsume, LogTypeConsume, 0, "模型测试", "模型测试")
 }
 
 // maxLoggedRequestBodyBytes caps a single captured request body. Bodies are

@@ -971,6 +971,19 @@ func refreshChannelBalances(ctx context.Context, report func(processed, total in
 	if err != nil {
 		return channelBalanceSummary{}, err
 	}
+	if scheduled && (channelRollingBalanceHandler{}).Enabled() {
+		selected := channels[:0]
+		for _, channel := range channels {
+			if !rollingBalanceEligible(channel) {
+				selected = append(selected, channel)
+			}
+		}
+		channels = selected
+	}
+	return refreshBalanceBatch(ctx, channels, report, scheduled)
+}
+
+func refreshBalanceBatch(ctx context.Context, channels []*model.Channel, report func(processed, total int), scheduled bool) (channelBalanceSummary, error) {
 	summary := channelBalanceSummary{Total: len(channels)}
 	for index, channel := range channels {
 		if err := ctx.Err(); err != nil {

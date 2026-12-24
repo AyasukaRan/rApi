@@ -170,6 +170,7 @@ func TestDeepSeekOfficialDirectToolLogCost(t *testing.T) {
 		prompt    int
 		patch     map[string]any
 		wantError bool
+		free      bool
 	}{
 		{name: "direct search", path: "/v1/tools/search", model: constant.DeepSeekSearchModel},
 		{name: "direct fetch", path: "/v1/tools/fetch", model: constant.DeepSeekFetchModel},
@@ -180,6 +181,13 @@ func TestDeepSeekOfficialDirectToolLogCost(t *testing.T) {
 		{name: "endpoint and model disagree", path: "/v1/tools/search", model: constant.DeepSeekFetchModel, wantError: true},
 		{name: "unknown model", path: "/v1/tools/search", model: "unknown-search", wantError: true},
 		{name: "failed call", path: "/v1/tools/search", model: constant.DeepSeekSearchModel, kind: model.LogTypeError, wantError: true},
+		{name: "provider fetch not found", path: "/v1/tools/fetch", model: constant.DeepSeekFetchModel, kind: model.LogTypeError, patch: map[string]any{"cache_tokens": nil, "admin_info": map[string]int{"deepseek_upstream_http_status": 404}}, free: true},
+		{name: "provider search failure", path: "/v1/tools/search", model: constant.DeepSeekSearchModel, kind: model.LogTypeError, patch: map[string]any{"admin_info": map[string]int{"deepseek_upstream_http_status": 500}}, free: true},
+		{name: "provider fetch timeout", path: "/v1/tools/fetch", model: constant.DeepSeekFetchModel, kind: model.LogTypeError, patch: map[string]any{"admin_info": map[string]int{"deepseek_upstream_http_status": 504}}, free: true},
+		{name: "client status alone proves nothing", path: "/v1/tools/fetch", model: constant.DeepSeekFetchModel, kind: model.LogTypeError, patch: map[string]any{"status_code": 404}, wantError: true},
+		{name: "failed after upstream success", path: "/v1/tools/fetch", model: constant.DeepSeekFetchModel, kind: model.LogTypeError, patch: map[string]any{"status_code": 500, "admin_info": map[string]int{"deepseek_upstream_http_status": 200}}, wantError: true},
+		{name: "error model conflict", path: "/v1/tools/search", model: constant.DeepSeekFetchModel, kind: model.LogTypeError, patch: map[string]any{"admin_info": map[string]int{"deepseek_upstream_http_status": 404}}, wantError: true},
+		{name: "error with paid input", path: "/v1/tools/fetch", model: constant.DeepSeekFetchModel, kind: model.LogTypeError, prompt: 12, patch: map[string]any{"admin_info": map[string]int{"deepseek_upstream_http_status": 404}}, wantError: true},
 		{name: "stream is not a direct call", path: "/v1/tools/search", model: constant.DeepSeekSearchModel, stream: true, patch: map[string]any{"stream_status": map[string]any{"status": "ok"}}, wantError: true},
 		{name: "token metering conflicts", path: "/v1/tools/search", model: constant.DeepSeekSearchModel, prompt: 1, wantError: true},
 		{name: "cache quantity missing", path: "/v1/tools/search", model: constant.DeepSeekSearchModel, patch: map[string]any{"cache_tokens": nil}, wantError: true},
@@ -220,6 +228,12 @@ func TestDeepSeekOfficialDirectToolLogCost(t *testing.T) {
 						continue
 					}
 					require.NoError(t, err)
+					if tc.free {
+						assert.True(t, cost.IsZero())
+						assert.Equal(t, "rejected", quote.Tier)
+						assert.Equal(t, price.currency, quote.Currency)
+						continue
+					}
 					assert.True(t, decimal.RequireFromString(price.amount).Equal(cost), cost.String())
 					assert.Equal(t, price.currency, quote.Currency)
 					assert.Equal(t, "request", quote.Tier)
@@ -285,6 +299,13 @@ func TestDeepSeekSpendPeriodAndForecast(t *testing.T) {
 	assert.NotEqual(t, period, deepSeekSpendPeriod(ds, at.Add(9*time.Hour)), "Beijing midnight bounds the allocation even if new weights are delayed")
 	ds.ChannelInfo.DailyBalanceWeights.AppliedDay = "2026-12-16"
 	assert.NotEqual(t, period, deepSeekSpendPeriod(ds, at))
+	ds.ChannelInfo.DailyBalanceWeights.AppliedSource = model.RollingBalanceSource
+	assert.Equal(t, period, deepSeekSpendPeriod(ds, at), "a delayed snapshot cannot start another spending period")
+	midnight := at.Add(9 * time.Hour)
+	beforeRefresh := deepSeekSpendPeriod(ds, midnight)
+	ds.ChannelInfo.DailyBalanceWeights.AppliedDay = "2026-12-18"
+	assert.NotEqual(t, period, beforeRefresh)
+	assert.Equal(t, beforeRefresh, deepSeekSpendPeriod(ds, midnight.Add(5*time.Minute)))
 	ds.ChannelInfo.DailyBalanceWeighting.Enabled = false
 	assert.Empty(t, deepSeekSpendPeriod(ds, at))
 	ds.ChannelInfo.DailyBalanceWeighting.Enabled = true
@@ -498,8 +519,183 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			runUpstreamCostAccountingCases(t, db, logDB)
 			runMeteredAccountingCases(t, db, logDB)
 			runDailyBalanceReferenceCases(t, db, logDB)
+			t.Run("rolling balance", func(t *testing.T) { runRollingBalanceCases(t, db, logDB) })
 		})
 	}
+}
+
+func TestRollingAccountShareLimits(t *testing.T) {
+	accounts := []model.ChannelDailyAccountUsage{
+		{KeyIdentities: []string{"disabled", "a", "b"}},
+		{KeyIdentities: []string{"c"}},
+	}
+	weights := smoothedRoutingWeights(accounts, map[string]int{"a": 250, "b": 250, "c": 500}, []float64{0.54, 0.46})
+	assert.NotContains(t, weights, "disabled")
+	assert.Equal(t, weights["a"], weights["b"])
+	assert.InDelta(t, 52, *accounts[0].TargetShare, 0.05, "move half the distance for a small change")
+	weights = smoothedRoutingWeights(accounts, map[string]int{"a": 250, "b": 250, "c": 500}, []float64{0, 1})
+	assert.Positive(t, weights["a"])
+	assert.GreaterOrEqual(t, *accounts[0].TargetShare, 47.0)
+	assert.Less(t, *accounts[0].TargetShare, 48.0)
+	assert.InDelta(t, 100, *accounts[0].TargetShare+*accounts[1].TargetShare, 1e-9)
+}
+
+func runRollingBalanceCases(t *testing.T, db, logs *gorm.DB) {
+	t.Helper()
+	t.Setenv("SATELLITE_ROLE", "primary")
+	t.Setenv("SATELLITE_SYNC_NODES", "")
+	old := common.LogConsumeEnabled
+	common.LogConsumeEnabled = true
+	t.Cleanup(func() { common.LogConsumeEnabled = old })
+	require.NoError(t, db.AutoMigrate(&model.ChannelBalanceSample{}, &model.SystemInstance{}, &model.SystemTask{}))
+	channel := &model.Channel{Name: "rolling test", Type: constant.ChannelTypeDeepSeek, Status: common.ChannelStatusEnabled,
+		Key: "rolling-a\nrolling-b\nrolling-c", Group: "default", ChannelInfo: model.ChannelInfo{
+			IsMultiKey: true, MultiKeySize: 3, MultiKeyMode: constant.MultiKeyModeWeightedUsage,
+			DailyBalanceWeighting: &model.ChannelDailyBalanceWeighting{Enabled: true},
+		}}
+	require.NoError(t, db.Create(channel).Error)
+	t.Cleanup(func() {
+		require.NoError(t, logs.Where("channel_id = ?", channel.Id).Delete(&model.Log{}).Error)
+		require.NoError(t, db.Where("channel_id = ?", channel.Id).Delete(&model.ChannelBalanceSample{}).Error)
+		require.NoError(t, db.Delete(channel).Error)
+	})
+	a, b, c := channel.KeyIdentity("rolling-a"), channel.KeyIdentity("rolling-b"), channel.KeyIdentity("rolling-c")
+	base := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC).Unix()
+	end := base + 86400
+	record := func(at int64, balances ...float64) {
+		t.Helper()
+		row := &model.ChannelBalanceSample{CheckedAt: at + 125, StartedAt: at * 1e9, Success: true}
+		for i, n := range balances {
+			row.KeyBalances = append(row.KeyBalances, model.ChannelKeyBalance{Index: i, Balance: &n, RawBalance: decimal.NewFromFloat(n).String(), RawCurrency: "CNY", ObservedAt: at + int64(121+i)})
+		}
+		require.NoError(t, model.RecordChannelBalanceSample(channel, row))
+	}
+	// A and B share one balance. In the final round a debit lands between
+	// their two reads, while C's external usage surges in the last hour.
+	for h := range 24 {
+		shared := float64(100 - h - min(h, 18))
+		record(base+int64(h*3600), shared, shared, float64(200-h))
+	}
+	record(end, 58.44, 58, 168)
+	tool := func(at int64, kind int) model.Log {
+		return model.Log{ChannelId: channel.Id, CreatedAt: at, Type: kind, ModelName: constant.DeepSeekFetchModel, Other: fmt.Sprintf(`{"cache_tokens":0,"request_path":"/v1/tools/fetch","admin_info":{"usage_billing_path":"upstream","official_usage_key_identity":%q}}`, a)}
+	}
+	rows := []model.Log{
+		tool(end-3600+121, model.LogTypeConsume), tool(end-3600+122, model.LogTypeTestConsume),
+		tool(end+121, model.LogTypeConsume), tool(end+122, model.LogTypeConsume),
+		{ChannelId: channel.Id, CreatedAt: end + 100, Type: model.LogTypeError, ModelName: constant.DeepSeekFetchModel, Other: fmt.Sprintf(`{"request_path":"/v1/tools/fetch","admin_info":{"official_usage_key_identity":%q,"deepseek_upstream_http_status":404}}`, b)},
+		{ChannelId: channel.Id, CreatedAt: end + 105, Type: model.LogTypeConsume, ModelName: "deepseek-flash", CompletionTokens: 19, Other: fmt.Sprintf(`{"admin_info":{"official_usage_key_identity":%q,"local_count_tokens":true}}`, a)},
+	}
+	require.NoError(t, logs.Create(&rows).Error)
+	for at := base; at <= end; at += 3600 {
+		done, err := RefreshChannelKeyDashboardHour(t.Context(), channel.Id, at, at == end)
+		require.NoError(t, err)
+		require.True(t, done)
+	}
+	now := end + 420
+	result, handled, err := rollingBalanceWeights(t.Context(), channel, now)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.NotNil(t, result)
+	require.Equal(t, "ready", result.Status)
+	require.Len(t, result.Windows, 3)
+	require.Len(t, result.Accounts, 2)
+	for _, acc := range result.Accounts {
+		require.NotNil(t, acc.TargetShare)
+		if !slices.Contains(acc.KeyIdentities, a) {
+			assert.Greater(t, *acc.TargetShare, 100.0/3)
+			assert.LessOrEqual(t, *acc.TargetShare, 100.0/3+3)
+			continue
+		}
+		assert.ElementsMatch(t, []string{a, b}, acc.KeyIdentities)
+		assert.Equal(t, "0.015", acc.GatewayUsage, "includes test calls, excludes the right boundary")
+		assert.Equal(t, "41.985", acc.ExternalUsage)
+		assert.EqualValues(t, 1, acc.ConfirmedFreeRequests)
+		assert.EqualValues(t, 1, acc.EstimatedRequests)
+		assert.EqualValues(t, 1, acc.UnconfirmedRequests)
+		assert.True(t, acc.ExternalUsageUpperBound)
+		require.Len(t, acc.WindowShares, 3)
+		assert.InDelta(t, 100*0.99/9.99, acc.WindowShares[0], 1e-8)
+		assert.InDelta(t, 100*5.985/19.985, acc.WindowShares[1], 1e-8)
+		assert.InDelta(t, 100*41.985/73.985, acc.WindowShares[2], 1e-8)
+	}
+	assert.Equal(t, result.Weights[a], result.Weights[b])
+	assert.Greater(t, result.Weights[c], result.Weights[a])
+	query := model.DashboardQuery{From: base * 1000, To: (end + 3600) * 1000, Queries: []model.DashboardTarget{
+		{Metric: "channel_account_balance_decrease", RefID: "balance", Instant: true, Filters: model.DashboardFilters{Channels: []int{channel.Id}}},
+		{Metric: "channel_key_official_cost", RefID: "cost", Instant: true, Filters: model.DashboardFilters{Channels: []int{channel.Id}}},
+	}}
+	report := QueryChannelKeyDashboard(t.Context(), query)
+	require.Len(t, report.Series, 5)
+	for _, series := range report.Series {
+		point := series.Points[0]
+		switch {
+		case series.Labels["account"] == "Key #1,2":
+			require.NotNil(t, point.Value)
+			assert.InDelta(t, 42, *point.Value, 1e-8)
+			require.NotNil(t, point.ExternalUsage)
+			assert.InDelta(t, 41.985, *point.ExternalUsage, 1e-8)
+			assert.True(t, point.ExternalUpperBound)
+		case series.Labels["key_identity"] == a:
+			require.NotNil(t, point.PartialValue)
+			assert.InDelta(t, 0.015, *point.PartialValue, 1e-8, "user total excludes probes")
+			assert.EqualValues(t, 1, point.EstimatedCount)
+			require.Len(t, series.TargetHistory, 25)
+			assert.InDelta(t, 100.0/3, series.TargetHistory[0][1], 1e-9)
+		case series.Labels["key_identity"] == b:
+			assert.EqualValues(t, 1, point.ConfirmedFreeCount)
+			assert.Zero(t, point.UnconfirmedCount)
+		}
+	}
+	late := tool(end+110, model.LogTypeConsume)
+	require.NoError(t, logs.Create(&late).Error)
+	waiting, _, err := rollingBalanceWeights(t.Context(), channel, now)
+	require.NoError(t, err)
+	require.Equal(t, "waiting_logs", waiting.Status, "a late import must be projected before applying weights")
+	done, err := RefreshChannelKeyDashboardHour(t.Context(), channel.Id, end, true)
+	require.NoError(t, err)
+	require.True(t, done)
+	n, err := ReconcileChannelDailyWeights(t.Context(), time.Unix(now, 0))
+	require.NoError(t, err)
+	require.Positive(t, n)
+	var saved model.Channel
+	require.NoError(t, db.First(&saved, channel.Id).Error)
+	got := saved.ChannelInfo.DailyBalanceWeights
+	require.NotNil(t, got)
+	require.Equal(t, model.RollingBalanceSource, got.AppliedSource)
+	assert.Equal(t, now, got.AppliedAt)
+	for _, acc := range got.Accounts {
+		if slices.Contains(acc.KeyIdentities, a) {
+			assert.Equal(t, "0.02", acc.GatewayUsage)
+		}
+	}
+	repeated, handled, err := rollingBalanceWeights(t.Context(), &saved, now+60)
+	require.NoError(t, err)
+	assert.True(t, handled)
+	assert.Nil(t, repeated, "one observation cannot cause two moves")
+	record(end+300, 100, 100, 167)
+	done, err = RefreshChannelKeyDashboardHour(t.Context(), channel.Id, end, true)
+	require.NoError(t, err)
+	require.True(t, done)
+	history := QueryChannelKeyDashboard(t.Context(), query)
+	var targets [][2]float64
+	for _, series := range history.Series {
+		if series.Labels["key_identity"] == a {
+			targets = series.TargetHistory
+		}
+	}
+	require.Len(t, targets, 27, "observations include the exact activation between balance reads")
+	assert.Equal(t, float64(now*1000), targets[25][0])
+	assert.Equal(t, targets[25][1], targets[26][1])
+	assert.Less(t, targets[25][1], targets[24][1])
+	held, _, err := rollingBalanceWeights(t.Context(), &saved, now+300)
+	require.NoError(t, err)
+	require.Equal(t, "balance_increased", held.Status)
+	require.NoError(t, model.SaveChannelDailyWeights(t.Context(), &saved, held))
+	assert.Equal(t, got.Weights, held.Weights)
+	assert.Equal(t, got.AppliedAt, held.AppliedAt)
+	assert.Equal(t, got.Accounts, held.Accounts)
+	require.Error(t, model.SaveChannelDailyWeights(t.Context(), channel, got), "stale worker cannot rewind the target")
 }
 
 func runDailyBalanceReferenceCases(t *testing.T, db, logDB *gorm.DB) {

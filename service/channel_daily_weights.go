@@ -57,6 +57,30 @@ func ReconcileChannelDailyWeights(ctx context.Context, now time.Time) (int, erro
 		}
 		previous := channel.ChannelInfo.DailyBalanceWeights
 		applied := previous != nil && previous.AppliedDay != "" && len(previous.Weights) > 0
+		rolling, handled, err := rollingBalanceWeights(ctx, channel, now.Unix())
+		if err != nil {
+			failures = errors.Join(failures, err)
+			continue
+		}
+		if handled {
+			if rolling == nil {
+				continue
+			}
+			rolling.Day = day
+			if rolling.Status == "ready" {
+				rolling.AppliedSource, rolling.AppliedAt = rolling.Source, now.Unix()
+				rolling.AppliedStartedAt, rolling.AppliedEndedAt = rolling.StartedAt, rolling.EndedAt
+				// Keep the daily spend period stable across all intra-day
+				// updates. Never reset pending reservations on a weight change.
+				rolling.AppliedDay = day
+			}
+			if err := model.SaveChannelDailyWeights(ctx, channel, rolling); err != nil {
+				failures = errors.Join(failures, err)
+				continue
+			}
+			processed++
+			continue
+		}
 		if previous != nil && previous.Day == day {
 			// Late usage can replace provisional weights, but a full-day scan
 			// must not run on every five-minute heartbeat.
@@ -274,6 +298,14 @@ func reconcileDailyWeightSamples(ctx context.Context, channel *model.Channel, st
 		result.Status = "incomplete_history"
 		return result, nil
 	}
+	// The bootstrap path must use the same shared-account evidence as the
+	// live projector. Never rewrite the raw observations used for auditing.
+	samples = slices.Clone(samples)
+	known := map[string]string{}
+	for id, group := range channel.DashboardSharedAccounts(start / 3600 * 3600) {
+		known[identities[id]] = group
+	}
+	alignSharedBalances(samples, known)
 	accounts := make(map[string]*dailyBalanceAccount)
 	accountForKey := make(map[string]*dailyBalanceAccount, len(identities))
 	keyConfigs, _, err := channel.KeyConfiguration()

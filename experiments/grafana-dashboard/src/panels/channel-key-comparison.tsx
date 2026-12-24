@@ -1,7 +1,15 @@
-import { createElement, useState } from "react";
+import { createElement, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { type PanelPlugin, type PanelProps } from "@grafana/data";
-import { ChartNoAxesColumn, Table2 } from "lucide-react";
+import {
+  applyFieldOverrides,
+  FieldType,
+  type DataFrame,
+  type PanelPlugin,
+  type PanelProps,
+} from "@grafana/data";
+import { useTheme2 } from "@grafana/ui";
+import { ChartLine, ChartNoAxesColumn, Table2 } from "lucide-react";
+import { EmptyState } from "@/components/empty-state";
 import { StaticDataTable } from "@/components/data-table/static/static-data-table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { formatNumber } from "@/lib/format";
@@ -9,6 +17,94 @@ import { toIntlLocale } from "@/i18n/languages";
 import type { RoutingComparison } from "../channel-key-report";
 
 type Row = RoutingComparison["items"][number];
+
+// Reuse the native dashboard axes, timezone, tooltip and legend. Local view
+// overrides must not leak into the saved table when isolating a series.
+function TargetHistory({
+  groups,
+  trend,
+  options,
+}: {
+  groups: RoutingComparison[];
+  trend?: PanelPlugin;
+  options: PanelProps;
+}) {
+  const theme = useTheme2();
+  const { t, i18n } = useTranslation();
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language);
+  const [fieldConfig, setFieldConfig] = useState<PanelProps["fieldConfig"]>({
+    defaults: {
+      custom: {
+        drawStyle: "line",
+        lineInterpolation: "stepAfter",
+        lineWidth: 2,
+        fillOpacity: 0,
+        spanNulls: false,
+      },
+    },
+    overrides: [],
+  });
+  const [plot, setPlot] = useState<PanelProps["options"]>({
+    legend: { displayMode: "list", placement: "bottom", showLegend: true, calcs: [] },
+    tooltip: { mode: "multi", sort: "desc" },
+  });
+  const series = useMemo(() => {
+    const frames: DataFrame[] = [];
+    const byAccount = new Intl.Collator(locale, { numeric: true });
+    // Comparing ranks should not cause the legend to swap account colors.
+    for (const group of groups) {
+      for (const row of [...group.items].sort((a, b) => byAccount.compare(a.name, b.name))) {
+        if (!row.history.length) continue;
+        const name = groups.length > 1 ? group.channel + " · " + row.name : row.name;
+        const palette = theme.visualization.palette;
+        frames.push({
+          name,
+          length: row.history.length,
+          fields: [
+            {
+              name: "Time",
+              type: FieldType.time,
+              config: {},
+              values: row.history.map(([at]) => at),
+            },
+            {
+              name,
+              type: FieldType.number,
+              config: {
+                displayName: name,
+                unit: "percent",
+                min: 0,
+                max: 100,
+                decimals: 2,
+                custom: { showPoints: row.history.length < 3 ? "always" : "auto", pointSize: 6 },
+                color: { mode: "fixed", fixedColor: palette[frames.length % palette.length] },
+              },
+              values: row.history.map(([, v]) => v),
+            },
+          ],
+        });
+      }
+    }
+    return applyFieldOverrides({
+      data: frames,
+      theme,
+      fieldConfig,
+      fieldConfigRegistry: trend?.fieldConfigRegistry,
+      timeZone: options.timeZone,
+      replaceVariables: options.replaceVariables,
+    });
+  }, [groups, locale, theme, fieldConfig, trend, options.timeZone, options.replaceVariables]);
+  if (!trend?.panel || !series.length)
+    return <EmptyState title={t("No targets recorded in this range")} className="min-h-0 p-3" />;
+  return createElement(trend.panel, {
+    ...options,
+    data: { ...options.data, series },
+    fieldConfig,
+    options: plot,
+    onFieldConfigChange: setFieldConfig,
+    onOptionsChange: setPlot,
+  });
+}
 
 function AccountComparison({ group, compact }: { group: RoutingComparison; compact: boolean }) {
   const { t, i18n } = useTranslation();
@@ -65,6 +161,9 @@ function AccountComparison({ group, compact }: { group: RoutingComparison; compa
                 cell: (row: Row) => (
                   <div className="routing-share-track" aria-hidden>
                     {row.actual !== null && <span style={{ width: row.actual + "%" }} />}
+                    {row.external !== null && (
+                      <b className="routing-external-mark" style={{ left: row.external + "%" }} />
+                    )}
                     {row.target !== null && <i style={{ left: row.target + "%" }} />}
                   </div>
                 ),
@@ -77,6 +176,13 @@ function AccountComparison({ group, compact }: { group: RoutingComparison; compa
           className: "routing-share-value",
           cellClassName: "routing-share-value",
           cell: (row) => percent(row.target),
+        },
+        {
+          id: "external",
+          header: t("Estimated external share"),
+          className: "routing-share-value",
+          cellClassName: "routing-share-value routing-external",
+          cell: (row) => percent(row.external),
         },
         {
           id: "actual",
@@ -137,15 +243,17 @@ function AccountComparison({ group, compact }: { group: RoutingComparison; compa
 export function ChannelKeyComparisonPanel({
   groups,
   native,
+  trend,
   options,
 }: {
   groups: RoutingComparison[];
   native: NonNullable<PanelPlugin["panel"]>;
+  trend?: PanelPlugin;
   options: PanelProps;
 }) {
   const { t } = useTranslation();
   const [view, setView] = useState("comparison");
-  const compact = options.width < 760;
+  const compact = options.width < 850;
   const unconfirmed = groups.reduce((sum, group) => sum + group.unconfirmed, 0);
   const toolbarHeight = 36;
   return (
@@ -163,6 +271,10 @@ export function ChannelKeyComparisonPanel({
             <ChartNoAxesColumn aria-hidden />
             {t("Share comparison")}
           </ToggleGroupItem>
+          <ToggleGroupItem value="history">
+            <ChartLine aria-hidden />
+            {t("Target history")}
+          </ToggleGroupItem>
           <ToggleGroupItem value="table">
             <Table2 aria-hidden />
             {t("Details")}
@@ -175,17 +287,25 @@ export function ChannelKeyComparisonPanel({
           <span className="routing-share-legend">
             <i />
             {t("Current target")}
+            <span className="routing-external-mark" />
+            {t("Estimated external share")}
             <b />
             {t("Confirmed official cost share")}
           </span>
         )}
-        {unconfirmed > 0 && (
+        {unconfirmed > 0 && options.width > 500 && (
           <span className="routing-unconfirmed">
             {t("Unconfirmed: {{requests}}", { requests: unconfirmed })}
           </span>
         )}
       </div>
-      {view === "table" ? (
+      {view === "history" ? (
+        <TargetHistory
+          groups={groups}
+          trend={trend}
+          options={{ ...options, height: Math.max(1, options.height - toolbarHeight) }}
+        />
+      ) : view === "table" ? (
         createElement(native, { ...options, height: Math.max(1, options.height - toolbarHeight) })
       ) : (
         <div className="routing-comparison-body">
@@ -193,11 +313,25 @@ export function ChannelKeyComparisonPanel({
             <section key={index}>
               {groups.length > 1 && <h4>{group.channel}</h4>}
               <AccountComparison group={group} compact={compact} />
+              {group.classification && (
+                <p>
+                  {group.classification}
+                  {group.upperBound && " · " + t("External usage is an upper bound")}
+                </p>
+              )}
+              {!group.classification && group.upperBound && (
+                <p>{t("External usage is an upper bound")}</p>
+              )}
             </section>
           ))}
           <p>
             {t(
               "Gap is confirmed official cost share for the selected period minus the current target, in percentage points.",
+            )}
+          </p>
+          <p>
+            {t(
+              "External share uses balance drops less confirmed gateway cost over matching intervals. Targets adjust gradually using 1h, 6h and 24h shares.",
             )}
           </p>
         </div>

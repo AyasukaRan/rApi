@@ -151,8 +151,15 @@ func deepSeekSpendPeriod(channel *model.Channel, now time.Time) string {
 		channel.ChannelInfo.MultiKeyMode != constant.MultiKeyModeWeightedUsage || config == nil || !config.Enabled {
 		return ""
 	}
-	period := now.UTC().Add(8 * time.Hour).Format(time.DateOnly)
+	local := now.UTC().Add(8 * time.Hour)
+	period := local.Format(time.DateOnly)
 	if result := channel.ChannelInfo.DailyBalanceWeights; result != nil && result.AppliedDay != "" {
+		// Rolling observations keep the ledger across intra-day adjustments.
+		// Derive the suffix from the same date on every node, even when the
+		// first post-midnight configuration arrives a few minutes later.
+		if result.AppliedSource == model.RollingBalanceSource {
+			return period + ":" + local.Add(-24*time.Hour).Format(time.DateOnly)
+		}
 		period += ":" + result.AppliedDay
 	}
 	return period

@@ -1597,7 +1597,27 @@ func TestChannelDailyBalanceBoundaryDatabaseMatrix(t *testing.T) {
 				assert.Zero(t, key.ObservedAt)
 			}
 
-			for _, taskType := range []string{handler.Type(), (channelDailyWeightReconcileHandler{}).Type()} {
+			rolling := channelRollingBalanceHandler{}
+			settings := operation_setting.GetMonitorSetting()
+			prior := *settings
+			t.Cleanup(func() { *settings = prior })
+			settings.AutoUpdateBalanceEnabled, settings.AutoUpdateBalanceMinutes = true, 60
+			at := time.Unix(boundaryAt+3600, 0)
+			due, err := rolling.ShouldSchedule(at, nil)
+			require.NoError(t, err)
+			assert.True(t, due, "opted-in channels get a separate five-minute balance check")
+			for _, delta := range []int64{0, 120, 86400 - 60} {
+				due, err = rolling.ShouldSchedule(time.Unix(boundaryAt+delta, 0), nil)
+				require.NoError(t, err)
+				assert.False(t, due, "do not compete with the midnight capture")
+			}
+			due, err = rolling.ShouldSchedule(at, &model.SystemTask{CreatedAt: at.Unix() - 299})
+			require.NoError(t, err)
+			assert.False(t, due)
+			settings.AutoUpdateBalanceMinutes = 3
+			assert.False(t, rolling.Enabled(), "do not duplicate an existing faster schedule")
+			settings.AutoUpdateBalanceMinutes = 60
+			for _, taskType := range []string{handler.Type(), (channelDailyWeightReconcileHandler{}).Type(), rolling.Type()} {
 				task, err := model.CreateSystemTask(taskType, channelDailyBalanceBoundaryPayload{BoundaryAt: boundaryAt}, nil)
 				require.NoError(t, err)
 				_, claimed, err := model.ClaimSystemTask(task.ID, taskType, "boundary-fixture", common.GetTimestamp()+60)
@@ -1609,10 +1629,14 @@ func TestChannelDailyBalanceBoundaryDatabaseMatrix(t *testing.T) {
 			}
 			channel.ChannelInfo.DailyBalanceWeighting.Enabled = false
 			require.NoError(t, database.Model(channel).Update("channel_info", channel.ChannelInfo).Error)
-			due, err := handler.ShouldSchedule(time.Unix(boundaryAt, 0), nil)
+			due, err = rolling.ShouldSchedule(at, nil)
+			require.NoError(t, err)
+			assert.False(t, due)
+			due, err = handler.ShouldSchedule(time.Unix(boundaryAt, 0), nil)
 			require.NoError(t, err)
 			assert.False(t, due)
 			t.Setenv("SATELLITE_ROLE", "satellite")
+			assert.False(t, rolling.Enabled())
 			due, err = handler.ShouldSchedule(time.Unix(boundaryAt, 0), nil)
 			require.NoError(t, err)
 			assert.False(t, due)
@@ -1701,7 +1725,7 @@ func TestChannelMonitoringDailyBalanceHistory(t *testing.T) {
 			}
 			database := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
 			require.NoError(t, database.AutoMigrate(&model.ChannelBalanceSample{}, &model.ChannelPerfMetric{}, &model.Log{}))
-			channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "daily balance history", Key: "private-balance-history-key"}
+			channel := &model.Channel{Type: constant.ChannelTypeDeepSeek, Name: "daily balance history", Key: "private-balance-history-key"}
 			empty := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "no balance history", Key: "private-empty-balance-key"}
 			require.NoError(t, database.Create(channel).Error)
 			require.NoError(t, database.Create(empty).Error)
@@ -1764,10 +1788,37 @@ func TestChannelMonitoringDailyBalanceHistory(t *testing.T) {
 					for _, secret := range []string{channel.Key, empty.Key, samples[5].ConfigurationHash, "configuration_hash", "key_balances_json"} {
 						assert.NotContains(t, recorder.Body.String(), secret)
 					}
+					compact := httptest.NewRecorder()
+					engine.ServeHTTP(compact, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/monitoring/%d?hours=%d&compact_balances=true", test.channel.Id, test.hours), nil))
+					require.Equal(t, http.StatusOK, compact.Code)
+					response.Data.History, response.Data.DailyHistory = nil, nil
+					require.NoError(t, common.Unmarshal(compact.Body.Bytes(), &response))
+					require.True(t, response.Success)
+					require.Len(t, response.Data.History, test.count)
+					if test.hours == 720 {
+						assert.Nil(t, response.Data.DailyHistory, "the same history is sent only once")
+					} else {
+						require.Len(t, response.Data.DailyHistory, 3)
+						for i, j := range []int{1, 2, 5} {
+							assert.Equal(t, samples[j].ID, response.Data.DailyHistory[i].ID)
+						}
+					}
 				})
 			}
 		})
 	}
+}
+
+func TestDailyBalanceEndpointsPreserveRechargesAndGaps(t *testing.T) {
+	var history []model.ChannelBalanceSample
+	for i, value := range []float64{100, 98, 92, 110, 108, 107, 0, 106, 105, 104} {
+		history = append(history, model.ChannelBalanceSample{ID: int64(i + 1), CheckedAt: int64(i+1) * 300, Success: i != 6, KeyBalances: []model.ChannelKeyBalance{{Index: 0, Balance: &value}}})
+	}
+	var ids []int64
+	for _, sample := range dailyBalanceEndpoints(history) {
+		ids = append(ids, sample.ID)
+	}
+	assert.Equal(t, []int64{1, 3, 4, 6, 7, 8, 10}, ids)
 }
 
 func TestChannelMonitoringReadAPIs(t *testing.T) {

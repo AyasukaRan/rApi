@@ -123,6 +123,69 @@ func snapshotChannelDailyBalances(ctx context.Context, boundaryAt int64, report 
 	return summary, ctx.Err()
 }
 
+// Only opted-in DeepSeek channels get the faster cadence. Retain faster
+// administrator schedules, explicit refreshes and the midnight lease.
+type channelRollingBalanceHandler struct{}
+
+func rollingBalanceEligible(channel *model.Channel) bool {
+	return channel.Status == common.ChannelStatusEnabled && channel.Type == constant.ChannelTypeDeepSeek &&
+		channel.ChannelInfo.IsMultiKey && channel.ChannelInfo.MultiKeyMode == constant.MultiKeyModeWeightedUsage && dailyChannelBalanceEligible(channel)
+}
+
+func (channelRollingBalanceHandler) Type() string { return "channel_rolling_balance" }
+func (h channelRollingBalanceHandler) Enabled() bool {
+	regular := channelBalanceHandler{}
+	return !common.IsSatellite() && (!regular.Enabled() || regular.Interval() > h.Interval())
+}
+func (channelRollingBalanceHandler) Interval() time.Duration { return 5 * time.Minute }
+func (channelRollingBalanceHandler) NewPayload() any         { return nil }
+func (h channelRollingBalanceHandler) ShouldSchedule(now time.Time, latest *model.SystemTask) (bool, error) {
+	if !h.Enabled() || latest != nil && now.Unix()-latest.CreatedAt < int64(h.Interval().Seconds()) {
+		return false, nil
+	}
+	seconds := now.Unix() - model.DailyQuotaDay(now.Unix())
+	if seconds <= channelDailyBalanceMaxSkewSeconds || seconds >= 86400-channelDailyBalanceMaxSkewSeconds {
+		return false, nil
+	}
+	var channels []model.Channel
+	if err := model.DB.Select("type", "status", "setting", "channel_info").Where("type = ? AND status = ?", constant.ChannelTypeDeepSeek, common.ChannelStatusEnabled).Find(&channels).Error; err != nil {
+		return false, err
+	}
+	for i := range channels {
+		if rollingBalanceEligible(&channels[i]) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (h channelRollingBalanceHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	if !h.Enabled() {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, channelBalanceSummary{}, nil)
+		return
+	}
+	channels, err := model.ListDailyBalanceWeightChannels(ctx)
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	selected := channels[:0]
+	for _, ch := range channels {
+		if rollingBalanceEligible(ch) {
+			selected = append(selected, ch)
+		}
+	}
+	summary, err := refreshBalanceBatch(ctx, selected, service.NewSystemTaskProgressReporter(task, runnerID), true)
+	status := model.SystemTaskStatusSucceeded
+	if err == nil && summary.Failed+summary.Partial > 0 {
+		err = errors.New("incomplete rolling balance observation")
+	}
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, summary, err)
+}
+
 type channelDailyWeightReconcileHandler struct{}
 
 func (channelDailyWeightReconcileHandler) Type() string            { return "channel_daily_weight_reconcile" }

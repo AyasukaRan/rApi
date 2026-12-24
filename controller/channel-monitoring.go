@@ -50,6 +50,7 @@ func GetChannelMonitoring(c *gin.Context) {
 		return
 	}
 	history := make([]model.ChannelBalanceSample, 0)
+	compact := c.Query("compact_balances") == "true" && channel.Type == constant.ChannelTypeDeepSeek
 	start := end - int64(hours)*3600
 	segment := 0
 	previousConfiguration := ""
@@ -59,6 +60,19 @@ func GetChannelMonitoring(c *gin.Context) {
 		}
 		dailyHistory[i].ConfigurationSegment = segment
 		previousConfiguration = dailyHistory[i].ConfigurationHash
+		if compact {
+			// The console charts use normalized balances. Native readings
+			// and allocation evidence stay in the original storage rows.
+			for j := range dailyHistory[i].KeyBalances {
+				row := &dailyHistory[i].KeyBalances[j]
+				row.TargetWeight, row.TargetAppliedAt = nil, 0
+				row.ObservedAt, row.BoundaryAt = 0, 0
+				row.RawBalance, row.RawCurrency = "", ""
+				if row.Balance != nil && row.Error == "" {
+					row.LastKnownBalance = nil
+				}
+			}
+		}
 		if dailyHistory[i].CheckedAt >= start {
 			history = append(history, dailyHistory[i])
 		}
@@ -137,6 +151,13 @@ func GetChannelMonitoring(c *gin.Context) {
 		multiplier = *configured
 	}
 	data := gin.H{"balance": channel.BalanceMonitor, "balance_history": history, "balance_daily_history": dailyHistory, "used_quota": channel.UsedQuota, "balance_currency": channelBalanceUnit(channel), "balance_recharge_multiplier": multiplier, "balance_detail": channel.GetBalanceDetail(), "daily_balance_weighting": channel.ChannelInfo.DailyBalanceWeighting, "daily_balance_weights": channel.ChannelInfo.DailyBalanceWeights}
+	if compact {
+		if len(history) == len(dailyHistory) {
+			delete(data, "balance_daily_history")
+		} else {
+			data["balance_daily_history"] = dailyBalanceEndpoints(dailyHistory)
+		}
+	}
 	if !pending {
 		data["usage"] = snapshot.Usage
 		data["key_usage"] = keyReport
@@ -148,6 +169,39 @@ func GetChannelMonitoring(c *gin.Context) {
 		data["monitoring_as_of"] = snapshot.StartedAt
 	}
 	common.ApiSuccess(c, data)
+}
+
+// Daily averages use total decrease divided by valid elapsed time. Both
+// telescope on a non-increasing run. Preserve both sides of every recharge,
+// failure and account change, and never downsample the requested chart.
+func dailyBalanceEndpoints(samples []model.ChannelBalanceSample) []model.ChannelBalanceSample {
+	var endpoints []model.ChannelBalanceSample
+	continuing := false
+	for i, sample := range samples {
+		valid := false
+		if i > 0 && sample.Success && !sample.Partial && len(sample.KeyBalances) > 0 {
+			before := samples[i-1]
+			valid = before.Success && !before.Partial && before.CheckedAt < sample.CheckedAt &&
+				before.ConfigurationSegment == sample.ConfigurationSegment && len(before.KeyBalances) == len(sample.KeyBalances)
+			if valid {
+				for j, key := range sample.KeyBalances {
+					prev := before.KeyBalances[j]
+					if key.Index != prev.Index || key.HistoryIdentity != prev.HistoryIdentity || key.Error != "" || prev.Error != "" ||
+						key.Balance == nil || prev.Balance == nil || *key.Balance > *prev.Balance {
+						valid = false
+						break
+					}
+				}
+			}
+		}
+		if valid && continuing {
+			endpoints[len(endpoints)-1] = sample
+		} else {
+			endpoints = append(endpoints, sample)
+		}
+		continuing = valid
+	}
+	return endpoints
 }
 
 type channelKeyUsageView struct {

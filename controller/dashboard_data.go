@@ -474,6 +474,10 @@ func dashboardDataDelta(previous, next *model.DashboardQueryResult, pointDeltas 
 			before, found := points[point.Ts]
 			delete(points, point.Ts)
 			if !found || before.UnconfirmedCount != point.UnconfirmedCount ||
+				before.EstimatedCount != point.EstimatedCount || before.ConfirmedFreeCount != point.ConfirmedFreeCount ||
+				before.ExternalUpperBound != point.ExternalUpperBound ||
+				(before.ExternalUsage == nil) != (point.ExternalUsage == nil) ||
+				(before.ExternalUsage != nil && point.ExternalUsage != nil && *before.ExternalUsage != *point.ExternalUsage) ||
 				(before.Value == nil) != (point.Value == nil) ||
 				(before.Value != nil && point.Value != nil && *before.Value != *point.Value) ||
 				(before.PartialValue == nil) != (point.PartialValue == nil) ||
@@ -499,6 +503,9 @@ func dashboardDataDelta(previous, next *model.DashboardQueryResult, pointDeltas 
 			}
 			slices.Sort(removed)
 			update.RemovedPoints = append(update.RemovedPoints, dashboardPointRemoval{dashboardSeriesIdentity: identity, Timestamps: removed})
+		}
+		if !slices.Equal(old.TargetHistory, series.TargetHistory) {
+			changed = series
 		}
 		if len(changed.Points) > 0 {
 			update.Series = append(update.Series, changed)

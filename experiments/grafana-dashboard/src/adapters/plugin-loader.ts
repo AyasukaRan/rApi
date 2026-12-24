@@ -94,6 +94,7 @@ export function loadNativePanelPlugin(id: string): Promise<PanelPlugin> {
                 ? createElement(ChannelKeyComparisonPanel, {
                     groups,
                     native: NativePanel,
+                    trend: cache.get("timeseries"),
                     options: props,
                   })
                 : createElement(NativePanel, props),

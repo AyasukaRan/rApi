@@ -146,6 +146,8 @@ function summarizeKeys(
       usage: total,
       share: denominator !== null ? 100 : null,
       unconfirmed: unconfirmedCount,
+      estimated: points.reduce((n, p) => n + (p?.estimated_count ?? 0), 0),
+      free: points.reduce((n, p) => n + (p?.confirmed_free_count ?? 0), 0),
       note,
       labels: { channel_id: id },
     });
@@ -166,6 +168,11 @@ function summarizeKeys(
         usage,
         share: denominator !== null && usage !== null ? (usage / denominator) * 100 : null,
         unconfirmed: unknown,
+        estimated: points[index]?.estimated_count,
+        free: points[index]?.confirmed_free_count,
+        external: points[index]?.external_usage,
+        upperBound: points[index]?.external_upper_bound,
+        history: member.target_history,
         note: memberNote,
         labels: member.labels,
       });

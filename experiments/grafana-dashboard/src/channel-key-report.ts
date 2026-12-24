@@ -6,6 +6,8 @@ import {
   type FieldConfig,
 } from "@grafana/data";
 import i18n from "i18next";
+import { formatNumber } from "@/lib/format";
+import { toIntlLocale } from "@/i18n/languages";
 import type { MetricCoverage } from "./metrics";
 
 export interface KeySummaryRow extends Amount {
@@ -39,6 +41,11 @@ interface Amount {
   share: number | null;
   note: string;
   unconfirmed?: number;
+  estimated?: number;
+  free?: number;
+  history?: Array<[number, number]>;
+  external?: number;
+  upperBound?: boolean;
 }
 
 interface ReportRow {
@@ -50,15 +57,20 @@ interface ReportRow {
   tokens?: Amount;
   cost?: Amount;
   balance?: Amount;
+  external?: Amount;
 }
 
 export interface RoutingComparison {
   channel: string;
   unconfirmed: number;
+  upperBound: boolean;
+  classification: string;
   items: Array<{
     name: string;
     target: number | null;
     actual: number | null;
+    external: number | null;
+    history: Array<[number, number]>;
     delta: number | null;
   }>;
 }
@@ -78,20 +90,60 @@ export function unconfirmedCostNote(value: number | null, count: number): string
   );
 }
 
+function costClassification(cost?: Amount) {
+  if (!cost?.estimated && !cost?.free) return "";
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language);
+  return i18n.t("Estimated {{estimated}} · Unknown {{unknown}} · No charge {{free}}", {
+    estimated: formatNumber(cost.estimated ?? 0, locale),
+    unknown: formatNumber(Math.max(0, (cost.unconfirmed ?? 0) - (cost.estimated ?? 0)), locale),
+    free: formatNumber(cost.free ?? 0, locale),
+  });
+}
+
 function accountAmount(members: Array<Amount | undefined>, total?: Amount): Amount | undefined {
   if (!members.length || members.every((item) => !item)) return undefined;
   if (members.length === 1) return members[0];
   let count = 0;
+  let estimated = 0,
+    free = 0,
+    external: number | undefined = 0;
+  const history = new Map<number, { count: number; share: number }>();
   let sum: number | null = null;
   for (const member of members) {
     if (!member || (member.usage === null && !member.unconfirmed)) {
       return { usage: null, share: null, note: member?.note || i18n.t("Data is incomplete.") };
     }
     count += member.unconfirmed ?? 0;
+    estimated += member.estimated ?? 0;
+    free += member.free ?? 0;
+    external =
+      external === undefined || member.external === undefined
+        ? undefined
+        : external + member.external;
+    for (const [at, share] of member.history ?? []) {
+      const row = history.get(at) ?? { count: 0, share: 0 };
+      row.count++;
+      row.share += share;
+      history.set(at, row);
+    }
     if (member.usage !== null) sum = (sum ?? 0) + member.usage;
   }
   const share = sum !== null && total?.usage && total.usage > 0 ? (sum / total.usage) * 100 : null;
-  return { usage: sum, share, unconfirmed: count, note: "" };
+  return {
+    usage: sum,
+    share,
+    unconfirmed: count,
+    estimated,
+    free,
+    external,
+    note: "",
+    upperBound: members.some((m) => m?.upperBound),
+    // No partial account targets when a historical member is missing.
+    history: [...history]
+      .filter(([, v]) => v.count === members.length)
+      .sort(([a], [b]) => a - b)
+      .map(([ts, v]) => [ts, v.share]),
+  };
 }
 
 interface BalanceGroup {
@@ -120,7 +172,7 @@ function rowsForChannel({ total, keys, accounts }: ChannelRows): ReportRow[] {
     }
     for (const id of group.ids) assigned.set(id, group);
   }
-  // Short ranges may have no pair of balance readings. The daily report
+  // Short ranges may have no pair of balance readings. The latest report
   // provides membership only. Never override an observed group or carry
   // yesterday's amounts into this range.
   const daily = new Map<string, Set<string>>();
@@ -165,6 +217,22 @@ function rowsForChannel({ total, keys, accounts }: ChannelRows): ReportRow[] {
     });
   }
   for (const [id, row] of keys) if (!assigned.has(id)) rows.push(row);
+  // The server already aligned gateway spend to valid sample intervals.
+  // Never subtract full-period cost or normalize a subset to 100%.
+  if (rows.length && rows.every((r) => r.balance?.external !== undefined)) {
+    const sum = rows.reduce((v, r) => v + r.balance!.external!, 0);
+    const bounded = rows.some((r) => r.balance?.upperBound);
+    total.external = { usage: sum, share: sum > 0 ? 100 : null, note: "", upperBound: bounded };
+    for (const row of rows) {
+      const usage = row.balance!.external!;
+      row.external = {
+        usage,
+        share: sum > 0 ? (100 * usage) / sum : null,
+        note: "",
+        upperBound: row.balance?.upperBound,
+      };
+    }
+  }
   rows.sort((a, b) => (b.tokens?.usage ?? -1) - (a.tokens?.usage ?? -1));
   return [total, ...rows];
 }
@@ -236,6 +304,8 @@ export function channelKeyReportFrame(
               name: row.name,
               target,
               actual,
+              history: row.cost?.history ?? [],
+              external: row.external?.share ?? null,
               delta: actual !== null && target !== null ? actual - target : null,
             };
           })
@@ -243,6 +313,8 @@ export function channelKeyReportFrame(
         routingComparison.push({
           channel: channel.total.channel,
           unconfirmed: channel.total.cost?.unconfirmed ?? 0,
+          upperBound: channel.total.external?.upperBound ?? false,
+          classification: costClassification(channel.total.cost),
           items,
         });
       }
@@ -287,10 +359,19 @@ export function channelKeyReportFrame(
       i18n.t("Decrease share"),
       "purple",
     ],
+    [
+      "external",
+      "Estimated external usage",
+      i18n.t("Estimated external usage"),
+      "Estimated external share",
+      i18n.t("Estimated external share"),
+      "orange",
+    ],
   ] as const;
   for (const [kind, name, displayNameFromDS, share, shareLabel, color] of columns) {
     const tokens = kind === "tokens";
-    const width = { tokens: 80, cost: 146, balance: 120 }[kind];
+    if (kind === "external" && !rows.some((r) => r.external)) continue;
+    const width = { tokens: 80, cost: 146, balance: 120, external: 125 }[kind];
     fields.push(
       {
         name,
@@ -328,15 +409,22 @@ export function channelKeyReportFrame(
     const costNote = row.cost?.unconfirmed
       ? i18n.t("Unconfirmed: {{requests}}", { requests: row.cost.unconfirmed })
       : row.cost?.note;
-    return [...new Set([row.tokens?.note, costNote, row.balance?.note].filter(Boolean))].join(
-      " · ",
-    );
+    return [
+      ...new Set(
+        [
+          row.tokens?.note,
+          costClassification(row.cost) || costNote,
+          row.balance?.note,
+          row.external?.upperBound ? i18n.t("External usage is an upper bound") : undefined,
+        ].filter(Boolean),
+      ),
+    ].join(" · ");
   });
   if (notes.some(Boolean)) {
     fields.push({
       name: "Note",
       type: FieldType.string,
-      config: { displayNameFromDS: i18n.t("Note"), custom: { minWidth: 120 } },
+      config: { displayNameFromDS: i18n.t("Note"), custom: { minWidth: 225, wrapText: true } },
       values: notes,
     });
   }
