@@ -32,6 +32,7 @@ import { getTurnCapture, type RecordedTurn, type TurnCapture } from './api'
 import { recordedTurnSources } from './transcript'
 
 function useRecordedCapture(
+  cache: Map<string, TurnCapture>,
   traceId?: string,
   onPartial?: (capture: TurnCapture) => void
 ) {
@@ -44,8 +45,30 @@ function useRecordedCapture(
       user?.role,
       traceId,
     ],
+    initialData: traceId ? cache.get(traceId) : undefined,
     queryFn: traceId
-      ? ({ signal }) => getTurnCapture(traceId, signal, onPartial)
+      ? async ({ signal }) => {
+          const value = await getTurnCapture(traceId, signal, onPartial)
+          signal.throwIfAborted()
+          // Retain only a few completed neighbors in the open conversation.
+          // Large payloads and partial reads must not accumulate while browsing.
+          const bytes = value.sources.reduce(
+            (sum, source) => sum + source.leg.body_size,
+            0
+          )
+          if (
+            bytes <= 4 * 1024 * 1024 &&
+            value.sources.length > 0 &&
+            value.sources.every((s) => !s.leg.truncated)
+          ) {
+            cache.set(traceId, value)
+            if (cache.size > 4) {
+              const oldest = cache.keys().next().value
+              if (oldest !== undefined) cache.delete(oldest)
+            }
+          }
+          return value
+        }
       : skipToken,
     enabled: Boolean(traceId && user && user.role >= ROLE.ADMIN),
     retry: false,
@@ -58,13 +81,15 @@ function useRecordedCapture(
 export function RecordedTurnBody({
   turn,
   previousTurn,
+  cache,
 }: {
   turn: RecordedTurn
   previousTurn?: RecordedTurn
+  cache: Map<string, TurnCapture>
 }) {
   const { t } = useTranslation()
   const [partial, setPartial] = useState<TurnCapture>()
-  const current = useRecordedCapture(turn.trace_id, setPartial)
+  const current = useRecordedCapture(cache, turn.trace_id, setPartial)
   const priorId =
     previousTurn?.conversation_id === turn.conversation_id
       ? previousTurn.trace_id
@@ -78,7 +103,7 @@ export function RecordedTurnBody({
       s.leg.direction.endsWith('_request') &&
       s.messages.some((m) => m.role === 'assistant' || m.role === 'tool')
   )
-  const previous = useRecordedCapture(hasHistory ? priorId : undefined)
+  const previous = useRecordedCapture(cache, hasHistory ? priorId : undefined)
   const sources = useMemo(() => {
     if (!capture) return []
     return recordedTurnSources(capture, previous.data)

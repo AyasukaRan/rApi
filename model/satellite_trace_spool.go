@@ -441,9 +441,11 @@ func readSatelliteTraceSpool(ctx context.Context, value string) (string, error) 
 
 // The caller must hold withSatelliteTraceSpoolLock; do not acquire it again.
 // Removing an absent file is safe when retrying an already committed cleanup.
-func removeSatelliteTraceSpoolIDLocked(id string) error {
-	if !satelliteTraceSpoolValidID(id) {
-		return errors.New("satellite trace spool ID is invalid")
+func removeSatelliteTraceSpoolIDsLocked(ids ...string) error {
+	for _, id := range ids {
+		if !satelliteTraceSpoolValidID(id) {
+			return errors.New("satellite trace spool ID is invalid")
+		}
 	}
 	directory, err := satelliteTraceSpoolDirectory()
 	if err != nil {
@@ -454,9 +456,11 @@ func removeSatelliteTraceSpoolIDLocked(id string) error {
 		return errors.New("satellite trace spool directory cannot be opened")
 	}
 	defer root.Close()
-	for _, suffix := range []string{".gz", ".tmp"} {
-		if err := root.Remove(id + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return errors.New("satellite trace spool file removal failed")
+	for _, id := range ids {
+		for _, suffix := range []string{".gz", ".tmp"} {
+			if err := root.Remove(id + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return errors.New("satellite trace spool file removal failed")
+			}
 		}
 	}
 	dir, err := root.Open(".")

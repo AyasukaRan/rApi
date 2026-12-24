@@ -149,6 +149,40 @@ type conversationSummary struct {
 	Greeting   int
 }
 
+// ListTraceConversationClients jumps from one distinct client to the next on
+// the optional PostgreSQL index. Without that index, do one portable DISTINCT
+// instead of issuing a full scan for each client name.
+func ListTraceConversationClients(ctx context.Context) ([]string, error) {
+	db := LOG_DB.WithContext(ctx)
+	clients := []string{}
+	if db.Dialector.Name() == "postgres" {
+		table := db.NamingStrategy.TableName("request_traces")
+		var ready bool
+		if err := db.Raw("SELECT EXISTS(SELECT 1 FROM pg_index WHERE indrelid = to_regclass(?) AND indexrelid = to_regclass(?) AND indisvalid AND indisready)", table, "idx_trace_conversation_clients").Scan(&ready).Error; err != nil {
+			return nil, err
+		}
+		if ready {
+			var name strings.Builder
+			db.Dialector.QuoteTo(&name, table)
+			q := `WITH RECURSIVE clients(name, n) AS (
+			  (SELECT conversation_client, 1 FROM ` + name.String() + ` WHERE direction = ? AND conversation_client > '' ORDER BY conversation_client LIMIT 1)
+			  UNION ALL
+			  SELECT next_client.conversation_client, clients.n + 1 FROM clients
+			  CROSS JOIN LATERAL (
+			    SELECT conversation_client FROM ` + name.String() + `
+			    WHERE direction = ? AND conversation_client > '' AND conversation_client > clients.name
+			    ORDER BY conversation_client LIMIT 1
+			  ) AS next_client WHERE clients.n < 500
+			) SELECT name FROM clients ORDER BY name`
+			err := db.Raw(q, TraceDirectionClientRequest, TraceDirectionClientRequest).Scan(&clients).Error
+			return clients, err
+		}
+	}
+	err := db.Model(&RequestTrace{}).Where("direction = ? AND conversation_client > ''", TraceDirectionClientRequest).
+		Distinct("conversation_client").Order("conversation_client").Limit(500).Pluck("conversation_client", &clients).Error
+	return clients, err
+}
+
 func ListTraceConversations(ctx context.Context, cursor TraceConversationCursor, limit int, filters ...TraceConversationFilter) ([]TraceConversation, error) {
 	var filter TraceConversationFilter
 	if len(filters) > 0 {
@@ -156,7 +190,7 @@ func ListTraceConversations(ctx context.Context, cursor TraceConversationCursor,
 	}
 	db := LOG_DB.WithContext(ctx)
 	if filter.UserID > 0 {
-		db = db.Where("conversation_user_id = ?", filter.UserID).Session(&gorm.Session{})
+		db = db.Where("conversation_user_id > 0 AND conversation_user_id = ?", filter.UserID).Session(&gorm.Session{})
 	}
 	var conditions []string
 	var args []any
@@ -188,9 +222,133 @@ func ListTraceConversations(ctx context.Context, cursor TraceConversationCursor,
 			return nil, err
 		}
 	}
+	threads, err := filter.conversationThreads(db, cursor, limit, rows, match, args)
+	if err != nil {
+		return nil, err
+	}
+	rows = append(rows, threads...)
+	slices.SortFunc(rows, func(a, b conversationSummary) int {
+		order := cmp.Or(cmp.Compare(filter.SortValue(a.TraceConversation), filter.SortValue(b.TraceConversation)), strings.Compare(a.ConversationID, b.ConversationID))
+		if filter.SortOrder == "asc" {
+			return order
+		}
+		return -order
+	})
+	rows = rows[:min(len(rows), limit)]
+
+	items := make([]TraceConversation, 0, len(rows))
+	if len(rows) == 0 {
+		return items, nil
+	}
+	// Project labels only for the current page, including the original title of
+	// the parent thread when a child produced the latest activity.
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.FirstTrace)
+	}
+	var labels []RequestTrace
+	if err := db.Select("trace_id, conversation_title, conversation_model, conversation_client, conversation_parent_key, conversation_agent").
+		Where("trace_id IN ? AND direction = ?", ids, TraceDirectionClientRequest).Find(&labels).Error; err != nil {
+		return nil, err
+	}
+	byTrace := make(map[string]RequestTrace, len(labels))
+	for _, label := range labels {
+		byTrace[label.TraceId] = label
+	}
+	for _, row := range rows {
+		label := byTrace[row.FirstTrace]
+		row.Title, row.ModelName = label.ConversationTitle, label.ConversationModel
+		row.ParentID, row.AgentName = label.ConversationParentKey, label.ConversationAgent
+		if label.ConversationClient != nil {
+			row.ClientTool = *label.ConversationClient
+		}
+		items = append(items, row.TraceConversation)
+	}
+	return items, nil
+}
+
+type conversationEdge struct {
+	ConversationKey       string
+	ConversationParentKey string
+}
+
+// The first or last turn of any competing thread (including a child turn)
+// must lie between the cursor and the last standalone result. Include both
+// boundary seconds: ties are resolved by the root ID only after aggregation.
+// nil means the normal unrestricted query, an empty slice means no threads.
+func (f TraceConversationFilter) pageThreadKeys(db *gorm.DB, cursor TraceConversationCursor, singles []conversationSummary, limit int) ([]string, error) {
+	if limit <= 0 || len(singles) < limit || f.SortBy == "turn_count" || db.Dialector.Name() == "clickhouse" {
+		return nil, nil
+	}
+	bound := singles[limit-1].UpdatedAt
+	query := db.Model(&RequestTrace{}).Where("direction = ? AND conversation_key <> '' AND conversation_key <> trace_id", TraceDirectionClientRequest)
+	if f.SortOrder == "asc" {
+		query = query.Where("created_at <= ?", bound)
+		if cursor.ID != "" {
+			query = query.Where("created_at >= ?", cursor.Time)
+		}
+	} else {
+		until := cursor.Snapshot
+		if cursor.ID != "" {
+			until = min(until, cursor.Time)
+		}
+		query = query.Where("created_at BETWEEN ? AND ?", bound, until)
+	}
+	// Never drop candidates to meet an SQL parameter limit.
+	const maxKeys = 256
+	keys := []string{}
+	if err := query.Distinct("conversation_key").Limit(maxKeys+1).Pluck("conversation_key", &keys).Error; err != nil {
+		return nil, err
+	}
+	if len(keys) > maxKeys {
+		return nil, nil
+	}
+	return keys, nil
+}
+
+// Include the complete connected components before resolving conflicting,
+// missing or cross-account parent claims. Unrelated trees cannot affect this page.
+func conversationFamilyKeys(candidates []string, edges []conversationEdge) []string {
+	if candidates == nil {
+		keys := make([]string, 0, len(edges)*2)
+		for _, edge := range edges {
+			keys = append(keys, edge.ConversationKey, edge.ConversationParentKey)
+		}
+		slices.Sort(keys)
+		return slices.Compact(keys)
+	}
+	if len(edges) == 0 {
+		return candidates
+	}
+	neighbors := make(map[string][]string)
+	for _, edge := range edges {
+		child, parent := edge.ConversationKey, edge.ConversationParentKey
+		neighbors[child] = append(neighbors[child], parent)
+		neighbors[parent] = append(neighbors[parent], child)
+	}
+	seen := make(map[string]bool, len(candidates))
+	for _, k := range candidates {
+		seen[k] = true
+	}
+	for i := 0; i < len(candidates); i++ {
+		for _, k := range neighbors[candidates[i]] {
+			if !seen[k] {
+				seen[k] = true
+				candidates = append(candidates, k)
+			}
+		}
+	}
+	return candidates
+}
+
+func (filter TraceConversationFilter) conversationThreads(db *gorm.DB, cursor TraceConversationCursor, limit int, singles []conversationSummary, match string, args []any) ([]conversationSummary, error) {
+	candidates, err := filter.pageThreadKeys(db, cursor, singles, limit)
+	if err != nil || candidates != nil && len(candidates) == 0 {
+		return nil, err
+	}
 	// Session IDs have the server-issued c_ prefix. An explicit range uses the
 	// (direction, conversation_key, created_at) index even on non-C collations.
-	threads := db.Model(&RequestTrace{}).Where("direction = ? AND created_at <= ? AND conversation_key >= ? AND conversation_key < ? AND conversation_key <> trace_id",
+	threads := db.Model(&RequestTrace{}).Where("direction = ? AND created_at <= ? AND conversation_key >= ? AND conversation_key < ? AND conversation_key <> '' AND conversation_key <> trace_id",
 		TraceDirectionClientRequest, cursor.Snapshot, "c_", "d").Session(&gorm.Session{})
 	summaryFields := "conversation_key AS conversation_id, MIN(trace_id) AS first_trace, MIN(created_at) AS started_at, MAX(created_at) AS updated_at, COUNT(*) AS turn_count, MAX(conversation_user_id) AS user_id"
 	// Compute matches without removing nonmatching turns from counts, dates, or graph edges.
@@ -204,44 +362,38 @@ func ListTraceConversations(ctx context.Context, cursor TraceConversationCursor,
 	// one-request conversations stay on the database's bounded pagination path.
 	linked := db.Model(&RequestTrace{}).Where("direction = ? AND created_at <= ? AND conversation_user_id > 0 AND conversation_parent_key > ''",
 		TraceDirectionClientRequest, cursor.Snapshot).Session(&gorm.Session{})
-	var edges []struct {
-		ConversationKey       string
-		ConversationParentKey string
-	}
+	var edges []conversationEdge
 	if err := linked.Distinct("conversation_key", "conversation_parent_key").
 		Order("conversation_key, conversation_parent_key").Find(&edges).Error; err != nil {
 		return nil, err
 	}
-	summaries := threads.Select(summaryFields, args...).Group("conversation_key")
-	if len(edges) > 0 {
-		summaries = summaries.Where("conversation_key NOT IN (?) AND conversation_key NOT IN (?)", linked.Select("conversation_key"), linked.Select("conversation_parent_key"))
-	}
-	page := LOG_DB.WithContext(ctx).Table("(?) AS grouped", summaries)
-	if match != "" {
-		page = page.Where("matched > 0")
-	}
-	if filter.MinTurns > 0 {
-		page = page.Where("turn_count >= ?", filter.MinTurns)
-	}
-	if filter.MaxTurns > 0 {
-		page = page.Where("turn_count <= ?", filter.MaxTurns)
-	}
-	if filter.HideGreetings {
-		page = page.Where("greeting = 0")
-	}
-	var independentThreads []conversationSummary
-	if err := filter.page(page, cursor, false, limit).Scan(&independentThreads).Error; err != nil {
-		return nil, err
-	}
-	rows = append(rows, independentThreads...)
-	if len(edges) > 0 {
-		keys := make([]string, 0, len(edges)*2)
-		for _, edge := range edges {
-			keys = append(keys, edge.ConversationKey, edge.ConversationParentKey)
+	var rows []conversationSummary
+	if candidates == nil {
+		summaries := threads.Select(summaryFields, args...).Group("conversation_key")
+		if len(edges) > 0 {
+			summaries = summaries.Where("conversation_key NOT IN (?) AND conversation_key NOT IN (?)", linked.Select("conversation_key"), linked.Select("conversation_parent_key"))
 		}
-		slices.Sort(keys)
+		page := db.Session(&gorm.Session{NewDB: true}).Table("(?) AS grouped", summaries)
+		if match != "" {
+			page = page.Where("matched > 0")
+		}
+		if filter.MinTurns > 0 {
+			page = page.Where("turn_count >= ?", filter.MinTurns)
+		}
+		if filter.MaxTurns > 0 {
+			page = page.Where("turn_count <= ?", filter.MaxTurns)
+		}
+		if filter.HideGreetings {
+			page = page.Where("greeting = 0")
+		}
+		if err := filter.page(page, cursor, false, limit).Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+	}
+	keys := conversationFamilyKeys(candidates, edges)
+	if len(keys) > 0 {
 		nodes := make(map[string]conversationSummary)
-		for batch := range slices.Chunk(slices.Compact(keys), 256) {
+		for batch := range slices.Chunk(keys, 256) {
 			var matches []conversationSummary
 			if err := threads.Where("conversation_key IN ?", batch).Select(summaryFields, args...).Group("conversation_key").Scan(&matches).Error; err != nil {
 				return nil, err
@@ -300,44 +452,7 @@ func ListTraceConversations(ctx context.Context, cursor TraceConversationCursor,
 			rows = append(rows, total)
 		}
 	}
-	slices.SortFunc(rows, func(a, b conversationSummary) int {
-		order := cmp.Or(cmp.Compare(filter.SortValue(a.TraceConversation), filter.SortValue(b.TraceConversation)), strings.Compare(a.ConversationID, b.ConversationID))
-		if filter.SortOrder == "asc" {
-			return order
-		}
-		return -order
-	})
-	rows = rows[:min(len(rows), limit)]
-
-	items := make([]TraceConversation, 0, len(rows))
-	if len(rows) == 0 {
-		return items, nil
-	}
-	// Project labels only for the current page, including the original title of
-	// the parent thread when a child produced the latest activity.
-	ids := make([]string, 0, len(rows))
-	for _, row := range rows {
-		ids = append(ids, row.FirstTrace)
-	}
-	var labels []RequestTrace
-	if err := db.Select("trace_id, conversation_title, conversation_model, conversation_client, conversation_parent_key, conversation_agent").
-		Where("trace_id IN ? AND direction = ?", ids, TraceDirectionClientRequest).Find(&labels).Error; err != nil {
-		return nil, err
-	}
-	byTrace := make(map[string]RequestTrace, len(labels))
-	for _, label := range labels {
-		byTrace[label.TraceId] = label
-	}
-	for _, row := range rows {
-		label := byTrace[row.FirstTrace]
-		row.Title, row.ModelName = label.ConversationTitle, label.ConversationModel
-		row.ParentID, row.AgentName = label.ConversationParentKey, label.ConversationAgent
-		if label.ConversationClient != nil {
-			row.ClientTool = *label.ConversationClient
-		}
-		items = append(items, row.TraceConversation)
-	}
-	return items, nil
+	return rows, nil
 }
 
 // Resolve a recorded thread ancestry once. If a client supplied a cycle, keep

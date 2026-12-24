@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -122,8 +123,51 @@ func queueAcknowledgedSatelliteTraceSpoolCleanup(tx *gorm.DB, ids []int) error {
 	return nil
 }
 
-// CleanupSatelliteTraceSpool only owns satellite diagnostic files. Accounting,
-// usage records and unacknowledged deliveries never depend on its success.
+const SatelliteTraceCleanupBatch = 256
+
+// CleanupAcknowledgedSatelliteTraceSpool consumes only durable ACK receipts.
+// Publication and ACK exchange the live and cleanup receipts atomically.
+// Directory sync precedes receipt deletion so retries after a crash are safe.
+func CleanupAcknowledgedSatelliteTraceSpool(ctx context.Context) (int, error) {
+	if !common.IsSatellite() || strings.TrimSpace(os.Getenv("SATELLITE_TRACE_SPOOL_DIR")) == "" {
+		return 0, nil
+	}
+	node := common.SatelliteNodeID()
+	if LOG_DB == nil || !validSatelliteNodeID(node) {
+		return 0, errors.New("satellite trace spool cleanup unavailable")
+	}
+	db := satelliteLogStore(LOG_DB).WithContext(ctx)
+	var ids []string
+	if err := db.Model(&SatelliteLogReceipt{}).
+		Where("source_node = ? AND kind = ? AND target_id > 0", node, satelliteLocalSpoolCleanupKind).
+		Order("source_id").Limit(SatelliteTraceCleanupBatch).Pluck("source_id", &ids).Error; err != nil || len(ids) == 0 {
+		return 0, err
+	}
+	// Fail closed on contradictory metadata, even during a mixed-version rollout.
+	var live int64
+	if err := db.Model(&SatelliteLogReceipt{}).Where("source_node = ? AND kind = ? AND source_id IN ?", node, satelliteLocalSpoolKind, ids).Count(&live).Error; err != nil {
+		return 0, err
+	}
+	if live != 0 {
+		return 0, errors.New("acknowledged satellite trace spool still has live references")
+	}
+	// Hold the directory lock for short groups of unlinks only. In particular,
+	// neither database latency nor the orphan sweep can delay new publications.
+	for group := range slices.Chunk(ids, 16) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if err := withSatelliteTraceSpoolLock(func() error {
+			return removeSatelliteTraceSpoolIDsLocked(group...)
+		}); err != nil {
+			return 0, err
+		}
+	}
+	result := db.Where("source_node = ? AND kind = ? AND source_id IN ?", node, satelliteLocalSpoolCleanupKind, ids).Delete(&SatelliteLogReceipt{})
+	return int(result.RowsAffected), result.Error
+}
+
+// CleanupSatelliteTraceSpool checks abandoned publications independently of ACKs.
 func CleanupSatelliteTraceSpool(ctx context.Context, afterID string) (string, int, error) {
 	if !common.IsSatellite() || strings.TrimSpace(os.Getenv("SATELLITE_TRACE_SPOOL_DIR")) == "" {
 		return "", 0, nil
@@ -133,27 +177,7 @@ func CleanupSatelliteTraceSpool(ctx context.Context, afterID string) (string, in
 		return afterID, 0, errors.New("satellite trace spool cleanup unavailable")
 	}
 	db := satelliteLogStore(LOG_DB).WithContext(ctx)
-	var receipts []SatelliteLogReceipt
-	if err := db.Where("source_node = ? AND kind = ?", node, satelliteLocalSpoolCleanupKind).
-		Order("source_id").Limit(64).Find(&receipts).Error; err != nil {
-		return afterID, 0, err
-	}
 	deleted := 0
-	for _, receipt := range receipts {
-		if err := ctx.Err(); err != nil {
-			return afterID, deleted, err
-		}
-		err := withSatelliteTraceSpoolLock(func() error {
-			if err := removeSatelliteTraceSpoolIDLocked(receipt.SourceID); err != nil {
-				return err
-			}
-			return db.Where("source_node = ? AND kind = ? AND source_id = ?", node, satelliteLocalSpoolCleanupKind, receipt.SourceID).Delete(&SatelliteLogReceipt{}).Error
-		})
-		if err != nil {
-			return afterID, deleted, err
-		}
-		deleted++
-	}
 	var staged []SatelliteLogReceipt
 	if err := db.Where("source_node = ? AND kind = ? AND target_id = ? AND created_at < ?", node, satelliteLocalSpoolKind, 0, time.Now().Unix()-3600).
 		Order("source_id").Limit(64).Find(&staged).Error; err != nil {
@@ -237,7 +261,7 @@ func reclaimSatelliteTraceSpoolOrphan(db *gorm.DB, node, id string) (bool, error
 	if err != nil || !reclaim {
 		return false, err
 	}
-	if err := removeSatelliteTraceSpoolIDLocked(id); err != nil {
+	if err := removeSatelliteTraceSpoolIDsLocked(id); err != nil {
 		return false, err
 	}
 	return true, nil

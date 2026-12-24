@@ -16,15 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { defaultRangeExtractor, useVirtualizer } from '@tanstack/react-virtual'
 import { ChevronDown, ChevronRight } from 'lucide-react'
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
 import { formatTimestampToDate } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
-import type { RecordedTurn } from './api'
+import type { RecordedTurn, TurnCapture } from './api'
 import { RecordedTurnBody } from './recorded-turn-body'
 
 const laneColors = [
@@ -121,6 +122,7 @@ function layoutTimeline(turns: RecordedTurn[], root: string) {
   }
   return {
     ordered,
+    indices: new Map(ordered.map((turn, index) => [turn.trace_id, index])),
     threads,
     previousTurns,
     lanes: laneStartRows.length + 1,
@@ -139,8 +141,39 @@ export function ConversationTimeline(props: {
   const [expanded, setExpanded] = useState<string | null>(
     () => graph.ordered[0]?.trace_id ?? null
   )
+  const [cache] = useState(() => new Map<string, TurnCapture>())
   const list = useRef<HTMLDivElement>(null)
   const canvas = useRef<SVGSVGElement>(null)
+  const focusTarget = useRef<string | null>(null)
+  const openIndex = expanded ? graph.indices.get(expanded) : undefined
+  const windowed =
+    graph.ordered.length > 60 && typeof ResizeObserver !== 'undefined'
+  const itemKey = useCallback(
+    (i: number) => graph.ordered[i].trace_id,
+    [graph.ordered]
+  )
+  const virtualizer = useVirtualizer({
+    count: graph.ordered.length,
+    enabled: windowed,
+    getScrollElement: () => list.current?.parentElement ?? null,
+    getItemKey: itemKey,
+    estimateSize: () => 40,
+    initialRect: { width: 900, height: 600 },
+    overscan: 8,
+    useFlushSync: false,
+    rangeExtractor(range) {
+      const visible = defaultRangeExtractor(range)
+      // The open body owns an in-flight request and its scroll position.
+      if (openIndex !== undefined && !visible.includes(openIndex)) {
+        if (openIndex < range.startIndex) visible.unshift(openIndex)
+        else visible.push(openIndex)
+      }
+      return visible
+    },
+  })
+  const visibleRows = windowed
+    ? virtualizer.getVirtualItems().map((row) => row.index)
+    : graph.ordered.map((_, i) => i)
   const [layout, setLayout] = useState<{ width: number; centers: number[] }>({
     width: 0,
     centers: [],
@@ -149,9 +182,9 @@ export function ConversationTimeline(props: {
     const container = list.current
     const svg = canvas.current
     if (!container || !svg) return
-    const headers = [
-      ...container.querySelectorAll<HTMLElement>('[data-timeline-event]'),
-    ]
+    const headers = windowed
+      ? []
+      : [...container.querySelectorAll<HTMLElement>('[data-timeline-event]')]
     const measure = () => {
       const rect = svg.getBoundingClientRect()
       const centers = headers.map((header) => {
@@ -175,12 +208,40 @@ export function ConversationTimeline(props: {
       if (header.parentElement) observer.observe(header.parentElement)
     }
     return () => observer.disconnect()
-  }, [graph, expanded])
+  }, [graph, expanded, windowed])
+
+  const selectTurn = (next: string | null) => {
+    if (windowed && openIndex !== undefined) {
+      virtualizer.resizeItem(openIndex, 40)
+    }
+    focusTarget.current = next
+    setExpanded(next)
+  }
+  useLayoutEffect(() => {
+    const target = focusTarget.current
+    if (!target || target !== expanded || openIndex === undefined) return
+    focusTarget.current = null
+    const button = list.current?.querySelector<HTMLButtonElement>(
+      '[data-timeline-event][aria-expanded="true"]'
+    )
+    const viewport = list.current?.parentElement
+    if (!button || !viewport) return
+    button.focus({ preventScroll: true })
+    const rect = button.getBoundingClientRect()
+    const bounds = viewport.getBoundingClientRect()
+    if (rect.top < bounds.top || rect.bottom > bounds.bottom - 100) {
+      if (windowed) virtualizer.scrollToIndex(openIndex, { align: 'start' })
+      else viewport.scrollTop += rect.top - bounds.top - 8
+    }
+  }, [expanded, openIndex, virtualizer, windowed])
 
   // The SVG and timeline occupy the same grid rows. All paths and nodes use
   // the measured center of the event header, even after an image or tool opens.
   const x = (lane: number) => ((lane + 0.5) / graph.lanes) * layout.width
-  const center = (row: number) => layout.centers[row]
+  const center = (row: number) =>
+    windowed
+      ? virtualizer.measurementsCache[row].start + 20
+      : layout.centers[row]
   const joinY = (thread: ThreadLane) =>
     center(thread.forkRow) + (thread.anchor ? 0 : 12)
   const bottoms = new Map<string, number>()
@@ -202,6 +263,8 @@ export function ConversationTimeline(props: {
       className='relative isolate grid min-w-0 content-start px-1'
       style={{
         gridTemplateColumns: `min(30%, ${graph.lanes * 14 + 6}px) minmax(0, 1fr)`,
+        height: windowed ? virtualizer.getTotalSize() : undefined,
+        gridTemplateRows: windowed ? '100%' : undefined,
       }}
     >
       <svg
@@ -209,62 +272,69 @@ export function ConversationTimeline(props: {
         aria-hidden='true'
         data-timeline-graph=''
         className='pointer-events-none absolute inset-0 col-start-1 col-end-2 h-full w-full overflow-visible'
-        style={{ gridRow: `1 / span ${Math.max(1, graph.ordered.length)}` }}
+        style={{
+          gridRow: windowed
+            ? 1
+            : `1 / span ${Math.max(1, graph.ordered.length)}`,
+        }}
         fill='none'
         strokeWidth='2'
         strokeLinecap='round'
       >
-        {layout.width > 0 && layout.centers.length === graph.ordered.length && (
-          <>
-            {Array.from(graph.threads.values(), (thread) => {
-              const parent = graph.threads.get(thread.parent)
-              const lane = x(thread.lane)
-              const top = center(thread.firstRow)
-              const bottom = Math.max(
-                center(thread.lastRow),
-                bottoms.get(thread.id) ?? 0
-              )
-              let path = `M ${lane} ${top} V ${bottom}`
-              if (parent) {
-                const parentX = x(parent.lane)
-                const end = joinY(thread)
-                const bend = Math.min(thread.anchor ? 18 : 12, end - top)
-                path = `M ${lane} ${top} V ${end - bend} C ${lane} ${end - bend / 2} ${parentX} ${end - bend / 2} ${parentX} ${end}`
-              }
-              return (
-                <path
-                  key={thread.id}
-                  data-thread={thread.id}
-                  d={path}
-                  className={laneColors[thread.lane % laneColors.length]}
-                  stroke='currentColor'
-                />
-              )
-            })}
-            {graph.ordered.map((turn, row) => {
-              const thread = graph.threads.get(turn.conversation_id)
-              if (!thread) return null
-              return (
-                <circle
-                  key={turn.trace_id}
-                  data-event={turn.trace_id}
-                  cx={x(thread.lane)}
-                  cy={center(row)}
-                  r='4'
-                  stroke='currentColor'
-                  className={cn(
-                    laneColors[thread.lane % laneColors.length],
-                    turn.trace_id === expanded
-                      ? 'fill-current'
-                      : 'fill-background'
-                  )}
-                />
-              )
-            })}
-          </>
-        )}
+        {layout.width > 0 &&
+          (windowed || layout.centers.length === graph.ordered.length) && (
+            <>
+              {Array.from(graph.threads.values(), (thread) => {
+                const parent = graph.threads.get(thread.parent)
+                const lane = x(thread.lane)
+                const top = center(thread.firstRow)
+                const bottom = Math.max(
+                  center(thread.lastRow),
+                  bottoms.get(thread.id) ?? 0
+                )
+                let path = `M ${lane} ${top} V ${bottom}`
+                if (parent) {
+                  const parentX = x(parent.lane)
+                  const end = joinY(thread)
+                  const bend = Math.min(thread.anchor ? 18 : 12, end - top)
+                  path = `M ${lane} ${top} V ${end - bend} C ${lane} ${end - bend / 2} ${parentX} ${end - bend / 2} ${parentX} ${end}`
+                }
+                return (
+                  <path
+                    key={thread.id}
+                    data-thread={thread.id}
+                    d={path}
+                    className={laneColors[thread.lane % laneColors.length]}
+                    stroke='currentColor'
+                  />
+                )
+              })}
+              {visibleRows.map((row) => {
+                const turn = graph.ordered[row]
+                const thread = graph.threads.get(turn.conversation_id)
+                if (!thread) return null
+                return (
+                  <circle
+                    key={turn.trace_id}
+                    data-event={turn.trace_id}
+                    cx={x(thread.lane)}
+                    cy={center(row)}
+                    r='4'
+                    stroke='currentColor'
+                    className={cn(
+                      laneColors[thread.lane % laneColors.length],
+                      turn.trace_id === expanded
+                        ? 'fill-current'
+                        : 'fill-background'
+                    )}
+                  />
+                )
+              })}
+            </>
+          )}
       </svg>
-      {graph.ordered.map((turn, index) => {
+      {visibleRows.map((index) => {
+        const turn = graph.ordered[index]
         const thread = graph.threads.get(turn.conversation_id)
         if (!thread) return null
         const parent = graph.threads.get(thread.parent)
@@ -275,8 +345,22 @@ export function ConversationTimeline(props: {
           <div
             key={turn.trace_id}
             role='listitem'
-            className='col-start-2 min-w-0 pl-2'
-            style={{ gridRow: index + 1 }}
+            aria-posinset={index + 1}
+            aria-setsize={graph.ordered.length}
+            data-index={index}
+            ref={windowed ? virtualizer.measureElement : undefined}
+            className='col-start-2 col-end-3 min-w-0 pl-2'
+            style={
+              windowed
+                ? {
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${virtualizer.measurementsCache[index].start}px)`,
+                  }
+                : { gridRow: index + 1 }
+            }
           >
             <Button
               data-timeline-event=''
@@ -286,7 +370,7 @@ export function ConversationTimeline(props: {
               aria-expanded={open}
               aria-controls={open ? `turn-${turn.trace_id}` : undefined}
               className='h-auto min-h-10 w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left'
-              onClick={() => setExpanded(open ? null : turn.trace_id)}
+              onClick={() => selectTurn(open ? null : turn.trace_id)}
             >
               <span className={cn('truncate text-sm font-semibold', color)}>
                 {label(thread)}
@@ -327,10 +411,7 @@ export function ConversationTimeline(props: {
                     onClick={() => {
                       const anchor = thread.anchor
                       if (!anchor) return
-                      setExpanded(anchor.trace_id)
-                      document
-                        .getElementById(`event-${anchor.trace_id}`)
-                        ?.focus()
+                      selectTurn(anchor.trace_id)
                     }}
                   >
                     {t('Parent thread: {{name}}', { name: label(parent) })}
@@ -338,6 +419,7 @@ export function ConversationTimeline(props: {
                 )}
                 <RecordedTurnBody
                   turn={turn}
+                  cache={cache}
                   previousTurn={graph.previousTurns.get(turn.trace_id)}
                 />
               </div>

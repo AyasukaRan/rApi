@@ -862,9 +862,15 @@ func TestSatelliteTraceSpoolDatabaseMatrix(t *testing.T) {
 			assert.Empty(t, failed.BodyEncoding)
 			assert.True(t, failed.Truncated)
 			require.FileExists(t, filepath.Join(directory, refs[0].ID+".gz"), "ACK commits cleanup metadata before deleting files")
-			_, deleted, err = CleanupSatelliteTraceSpool(ctx, "")
+			// A previous cleanup may have synced the directory and crashed
+			// before clearing its receipts. A retry must finish the entire batch.
+			require.NoError(t, os.Remove(filepath.Join(directory, refs[1].ID+".gz")))
+			deleted, err = CleanupAcknowledgedSatelliteTraceSpool(ctx)
 			require.NoError(t, err)
 			assert.Equal(t, 3, deleted)
+			deleted, err = CleanupAcknowledgedSatelliteTraceSpool(ctx)
+			require.NoError(t, err)
+			assert.Zero(t, deleted)
 			for _, ref := range refs[:3] {
 				assert.NoFileExists(t, filepath.Join(directory, ref.ID+".gz"))
 			}
@@ -1174,7 +1180,7 @@ func TestSatelliteTraceSpoolCapacityBackpressure(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, body, retained)
 
-		require.NoError(t, withSatelliteTraceSpoolLock(func() error { return removeSatelliteTraceSpoolIDLocked(ref.ID) }))
+		require.NoError(t, withSatelliteTraceSpoolLock(func() error { return removeSatelliteTraceSpoolIDsLocked(ref.ID) }))
 		value, err = storeSatelliteTraceSpool(body, register)
 		require.NoError(t, err, "use compressed size: the full body fits after cleanup, exactly at the byte cap")
 		ref, err = parseSatelliteTraceSpoolRef(value)

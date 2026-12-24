@@ -116,10 +116,7 @@ func GetTraceConversationTurns(c *gin.Context) {
 }
 
 func GetTraceConversationClients(c *gin.Context) {
-	clients := []string{}
-	err := model.LOG_DB.WithContext(c.Request.Context()).Model(&model.RequestTrace{}).
-		Where("direction = ? AND conversation_client > ''", model.TraceDirectionClientRequest).
-		Distinct("conversation_client").Order("conversation_client").Limit(500).Pluck("conversation_client", &clients).Error
+	clients, err := model.ListTraceConversationClients(c.Request.Context())
 	if err != nil {
 		common.ApiError(c, err)
 		return

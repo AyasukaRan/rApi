@@ -668,6 +668,34 @@ func StartSatelliteSync(ctx context.Context) {
 	if componentSyncLaneEnabled(SatelliteSyncModeLogs) || common.ComponentEnabled(common.ComponentTrace) {
 		startComponentWorker(func() { runSatelliteCleanupWorker(ctx) })
 	}
+	if common.ComponentEnabled(common.ComponentTrace) && strings.TrimSpace(os.Getenv("SATELLITE_TRACE_SPOOL_DIR")) != "" {
+		startComponentWorker(func() { runAcknowledgedTraceCleanup(ctx) })
+	}
+}
+
+// An acknowledged request can own several spool files. Drain these independently
+// of log retention and orphan scans, with bounded bursts under sustained load.
+func runAcknowledgedTraceCleanup(ctx context.Context) {
+	for ctx.Err() == nil {
+		batch, cancel := context.WithTimeout(ctx, 2*time.Second)
+		n, err := model.CleanupAcknowledgedSatelliteTraceSpool(batch)
+		cancel()
+		delay := time.Second
+		switch {
+		case ctx.Err() != nil:
+			return
+		case err != nil:
+			common.SysError("acknowledged trace file cleanup deferred: " + err.Error())
+			delay = 5 * time.Second
+		case n >= model.SatelliteTraceCleanupBatch:
+			delay = 200 * time.Millisecond
+		case n == 0:
+			delay = 3 * time.Second
+		}
+		if !waitSatelliteSync(ctx, delay) {
+			return
+		}
+	}
 }
 
 // Delivery confirmation and local retention have separate workers. A locked

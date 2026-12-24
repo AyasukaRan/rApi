@@ -765,7 +765,67 @@ func verifyTraceConversationList(t *testing.T) {
 	assert.Equal(t, "c_orphan", page[1].ConversationID)
 	assert.Equal(t, 259, page[1].TurnCount)
 	verifyTraceConversationFilters(t)
+	verifyConversationPageBoundaries(t)
 	verifyTraceFilterBackfill(t)
+}
+
+func verifyConversationPageBoundaries(t *testing.T) {
+	t.Helper()
+	// A late grandchild moves the entire tree onto the first page. Only the
+	// old root matches the filter. One sibling predates the page entirely.
+	const owner = 808
+	traces := []*model.RequestTrace{
+		{TraceId: "dated-01", ConversationKey: "c_datedroot", CreatedAt: 300, ConversationModel: "matching", ConversationTitle: "Original"},
+		{TraceId: "dated-02", ConversationKey: "c_datedchild", ConversationParentKey: "c_datedroot", CreatedAt: 301},
+		{TraceId: "dated-03", ConversationKey: "c_datedsibling", ConversationParentKey: "c_datedroot", CreatedAt: 302},
+		{TraceId: "dated-04", ConversationKey: "c_datedleaf", ConversationParentKey: "c_datedchild", CreatedAt: 320, ConversationGreeting: true},
+		{TraceId: "dated-05", ConversationKey: "c_datedleaf", CreatedAt: 321},
+		{TraceId: "dated-06", ConversationKey: "c_datedsolo", CreatedAt: 304, ConversationModel: "matching"},
+		{TraceId: "dated-07", ConversationKey: "c_datedsolo", CreatedAt: 319},
+		{TraceId: "dated-08", ConversationKey: "c_unrelated", ConversationParentKey: "c_datedroot", ConversationUserId: owner + 1, CreatedAt: 320},
+		{TraceId: "dated-a", ConversationKey: "dated-a", CreatedAt: 319, ConversationModel: "matching"},
+		{TraceId: "dated-b", ConversationKey: "dated-b", CreatedAt: 318, ConversationModel: "matching"},
+		{TraceId: "dated-c", ConversationKey: "dated-c", CreatedAt: 317, ConversationModel: "matching"},
+		{TraceId: "dated-d", ConversationKey: "dated-d", CreatedAt: 316, ConversationModel: "matching"},
+	}
+	for _, trace := range traces {
+		trace.Direction = model.TraceDirectionClientRequest
+		if trace.ConversationUserId == 0 {
+			trace.ConversationUserId = owner
+		}
+	}
+	require.NoError(t, model.SaveRequestTraces(traces))
+	for _, tc := range []struct {
+		by, order string
+		want      []string
+	}{
+		{"updated_at", "desc", []string{"c_datedroot", "dated-a", "c_datedsolo", "dated-b", "dated-c", "dated-d"}},
+		{"updated_at", "asc", []string{"dated-d", "dated-c", "dated-b", "c_datedsolo", "dated-a", "c_datedroot"}},
+		{"started_at", "asc", []string{"c_datedroot", "c_datedsolo", "dated-d", "dated-c", "dated-b", "dated-a"}},
+		{"started_at", "desc", []string{"dated-a", "dated-b", "dated-c", "dated-d", "c_datedsolo", "c_datedroot"}},
+	} {
+		filter := model.TraceConversationFilter{UserID: owner, ModelName: "matching", HideGreetings: true, SortBy: tc.by, SortOrder: tc.order}
+		cursor := model.TraceConversationCursor{Snapshot: 320}
+		var ids []string
+		for len(ids) <= len(tc.want) {
+			page, err := model.ListTraceConversations(t.Context(), cursor, 2, filter)
+			require.NoError(t, err)
+			if len(page) == 0 {
+				break
+			}
+			for _, item := range page {
+				ids = append(ids, item.ConversationID)
+				if item.ConversationID == "c_datedroot" {
+					assert.Equal(t, 4, item.TurnCount)
+					assert.Equal(t, int64(300), item.StartedAt)
+					assert.Equal(t, int64(320), item.UpdatedAt)
+					assert.Equal(t, "Original", item.Title)
+				}
+				cursor.Time, cursor.ID = filter.SortValue(item), item.ConversationID
+			}
+		}
+		assert.Equal(t, tc.want, ids, "%s %s", tc.by, tc.order)
+	}
 }
 
 func verifyTraceConversationFilters(t *testing.T) {
@@ -900,6 +960,12 @@ func verifyTraceFilterBackfill(t *testing.T) {
 	assert.Contains(t, clients.Data, "dsprobe")
 	assert.Contains(t, clients.Data, "Codex CLI")
 	assert.NotContains(t, clients.Data, "")
+	if common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+		require.NoError(t, model.LOG_DB.Exec("CREATE INDEX idx_trace_conversation_clients ON request_traces (direction, conversation_client) WHERE conversation_client > ''").Error)
+		indexed, err := model.ListTraceConversationClients(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, clients.Data, indexed, "indexed discovery preserves order, distinct values, and exclusions")
+	}
 }
 
 func TestGreetingOnlyConversationInputs(t *testing.T) {

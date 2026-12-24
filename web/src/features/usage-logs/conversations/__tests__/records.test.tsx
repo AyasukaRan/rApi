@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 
@@ -86,6 +86,68 @@ function admin() {
   )
 }
 
+test('scrolls each pane independently and keeps the current rows while a failed page is retried', async () => {
+  const user = userEvent.setup()
+  const requested: string[] = []
+  let fail = true
+  vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+    const { cursor } = (config?.params ?? {}) as { cursor?: string }
+    const list = url === '/api/log/conversations'
+    if (!list && url !== '/api/log/conversations/turns') {
+      return { data: { success: true, data: { legs: [] } } }
+    }
+    if (cursor) requested.push(cursor)
+    if (cursor === 'older' && fail) throw new Error('offline')
+    const items = list
+      ? [record(cursor ? 'B' : 'A')]
+      : [turn(cursor ? 'Older' : 'Latest', cursor ? 10 : 20)]
+    let next = list ? 'more' : 'older'
+    if (cursor) next = ''
+    return { data: { success: true, data: { items, next_cursor: next } } }
+  })
+  admin()
+  const first = await screen.findByRole('button', { name: /Discussion A/ })
+  const list = first.parentElement
+  if (!list) throw new Error('Conversation list missing')
+  Object.defineProperties(list, {
+    clientHeight: { value: 320 },
+    scrollHeight: { value: 1300 },
+  })
+  fireEvent.scroll(list, { target: { scrollTop: 120 } })
+  expect(requested).toEqual([])
+  fireEvent.scroll(list, { target: { scrollTop: 860 } })
+  fireEvent.scroll(list, { target: { scrollTop: 920 } })
+  await screen.findByRole('button', { name: /Discussion B/ })
+  expect(requested).toEqual(['more'])
+  await user.click(first)
+  const timeline = await screen.findByRole('list', {
+    name: 'Conversation timeline',
+  })
+  const scroll = timeline.parentElement
+  if (!scroll) throw new Error('Timeline viewport missing')
+  Object.defineProperties(scroll, {
+    clientHeight: { value: 400 },
+    scrollHeight: { value: 1100 },
+  })
+  fireEvent.scroll(scroll, { target: { scrollTop: 620 } })
+  const retry = await screen.findByRole('button', { name: 'Retry' })
+  fireEvent.scroll(scroll, { target: { scrollTop: 700 } })
+  expect(requested).toEqual(['more', 'older'])
+  expect(screen.getByRole('button', { name: /Latest/ })).toHaveAttribute(
+    'aria-expanded',
+    'true'
+  )
+  fail = false
+  await user.click(retry)
+  await screen.findByRole('button', { name: /Older/ })
+  fireEvent.scroll(scroll, { target: { scrollTop: 700 } })
+  expect(requested).toEqual(['more', 'older', 'older'])
+  expect(screen.getByRole('button', { name: /Latest/ })).toHaveAttribute(
+    'aria-expanded',
+    'true'
+  )
+})
+
 test('loads only requested captures, displays new turns once, and pins the selected conversation across list refreshes', async () => {
   const user = userEvent.setup()
   let listing = [record('A')]
@@ -144,6 +206,10 @@ test('loads only requested captures, displays new turns once, and pins the selec
   expect(await screen.findByText('Latest answer')).toBeVisible()
   expect(screen.getAllByText('Latest question')).toHaveLength(1)
   expect(screen.queryByText('Earlier question')).not.toBeInTheDocument()
+  expect(loaded).toEqual(['Latest', 'Earlier'])
+  await user.click(screen.getByRole('button', { name: /Main thread.*Latest/ }))
+  await user.click(screen.getByRole('button', { name: /Main thread.*Latest/ }))
+  expect(await screen.findByText('Latest answer')).toBeVisible()
   expect(loaded).toEqual(['Latest', 'Earlier'])
   listing = [record('C')]
   await user.click(screen.getByRole('button', { name: 'Refresh' }))

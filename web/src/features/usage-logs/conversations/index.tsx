@@ -20,6 +20,7 @@ import {
   hashKey,
   useInfiniteQuery,
   useQueryClient,
+  type UseInfiniteQueryResult,
 } from '@tanstack/react-query'
 import { ArrowLeft, MessagesSquare, RefreshCw } from 'lucide-react'
 import { useMemo, useState } from 'react'
@@ -46,6 +47,24 @@ import {
 import { ConversationFilterBar } from './filters'
 import { ConversationTimeline } from './timeline'
 
+function loadNearEnd(
+  viewport: HTMLElement,
+  query: Pick<
+    UseInfiniteQueryResult,
+    'hasNextPage' | 'isFetching' | 'isError' | 'fetchNextPage'
+  >
+) {
+  if (!query.hasNextPage || query.isFetching || query.isError) return
+  const { clientHeight, scrollHeight, scrollTop } = viewport
+  if (
+    clientHeight > 0 &&
+    scrollTop > 0 &&
+    scrollHeight - scrollTop - clientHeight <= 280
+  ) {
+    void query.fetchNextPage({ cancelRefetch: false })
+  }
+}
+
 function ConversationReader({
   record,
   viewer,
@@ -55,7 +74,8 @@ function ConversationReader({
   viewer: number
   onBack: () => void
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const query = useInfiniteQuery({
     queryKey: ['saved-conversations', viewer, 'turns', record.conversation_id],
     queryFn: ({ pageParam, signal }) =>
@@ -102,33 +122,48 @@ function ConversationReader({
               .join(' · ')}
           </p>
         </div>
-      </div>
-      <div className='min-h-0 flex-1 overflow-auto overscroll-contain p-3 sm:p-5'>
-        {query.isPending && <LoadingState />}
-        {query.isError && (
-          <ErrorState
-            className='min-h-24'
-            title={t('Failed to load conversations')}
-            onRetry={() =>
-              void (query.isFetchNextPageError
-                ? query.fetchNextPage()
-                : query.refetch())
-            }
-          />
+        {turns.length > 0 && record.turn_count > 1 && (
+          <span
+            className='text-muted-foreground ms-auto shrink-0 text-xs tabular-nums'
+            title={t('Recorded turns: {{total}}', {
+              total: formatNumber(record.turn_count, locale),
+            })}
+          >
+            {formatNumber(turns.length, locale)} /{' '}
+            {formatNumber(record.turn_count, locale)}
+          </span>
         )}
+      </div>
+      <div
+        className='min-h-0 flex-1 overflow-auto overscroll-contain p-3 sm:p-5'
+        onScroll={(e) => loadNearEnd(e.currentTarget, query)}
+        aria-busy={query.isFetching}
+      >
+        {query.isPending && <LoadingState />}
         {turns.length > 0 && (
           <ConversationTimeline
             turns={turns}
             conversationId={record.conversation_id}
           />
         )}
-        {query.hasNextPage && !query.isFetchNextPageError && (
+        {query.isError && (
+          <ErrorState
+            className='min-h-24'
+            title={t('Failed to load conversations')}
+            onRetry={() =>
+              void (query.isFetchNextPageError
+                ? query.fetchNextPage({ cancelRefetch: false })
+                : query.refetch())
+            }
+          />
+        )}
+        {query.hasNextPage && !query.isError && (
           <Button
             variant='outline'
             size='sm'
             className='mt-4'
             disabled={query.isFetching}
-            onClick={() => void query.fetchNextPage()}
+            onClick={() => void query.fetchNextPage({ cancelRefetch: false })}
           >
             {t('Load earlier turns')}
           </Button>
@@ -225,19 +260,10 @@ export function ConversationRecordsPage() {
             <div
               className='min-h-0 flex-1 overflow-y-auto p-2'
               key={hashKey([filters, sort])}
+              onScroll={(e) => loadNearEnd(e.currentTarget, query)}
+              aria-busy={query.isFetching}
             >
               {query.isPending && <LoadingState />}
-              {query.isError && (
-                <ErrorState
-                  className='min-h-28'
-                  title={t('Failed to load conversations')}
-                  onRetry={() =>
-                    void (query.isFetchNextPageError
-                      ? query.fetchNextPage()
-                      : query.refetch())
-                  }
-                />
-              )}
               {records.map((record) => {
                 const chosen =
                   record.conversation_id === active?.conversation_id
@@ -283,13 +309,26 @@ export function ConversationRecordsPage() {
                   }
                 />
               )}
-              {query.hasNextPage && !query.isFetchNextPageError && (
+              {query.isError && (
+                <ErrorState
+                  className='min-h-28'
+                  title={t('Failed to load conversations')}
+                  onRetry={() =>
+                    void (query.isFetchNextPageError
+                      ? query.fetchNextPage({ cancelRefetch: false })
+                      : query.refetch())
+                  }
+                />
+              )}
+              {query.hasNextPage && !query.isError && (
                 <Button
                   className='mt-2 w-full'
                   size='sm'
                   variant='outline'
                   disabled={query.isFetching}
-                  onClick={() => void query.fetchNextPage()}
+                  onClick={() =>
+                    void query.fetchNextPage({ cancelRefetch: false })
+                  }
                 >
                   {t('Load more conversations')}
                 </Button>
@@ -298,7 +337,7 @@ export function ConversationRecordsPage() {
           </nav>
           {active ? (
             <ConversationReader
-              key={active.conversation_id}
+              key={hashKey([viewer.id, viewer.role, active.conversation_id])}
               record={active}
               viewer={viewer.id}
               onBack={() => setSelected(undefined)}
