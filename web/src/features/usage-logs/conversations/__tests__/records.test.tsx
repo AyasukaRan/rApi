@@ -140,7 +140,11 @@ test('scrolls each pane independently and keeps the current rows while a failed 
   fail = false
   await user.click(retry)
   await screen.findByRole('button', { name: /Older/ })
+  expect(screen.getByRole('button', { name: /Latest/ })).toHaveTextContent('#2')
+  expect(screen.getByRole('button', { name: /Older/ })).toHaveTextContent('#1')
   fireEvent.scroll(scroll, { target: { scrollTop: 700 } })
+  await user.click(screen.getByRole('button', { name: 'Back to latest turn' }))
+  expect(scroll.scrollTop).toBe(0)
   expect(requested).toEqual(['more', 'older', 'older'])
   expect(screen.getByRole('button', { name: /Latest/ })).toHaveAttribute(
     'aria-expanded',

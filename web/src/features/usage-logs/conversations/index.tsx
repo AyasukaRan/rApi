@@ -22,8 +22,13 @@ import {
   useQueryClient,
   type UseInfiniteQueryResult,
 } from '@tanstack/react-query'
-import { ArrowLeft, MessagesSquare, RefreshCw } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import {
+  ArrowLeft,
+  ArrowUpToLine,
+  MessagesSquare,
+  RefreshCw,
+} from 'lucide-react'
+import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { EmptyState } from '@/components/empty-state'
@@ -76,6 +81,8 @@ function ConversationReader({
 }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const viewport = useRef<HTMLDivElement>(null)
+  const [awayFromTop, setAwayFromTop] = useState(false)
   const query = useInfiniteQuery({
     queryKey: ['saved-conversations', viewer, 'turns', record.conversation_id],
     queryFn: ({ pageParam, signal }) =>
@@ -99,6 +106,7 @@ function ConversationReader({
       ) ?? []
     )
   }, [query.data])
+  const total = query.hasNextPage ? record.turn_count : turns.length
 
   return (
     <section className='flex h-full min-h-0 min-w-0 flex-col'>
@@ -122,21 +130,39 @@ function ConversationReader({
               .join(' · ')}
           </p>
         </div>
-        {turns.length > 0 && record.turn_count > 1 && (
+        {turns.length > 0 && total > 1 && (
           <span
             className='text-muted-foreground ms-auto shrink-0 text-xs tabular-nums'
             title={t('Recorded turns: {{total}}', {
-              total: formatNumber(record.turn_count, locale),
+              total: formatNumber(total, locale),
             })}
           >
-            {formatNumber(turns.length, locale)} /{' '}
-            {formatNumber(record.turn_count, locale)}
+            {formatNumber(turns.length, locale)} / {formatNumber(total, locale)}
           </span>
+        )}
+        {awayFromTop && (
+          <Button
+            type='button'
+            variant='ghost'
+            size='icon-sm'
+            aria-label={t('Back to latest turn')}
+            title={t('Back to latest turn')}
+            onClick={() => {
+              if (viewport.current) viewport.current.scrollTop = 0
+            }}
+          >
+            <ArrowUpToLine aria-hidden='true' />
+          </Button>
         )}
       </div>
       <div
+        ref={viewport}
         className='min-h-0 flex-1 overflow-auto overscroll-contain p-3 sm:p-5'
-        onScroll={(e) => loadNearEnd(e.currentTarget, query)}
+        onScroll={(e) => {
+          const pane = e.currentTarget
+          setAwayFromTop(pane.scrollTop > pane.clientHeight)
+          loadNearEnd(pane, query)
+        }}
         aria-busy={query.isFetching}
       >
         {query.isPending && <LoadingState />}
@@ -144,6 +170,7 @@ function ConversationReader({
           <ConversationTimeline
             turns={turns}
             conversationId={record.conversation_id}
+            totalTurns={total}
           />
         )}
         {query.isError && (

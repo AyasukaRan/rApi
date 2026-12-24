@@ -25,6 +25,7 @@ import { ConversationTimeline } from '../timeline'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
+    i18n: { resolvedLanguage: 'en', language: 'en' },
     t: (key: string, options?: { name: string }) =>
       key.replace('{{name}}', options?.name ?? ''),
   }),

@@ -22,7 +22,8 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
-import { formatTimestampToDate } from '@/lib/format'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 import type { RecordedTurn, TurnCapture } from './api'
@@ -132,8 +133,10 @@ function layoutTimeline(turns: RecordedTurn[], root: string) {
 export function ConversationTimeline(props: {
   turns: RecordedTurn[]
   conversationId: string
+  totalTurns?: number
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const graph = useMemo(
     () => layoutTimeline(props.turns, props.conversationId),
     [props.turns, props.conversationId]
@@ -221,19 +224,21 @@ export function ConversationTimeline(props: {
     const target = focusTarget.current
     if (!target || target !== expanded || openIndex === undefined) return
     focusTarget.current = null
-    const button = list.current?.querySelector<HTMLButtonElement>(
+    const root = list.current
+    const button = root?.querySelector<HTMLButtonElement>(
       '[data-timeline-event][aria-expanded="true"]'
     )
-    const viewport = list.current?.parentElement
-    if (!button || !viewport) return
+    const viewport = root?.parentElement
+    if (!button || !viewport || !root) return
     button.focus({ preventScroll: true })
     const rect = button.getBoundingClientRect()
     const bounds = viewport.getBoundingClientRect()
     if (rect.top < bounds.top || rect.bottom > bounds.bottom - 100) {
-      if (windowed) virtualizer.scrollToIndex(openIndex, { align: 'start' })
-      else viewport.scrollTop += rect.top - bounds.top - 8
+      // The open row is always mounted. Align it once so a delayed body
+      // measurement cannot pull the reader back after a manual scroll.
+      viewport.scrollTop = rect.top - root.getBoundingClientRect().top
     }
-  }, [expanded, openIndex, virtualizer, windowed])
+  }, [expanded, openIndex])
 
   // The SVG and timeline occupy the same grid rows. All paths and nodes use
   // the measured center of the event header, even after an image or tool opens.
@@ -341,6 +346,13 @@ export function ConversationTimeline(props: {
         const color = laneColors[thread.lane % laneColors.length]
         const open = expanded === turn.trace_id
         const time = formatTimestampToDate(start(turn), 'milliseconds')
+        const [day, clock] = time.split(' ')
+        const position =
+          props.totalTurns &&
+          props.totalTurns >= graph.ordered.length &&
+          props.totalTurns > 1
+            ? formatNumber(props.totalTurns - index, locale)
+            : undefined
         return (
           <div
             key={turn.trace_id}
@@ -369,9 +381,17 @@ export function ConversationTimeline(props: {
               variant='ghost'
               aria-expanded={open}
               aria-controls={open ? `turn-${turn.trace_id}` : undefined}
-              className='h-auto min-h-10 w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left'
+              className='@container/turn-header h-auto min-h-10 w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left'
               onClick={() => selectTurn(open ? null : turn.trace_id)}
             >
+              {position && (
+                <span className='text-muted-foreground shrink-0 text-xs tabular-nums'>
+                  <span className='sr-only'>
+                    {t('Turn {{number}}', { number: position })}
+                  </span>
+                  <span aria-hidden='true'>#{position}</span>
+                </span>
+              )}
               <span className={cn('truncate text-sm font-semibold', color)}>
                 {label(thread)}
               </span>
@@ -390,9 +410,12 @@ export function ConversationTimeline(props: {
               <time
                 dateTime={new Date(start(turn)).toISOString()}
                 title={time}
-                className='text-muted-foreground ms-auto shrink-0 text-xs tabular-nums'
+                className='text-muted-foreground ms-auto shrink-0 text-right text-xs tabular-nums @max-[24rem]/turn-header:leading-3'
               >
-                {time}
+                <span className='@max-[24rem]/turn-header:block @max-[24rem]/turn-header:text-[10px]'>
+                  {day}
+                </span>{' '}
+                {clock}
               </time>
               {open ? (
                 <ChevronDown aria-hidden='true' />
