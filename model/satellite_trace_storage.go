@@ -21,18 +21,18 @@ const (
 func storeSatelliteTraceBody(trace *RequestTrace, body string) error {
 	// Include current headers and routing metadata, with room for the bounded
 	// conversation labels added by the writer after storing the body.
-	encoded, err := common.Marshal(body)
 	metadata := *trace
 	metadata.Body = ""
 	meta, metaErr := common.Marshal(satelliteTraceRecord{RequestTrace: metadata, PayloadUserID: trace.TracePayloadUserID})
-	if err != nil || metaErr != nil || len(encoded)+len(meta) > SatelliteLogEventMaxBytes-(16<<10) {
+	if metaErr != nil {
 		return errors.New("satellite trace body exceeds the delivery limit")
 	}
 	node := common.SatelliteNodeID()
 	if !validSatelliteNodeID(node) {
 		return errors.New("invalid satellite trace spool node")
 	}
-	ref, err := storeSatelliteTraceSpool(body, func(value string) error {
+	maxJSONBytes := SatelliteLogEventMaxBytes - (16 << 10) - len(meta)
+	ref, err := storeSatelliteTraceSpool(body, maxJSONBytes, func(value string) error {
 		ref, err := parseSatelliteTraceSpoolRef(value)
 		if err != nil {
 			return err

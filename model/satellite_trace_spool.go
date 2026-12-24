@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
@@ -156,8 +157,10 @@ func satelliteTraceSpoolDirectory() (string, error) {
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return "", errors.New("satellite trace spool directory is invalid")
 	}
-	if err := os.Chmod(directory, 0700); err != nil {
-		return "", errors.New("satellite trace spool directory permissions failed")
+	if info.Mode().Perm() != 0700 {
+		if err := os.Chmod(directory, 0700); err != nil {
+			return "", errors.New("satellite trace spool directory permissions failed")
+		}
 	}
 	return directory, nil
 }
@@ -234,16 +237,27 @@ func TryRunSatelliteTraceUploader(run func()) (bool, error) {
 	return true, nil
 }
 
-// All writers and collectors take this process-shared lock before database
-// registration or deletion. Busy storage fails promptly instead of blocking a
-// trace writer indefinitely. Reads keep an open descriptor and need no lock.
+// Wait our turn locally before competing with another process. Independent
+// flock polling let a busy publisher repeatedly overtake a sleeping writer.
+var satelliteTraceSpoolWriters = semaphore.NewWeighted(1)
+
+// Keep the same bounded wait across both locks. The process-shared file lock
+// still protects publication and collection during a rolling deployment.
 func withSatelliteTraceSpoolLock(fn func() error) error {
+	deadline := time.Now().Add(250 * time.Millisecond)
+	if !satelliteTraceSpoolWriters.TryAcquire(1) {
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		defer cancel()
+		if err := satelliteTraceSpoolWriters.Acquire(ctx, 1); err != nil {
+			return errors.New("satellite trace spool is busy")
+		}
+	}
+	defer satelliteTraceSpoolWriters.Release(1)
 	file, err := openSatelliteTraceSpoolLock(".lock")
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	deadline := time.Now().Add(250 * time.Millisecond)
 	for {
 		locked, err := tryLockSatelliteTraceSpool(file)
 		if err != nil {
@@ -253,23 +267,31 @@ func withSatelliteTraceSpoolLock(fn func() error) error {
 			defer unlockSatelliteTraceSpool(file)
 			return fn()
 		}
-		if time.Now().After(deadline) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			return errors.New("satellite trace spool is busy")
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(min(10*time.Millisecond, remaining))
 	}
 }
 
 // The caller registers its durable database reference before releasing the
 // directory lock. A collector therefore cannot mistake an in-flight write for
 // an orphan. This function is only for the background trace writer.
-func storeSatelliteTraceSpool(body string, register func(string) error) (string, error) {
+func storeSatelliteTraceSpool(body string, maxJSONBytes int, register func(string) error) (string, error) {
 	if !satelliteTraceSpoolEnabled() {
 		return "", errors.New("satellite trace spool is disabled")
 	}
 	if register == nil || len(body) > requestTraceBodyMaxBytes {
 		return "", errors.New("satellite trace spool write is invalid")
 	}
+	// Calculate the escaped size once for admission and the stored reference.
+	// Unencodable batches must never reach the spool or its registry.
+	jsonBody, err := common.Marshal(body)
+	if err != nil || len(jsonBody) > maxJSONBytes {
+		return "", errors.New("satellite trace body exceeds the delivery limit")
+	}
+	jsonSize := int64(len(jsonBody))
 	maxBytes, maxFiles := int64(2<<30), int64(16384)
 	for _, limit := range []struct {
 		name    string
@@ -307,13 +329,8 @@ func storeSatelliteTraceSpool(body string, register func(string) error) (string,
 	}
 	ref := satelliteTraceSpoolRef{
 		ID: hex.EncodeToString(randomID[:]), Digest: hex.EncodeToString(digest.Sum(nil)),
-		Size: int64(len(body)), CompressedSize: int64(compressed.Len()),
+		Size: int64(len(body)), CompressedSize: int64(compressed.Len()), JSONSize: jsonSize,
 	}
-	jsonBody, err := common.Marshal(body)
-	if err != nil {
-		return "", errors.New("satellite trace spool body encoding failed")
-	}
-	ref.JSONSize = int64(len(jsonBody))
 	encoded, err := common.Marshal(ref)
 	if err != nil {
 		return "", errors.New("satellite trace spool reference encoding failed")

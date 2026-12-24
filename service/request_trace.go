@@ -791,14 +791,16 @@ type traceWriteQueue struct {
 
 var requestTraceWrites = traceWriteQueue{jobs: make(chan traceWriteJob, traceSmallJobs+traceLargeJobs), persist: (*traceWriteJob).persist}
 
-func (q *traceWriteQueue) reserve(size int) bool {
+func (q *traceWriteQueue) reserve(size int, compacted bool) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.drained != nil {
 		return false
 	}
 	if size <= traceSmallJobBytes {
-		if q.small >= traceSmallJobs {
+		// Keep the remaining small slots for ordinary completions, even
+		// when a burst of long conversations needs to shed diagnostics.
+		if q.small >= traceSmallJobs || compacted && q.small >= traceLargeJobs {
 			return false
 		}
 		q.small++
@@ -861,22 +863,85 @@ func (q *traceWriteQueue) drain(ctx context.Context) error {
 	}
 }
 
-func (q *traceWriteQueue) submit(job traceWriteJob) bool {
+func (job *traceWriteJob) retainedBytes() int {
+	size := 0
 	for _, secret := range job.secrets {
-		job.bytes += len(secret)
+		size += len(secret)
 	}
 	for _, leg := range job.legs {
 		r := leg.record
-		job.bytes += leg.sourceMemory.size
-		job.bytes += 512 + len(r.Headers) + len(r.Url) + len(r.Format) + len(r.RequestId) + len(r.TraceId) + len(leg.objectContentType)
+		size += leg.sourceMemory.size
+		size += 512 + len(r.Headers) + len(r.Url) + len(r.Format) + len(r.RequestId) + len(r.TraceId) + len(leg.objectContentType)
 		if b := leg.buffer; b != nil {
-			job.bytes += cap(b.preview.head) + cap(b.preview.tail)
+			size += cap(b.preview.head) + cap(b.preview.tail)
 		}
 		if leg.object != nil {
-			job.bytes += cap(leg.object.data)
+			size += cap(leg.object.data)
 		}
 	}
-	if !q.reserve(job.bytes) {
+	return size
+}
+
+// A retry must either free memory or fail. Only charge the final reservation.
+func (q *traceWriteQueue) reserveSmaller(job *traceWriteJob) bool {
+	size := job.retainedBytes()
+	if size >= job.bytes {
+		return false
+	}
+	job.bytes = size
+	return q.reserve(size, true)
+}
+
+// On overload, keep the conversation readable before dropping an entire turn.
+// Never read a retained body, wait on a spool or touch the database here.
+func (q *traceWriteQueue) admitConversation(job *traceWriteJob) bool {
+	if job.bytes <= traceSmallJobBytes || len(job.legs) == 0 {
+		return false
+	}
+	input := job.legs[0]
+	if input.buffer == nil || input.record.Direction != model.TraceDirectionClientRequest ||
+		!model.IsConversationTrace(input.record.Format, input.record.Url) {
+		return false
+	}
+	// A streamed body with an independent spool only needs a small fallback
+	// preview. Its complete bytes remain available to the background writer.
+	for _, leg := range job.legs {
+		if b := leg.buffer; b != nil && b.spool != nil {
+			b.shrinkPreview()
+		}
+	}
+	if q.reserveSmaller(job) {
+		return true
+	}
+	// Preserve the original client input in preference to upstream copies.
+	// A discarded reader is explicitly marked incomplete, never an empty body.
+	for _, direction := range []string{model.TraceDirectionUpstreamRequest, model.TraceDirectionClientRequest} {
+		for _, leg := range job.legs {
+			if leg.record.Direction != direction || leg.source == nil || leg.buffer == nil || leg.sourceMemory.size <= 2<<10 {
+				continue
+			}
+			leg.buffer.preview.total, leg.buffer.failed = int64(leg.sourceMemory.size), true
+			_ = leg.source.Close()
+			leg.source = nil
+			leg.sourceMemory.release()
+		}
+		if q.reserveSmaller(job) {
+			return true
+		}
+	}
+	// Last resort for an in-memory reply. Preserve the existing redaction
+	// and truncation markers on the head and tail, including the byte count.
+	for _, leg := range job.legs {
+		if b := leg.buffer; b != nil && b.spool == nil && !b.failed && b.preview.total > 2<<10 {
+			b.degradeToEmergencyPreview()
+		}
+	}
+	return q.reserveSmaller(job)
+}
+
+func (q *traceWriteQueue) submit(job traceWriteJob) bool {
+	job.bytes = job.retainedBytes()
+	if !q.reserve(job.bytes, false) && !q.admitConversation(&job) {
 		return false
 	}
 	q.start.Do(func() {

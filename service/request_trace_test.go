@@ -709,7 +709,7 @@ func TestTraceCaptureQueueOverloadCleansFilesWithoutChangingResponse(t *testing.
 	spool := buffer.spool
 	path := spool.filePath
 	require.NotEmpty(t, path)
-	require.True(t, requestTraceWrites.reserve(traceLargeQueueBytes))
+	require.True(t, requestTraceWrites.reserve(traceLargeQueueBytes, false))
 	t.Cleanup(func() { requestTraceWrites.release(traceLargeQueueBytes) })
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -773,6 +773,80 @@ func TestTraceWriteQueueAdmitsSmallCompletionsDuringLargeBacklog(t *testing.T) {
 	require.NoError(t, q.drain(t.Context()))
 	for range 1024 + 21 {
 		<-persisted
+	}
+}
+
+func TestTraceConversationAdmissionUnderWritePressure(t *testing.T) {
+	previous := common.GetDiskCacheConfig()
+	config := previous
+	config.Path = t.TempDir()
+	common.SetDiskCacheConfig(config)
+	t.Cleanup(func() { common.SetDiskCacheConfig(previous) })
+	for _, tc := range []struct {
+		name                string
+		available           int
+		keepInput, keepCopy bool
+	}{
+		{"keep both inputs by trimming the spooled preview", 1 << 20, true, true},
+		{"prefer the original over the upstream copy", 192 << 10, true, false},
+		{"preserve the reply when no large slot fits", 0, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := strings.Repeat("a", 128<<10)
+			answer := strings.Repeat("b", tracePreviewBytes+1)
+			var readers []*observedTraceReader
+			var job traceWriteJob
+			for _, dir := range []string{model.TraceDirectionClientRequest, model.TraceDirectionUpstreamRequest} {
+				leg := &traceLeg{record: &model.RequestTrace{Direction: dir, Format: "openai", Url: "/v1/chat/completions"}}
+				reader := &observedTraceReader{ReadCloser: io.NopCloser(strings.NewReader(input))}
+				leg.retainBody("application/json", int64(len(input)), func() (io.ReadCloser, error) { return reader, nil })
+				readers = append(readers, reader)
+				job.legs = append(job.legs, leg)
+			}
+			reply := newTraceCaptureBuffer(4 << 20)
+			job.legs = append(job.legs, &traceLeg{record: &model.RequestTrace{Direction: model.TraceDirectionClientResponse}, buffer: reply})
+			reply.Write([]byte(answer))
+			spool := reply.spool
+			require.NotNil(t, spool)
+			allowWrite := make(chan struct{})
+			q := traceWriteQueue{
+				jobs: make(chan traceWriteJob, traceSmallJobs+traceLargeJobs),
+				persist: func(j *traceWriteJob) {
+					<-allowWrite
+					for i, keep := range []bool{tc.keepInput, tc.keepCopy} {
+						body, complete := j.legs[i].textForStorage()
+						assert.Equal(t, keep, complete)
+						if keep {
+							assert.Equal(t, input, body)
+						} else {
+							_, size, truncated := j.legs[i].buffer.Payload()
+							assert.True(t, truncated)
+							assert.EqualValues(t, len(input), size)
+						}
+					}
+					body, complete := j.legs[2].textForStorage()
+					assert.True(t, complete)
+					assert.Equal(t, answer, body)
+				},
+			}
+			occupied := traceLargeQueueBytes - tc.available
+			require.True(t, q.reserve(occupied, false))
+			submitted := q.submit(job)
+			for _, r := range readers {
+				assert.Zero(t, r.reads, "admission must not read bodies on the request goroutine")
+			}
+			close(allowWrite)
+			if !submitted {
+				job.close()
+			}
+			q.release(occupied)
+			require.NoError(t, q.drain(t.Context()))
+			<-spool.cleaned
+			require.True(t, submitted)
+			for _, r := range readers {
+				assert.Equal(t, 1, r.closes)
+			}
+		})
 	}
 }
 
