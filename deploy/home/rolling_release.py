@@ -75,8 +75,11 @@ def migration_network_binding(target, required_slots=0):
           and (network.get('Labels') or {}).get('io.new-api.home.network') == 'v2', 'unapproved_application_network')
     check(253 - len(network.get('Containers') or {}) >= required_slots, 'application_network_capacity_exhausted')
     dependencies = NETWORK_DEPENDENCIES.copy()
-    if any(item.get('Name') == 'new-api-us1-metrics-native' for item in (network.get('Containers') or {}).values()):
-        dependencies['new-api-us1-metrics-native'] = (11, 'new-api-ran-us1-metrics')
+    attached = {item.get('Name') for item in (network.get('Containers') or {}).values()}
+    for node, suffix in (('us1', 11), ('us1b', 9)):
+        name = f'new-api-{node}-metrics-native'
+        if name in attached:
+            dependencies[name] = (suffix, f'new-api-ran-{node}-metrics')
     check(all(item.get('Name') in {*dependencies, APP, BRIDGE, MANAGEMENT}
               for item in (network.get('Containers') or {}).values()), 'unexpected_application_network_member')
     peers = {}

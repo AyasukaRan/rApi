@@ -202,13 +202,17 @@ func GlobalAPIRateLimit() func(c *gin.Context) {
 // Replication has its own bounded budget so catching up cannot consume the
 // console API allowance of the same tunnel address.
 func SatelliteSyncRateLimit() func(c *gin.Context) {
-	// Dedicated receivers can share both Redis and a loopback peer. Reserve a
-	// separate window only for the server that accepts trace envelopes alone.
-	// A caller-controlled header or mode must never choose the budget.
+	// Dedicated receivers share Redis and see the same loopback address.
+	// Only a stable, operator-configured receiver can select its own window.
+	// Never let a client header, request mode or changing container ID do it.
+	mark := "satellite-sync"
 	if common.AppComponent == common.ComponentTrace && common.SatelliteReceiverOnly {
-		return rateLimitFactory(600, 60, "satellite-trace")
+		mark = "satellite-trace"
 	}
-	return rateLimitFactory(600, 60, "satellite-sync")
+	if common.SatelliteReceiverOnly && common.NodeNameSource == common.NodeNameSourceManual && common.NodeName != "" {
+		mark += ":" + common.NodeName
+	}
+	return rateLimitFactory(600, 60, mark)
 }
 
 // Admission reservations are small signed messages on the request path. Their

@@ -343,6 +343,9 @@ func TestGlobalWebRateLimitCountsFrontendFilesInStaticBucket(t *testing.T) {
 // affect replication of billing logs or configuration, or vice versa.
 func TestTraceReceiverHasIndependentReplicationBudget(t *testing.T) {
 	server, _ := useRateLimitMiniRedis(t)
+	oldName, oldSource := common.NodeName, common.NodeNameSource
+	t.Cleanup(func() { common.NodeName, common.NodeNameSource = oldName, oldSource })
+	common.NodeName, common.NodeNameSource = "container-1", common.NodeNameSourceHostname
 	oldComponent, oldReceiver := common.AppComponent, common.SatelliteReceiverOnly
 	t.Cleanup(func() { common.AppComponent, common.SatelliteReceiverOnly = oldComponent, oldReceiver })
 	router := gin.New()
@@ -353,6 +356,12 @@ func TestTraceReceiverHasIndependentReplicationBudget(t *testing.T) {
 	router.GET("/logs", SatelliteSyncRateLimit())
 	common.AppComponent, common.SatelliteReceiverOnly = common.ComponentAll, false
 	router.GET("/combined", SatelliteSyncRateLimit())
+	common.AppComponent, common.SatelliteReceiverOnly = common.ComponentSync, true
+	common.NodeName, common.NodeNameSource = "receiver-a", common.NodeNameSourceManual
+	router.GET("/first", SatelliteSyncRateLimit())
+	router.GET("/first-restarted", SatelliteSyncRateLimit())
+	common.NodeName = "receiver-b"
+	router.GET("/second", SatelliteSyncRateLimit())
 	// Only server-side component selection can assign the independent budget.
 	const addr = "127.0.0.1:4567"
 	for _, tc := range []struct{ bucket, path string }{
@@ -375,4 +384,10 @@ func TestTraceReceiverHasIndependentReplicationBudget(t *testing.T) {
 		assert.Equal(t, http.StatusOK, performRateLimitRequest(router, tc.path, addr).Code)
 	}
 	assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/logs", addr).Code)
+	key := redisIPRateLimitKey("satellite-sync:receiver-a", "127.0.0.1")
+	require.NoError(t, server.Set(key, "600"))
+	server.SetTTL(key, time.Minute)
+	assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, "/first?mode=traces", addr).Code)
+	assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, "/first-restarted", addr).Code)
+	assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/second", addr).Code)
 }

@@ -83,16 +83,21 @@ class NetworkMigration(unittest.TestCase):
         return network, peers
 
     def test_us1_telemetry_is_optional_and_pinned_on_both_bridges(self):
+        for node, suffix in (('us1', '11'), ('us1b', '9')):
+            with self.subTest(node=node):
+                self.check_us1_telemetry(node, suffix)
+
+    def check_us1_telemetry(self, node, suffix):
         network, peers = self.fixture()
-        name = 'new-api-us1-metrics-native'
+        name = f'new-api-{node}-metrics-native'
         network['Containers']['us1-id'] = {'Name': name}
         peers[name] = {'Id': 'us1-id', 'State': {'Running': True, 'StartedAt': 'unchanged'},
                        'NetworkSettings': {'Networks': {}}}
         links = peers[name]['NetworkSettings']['Networks']
         for net, prefix, priority in ((release.NETWORK, '172.17.7.', 0),
                                       (release.APPLICATION_NETWORK, '172.17.8.', -1)):
-            links[net] = {'NetworkID': net, 'EndpointID': name + net, 'IPAddress': prefix + '11',
-                          'Gateway': prefix + '1', 'GwPriority': priority, 'Aliases': ['new-api-ran-us1-metrics']}
+            links[net] = {'NetworkID': net, 'EndpointID': name + net, 'IPAddress': prefix + suffix,
+                          'Gateway': prefix + '1', 'GwPriority': priority, 'Aliases': [f'new-api-ran-{node}-metrics']}
         with patch.object(release, 'command', return_value=json.dumps([network])), \
                 patch.object(release, 'inspect', side_effect=lambda name: peers[name]):
             binding = release.migration_network_binding(release.APPLICATION_NETWORK, 2)
