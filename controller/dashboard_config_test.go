@@ -53,6 +53,18 @@ func TestDashboardStreamKeepsFixedRangeOpenUntilReportReady(t *testing.T) {
 	assert.True(t, dashboardStreamComplete(true, false, coverage), "unsupported filters cannot be fixed by retrying")
 	coverage[1].Status, coverage[1].Reason = "ok", "consumed_report_hourly"
 	assert.True(t, dashboardStreamComplete(true, false, coverage))
+
+	ledger := model.DashboardTarget{RefID: "D", Metric: "ledger_billed_cny", Instant: true}
+	q.Queries = append(q.Queries, ledger)
+	coverage = append(coverage, model.DashboardCoverage{RefID: "D", Metric: ledger.Metric, Status: "unavailable", Reason: "ledger_snapshot_pending"})
+	assert.False(t, dashboardStreamComplete(true, false, coverage))
+	assert.Equal(t, []model.DashboardTarget{ledger}, pendingDashboardReports(q, coverage).Queries)
+	coverage[2].Reason = "ledger_snapshot_unavailable"
+	assert.True(t, dashboardStreamComplete(true, false, coverage), "an actual ledger error must remain visible")
+	assert.Empty(t, pendingDashboardReports(q, coverage).Queries)
+	coverage = append(coverage, model.DashboardCoverage{RefID: "E", Metric: "monitor_success_rate", Status: "unavailable", Reason: "monitoring_history_preparing"})
+	assert.False(t, dashboardStreamComplete(true, false, coverage))
+	assert.Empty(t, pendingDashboardReports(q, coverage).Queries, "history must keep its original sampling group")
 }
 
 func TestDashboardDataDeltaUnconfirmedAmounts(t *testing.T) {

@@ -181,9 +181,10 @@ var prometheusDashboardQueries = struct {
 	cache:    make(map[string]*GlobalLiveDashboard),
 	slots:    make(chan struct{}, 2),
 	longSlot: make(chan struct{}, 1),
-	// Share a hard ceiling across all viewers, including historical jobs.
-	// Keep the two-slot budget on small gateways.
-	httpSlots: make(chan struct{}, min(4, max(2, runtime.GOMAXPROCS(0)/2))),
+	// One slot for history and one for current measurements per three
+	// available CPUs. Even the largest gateway may run only four history
+	// jobs at once across all viewers.
+	httpSlots: make(chan struct{}, 2*min(4, max(1, runtime.GOMAXPROCS(0)/3))),
 	now:       time.Now,
 	client:    &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 }

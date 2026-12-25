@@ -361,8 +361,8 @@ func authorizedDashboardQuery(c *gin.Context, ctx context.Context, query model.D
 		// A fixed-range retry replaces only pending reports. Account for the
 		// other panels already on screen, excluding the old placeholders.
 		if len(retained) > 0 {
-			replacing := make(map[string]bool, len(reports.Queries))
-			for _, target := range reports.Queries {
+			replacing := make(map[string]bool, len(query.Queries))
+			for _, target := range query.Queries {
 				replacing[target.RefID] = true
 			}
 			for _, series := range retained {
@@ -454,25 +454,29 @@ type dashboardPointRemoval struct {
 	Timestamps []int64 `json:"timestamps"`
 }
 
-// Fixed-range clients disconnect after the first complete event. Key and
-// billing projections can still be warming after the initial query returns.
+// Fixed-range clients disconnect after the first complete event. A cold
+// source can still be making progress after the initial query returns.
 func dashboardStreamComplete(queried, rolling bool, coverage []model.DashboardCoverage) bool {
 	return queried && (rolling || !slices.ContainsFunc(coverage, func(item model.DashboardCoverage) bool {
-		return item.Reason == "channel_key_aggregation_pending" || item.Reason == "consumed_report_pending"
+		switch item.Reason {
+		case "channel_key_aggregation_pending", "consumed_report_pending", "ledger_snapshot_pending", "monitoring_history_preparing":
+			return true
+		}
+		return false
 	}))
 }
 
 func pendingDashboardReports(query model.DashboardQuery, coverage []model.DashboardCoverage) model.DashboardQuery {
 	pending := map[string]bool{}
 	for _, item := range coverage {
-		if item.Reason == "consumed_report_pending" {
+		if item.Reason == "consumed_report_pending" || item.Reason == "ledger_snapshot_pending" {
 			pending[item.RefID] = true
 		}
 	}
 	original := query.Queries
 	query.Queries = nil
 	for _, target := range original {
-		if pending[target.RefID] && !target.Hide && model.IsDashboardConsumedMetric(target.Metric) {
+		if pending[target.RefID] && !target.Hide && (model.IsDashboardConsumedMetric(target.Metric) || target.Metric == "ledger_billed_cny" || target.Metric == "quota") {
 			query.Queries = append(query.Queries, target)
 		}
 	}
@@ -896,7 +900,11 @@ func StreamDashboard(c *gin.Context) {
 			}
 			refresh := query
 			var retained []model.DashboardSeries
-			if !live {
+			// History cache keys depend on the original monitoring group.
+			// Keep polling it until ready, even if the ledger is also cold.
+			if !live && !slices.ContainsFunc(previous.Coverage, func(item model.DashboardCoverage) bool {
+				return item.Reason == "monitoring_history_preparing"
+			}) {
 				// Retry a pending report on the existing connection without
 				// re-reading already completed metrics or other report families.
 				if pending := pendingDashboardReports(query, previous.Coverage); len(pending.Queries) > 0 {

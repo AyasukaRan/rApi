@@ -1177,6 +1177,34 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 		checkAmount(112)
 	})
 
+	t.Run("interrupted-cold-ledger-resumes-without-partial-total", func(t *testing.T) {
+		const start int64 = 85 * 86400
+		for i := range int64(7) {
+			require.NoError(t, db.Create(&Log{CreatedAt: start + i*3600, Type: LogTypeConsume, Quota: 1, Other: `{}`}).Error)
+			require.NoError(t, refreshDashboardFinanceHour(t.Context(), start+i*3600))
+		}
+		// Interrupt the next page only after a closed hour has actually
+		// contributed to this read. Its summary can be reused on retry.
+		seen := false
+		const reject = "test:interrupt_cold_ledger"
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register(reject, func(tx *gorm.DB) {
+			if seen && tx.Statement.Table == "dashboard_finance_hours" {
+				tx.AddError(context.DeadlineExceeded)
+			}
+		}))
+		_, _, err := visitDashboardLedger(t.Context(), start, start+7*3600, true, func(_ dashboardLedgerKey, _ dashboardLedgerUsage, _ int64) error {
+			seen = true
+			return nil
+		})
+		require.NoError(t, db.Callback().Query().Remove(reject))
+		require.True(t, seen)
+		require.ErrorIs(t, err, ErrDashboardConsumedPending)
+		q := DashboardQuery{From: start * 1000, To: (start + 7*3600) * 1000, IntervalMS: 3600000}
+		values, coverage := queryDashboardLedger(t.Context(), q, DashboardTarget{RefID: "A", Metric: "ledger_billed_cny", Instant: true})
+		require.Equal(t, "ok", coverage.Status)
+		require.NotNil(t, values[0].Points[0].Value)
+		assert.InDelta(t, 7/common.QuotaPerUnit*operation_setting.USDExchangeRate, *values[0].Points[0].Value, 1e-10)
+	})
 	t.Run("legacy-zero-user-id-costs-stay-with-historical-name", func(t *testing.T) {
 		const bucket int64 = 36 * 86400
 		require.NoError(t, db.Create(&[]Log{

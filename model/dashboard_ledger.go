@@ -529,6 +529,7 @@ func cachedDashboardHours(tx *gorm.DB, start, end int64, source string) (map[int
 func visitDashboardLedger(ctx context.Context, start, end int64, hourly bool, visit func(dashboardLedgerKey, dashboardLedgerUsage, int64) error) (int64, bool, error) {
 	now := time.Now().UnixMilli()
 	computed, stale := now, false
+	warmed := false
 	if start < 0 || end < start {
 		return 0, false, ErrDashboardInvalid
 	}
@@ -588,6 +589,7 @@ func visitDashboardLedger(ctx context.Context, start, end int64, hourly bool, vi
 					}
 					if hourly && start <= hour && hour+3600 <= closedEnd {
 						totals, hit = row.summarizeLedgerHour(value)
+						warmed = warmed || hit
 					}
 				}
 				if hit {
@@ -631,6 +633,12 @@ func visitDashboardLedger(ctx context.Context, start, end int64, hourly bool, vi
 		}
 		return nil
 	}, opts)
+	// A cold range can exceed a single read budget. Only report preparation
+	// if we actually cached another validated revision. The next read checks
+	// its revision again. Never return a subtotal or mask a failed store.
+	if warmed && errors.Is(err, context.DeadlineExceeded) {
+		return 0, false, ErrDashboardConsumedPending
+	}
 	return computed, stale, err
 }
 

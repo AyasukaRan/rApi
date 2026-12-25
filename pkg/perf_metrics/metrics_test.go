@@ -447,6 +447,7 @@ func TestNativeDashboardMonitoringBatchIsolation(t *testing.T) {
 		{"short window", 900, 4, 2, 8},
 		{"full day on small host", 86400, 2, 2, 2},
 		{"full day on larger host", 86400, 4, 4, 2},
+		{"full day keeps room for history", 86400, 8, 4, 2},
 	} {
 		t.Run("failed range batch preserves other ranges and instant/"+tc.name, func(t *testing.T) {
 			checkBatch(t, tc)

@@ -414,7 +414,7 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, p
 	} else if seconds >= 4*3600 {
 		// Long histogram expressions can exceed the per-read timeout when
 		// grouped together. Divide the work without changing the sample grid.
-		parallel, batchSize = cap(prometheusDashboardQueries.httpSlots), 2
+		parallel, batchSize = min(4, cap(prometheusDashboardQueries.httpSlots)), 2
 	}
 	for i, target := range query.Queries {
 		if target.Hide {
