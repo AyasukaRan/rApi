@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	fastgzip "github.com/klauspost/compress/gzip"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/sjson"
@@ -1215,6 +1216,40 @@ func TestSatelliteTraceSpoolCapacityBackpressure(t *testing.T) {
 	t.Cleanup(func() { satelliteTraceSpoolDiskSpace = previousDiskSpace })
 	body := strings.Repeat("A complete trace: \"quoted\", \\escaped, 中文\n", 4096)
 
+	t.Run("a rejected gzip write cannot corrupt the next spool body or its receipt", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("SATELLITE_TRACE_SPOOL_DIR", dir)
+		t.Setenv("SATELLITE_TRACE_SPOOL_MAX_BYTES", "18")
+		var registered string
+		register := func(value string) error { registered = value; return nil }
+		_, err := storeSatelliteTraceSpool(body, SatelliteLogEventMaxBytes, register)
+		require.ErrorIs(t, err, errSatelliteTraceSpoolCapacity)
+		require.Empty(t, registered)
+
+		t.Setenv("SATELLITE_TRACE_SPOOL_MAX_BYTES", "1048576")
+		next := strings.Repeat("工具 <>&\x00\xff\u2028\u2029\n", 6000)
+		escaped, err := common.Marshal(next)
+		require.NoError(t, err)
+		value, err := storeSatelliteTraceSpool(next, len(escaped), register)
+		require.NoError(t, err)
+		require.Equal(t, value, registered)
+		ref, err := parseSatelliteTraceSpoolRef(value)
+		require.NoError(t, err)
+		assert.EqualValues(t, len(escaped), ref.JSONSize)
+		assert.EqualValues(t, len(next), ref.Size)
+		assert.Equal(t, requestTraceDigest([]byte(next)), ref.Digest)
+		// The old uploader must still be able to open a newly published file.
+		data, err := os.ReadFile(filepath.Join(dir, ref.ID+".gz"))
+		require.NoError(t, err)
+		assert.EqualValues(t, len(data), ref.CompressedSize)
+		reader, err := gzip.NewReader(bytes.NewReader(data))
+		require.NoError(t, err)
+		got, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		require.NoError(t, reader.Close())
+		assert.Equal(t, next, string(got))
+	})
+
 	t.Run("a warm directory still observes the other writer and the free space reserve", func(t *testing.T) {
 		dir := t.TempDir()
 		t.Setenv("SATELLITE_TRACE_SPOOL_DIR", dir)
@@ -1226,7 +1261,10 @@ func TestSatelliteTraceSpoolCapacityBackpressure(t *testing.T) {
 		_, err := storeSatelliteTraceSpool(body, SatelliteLogEventMaxBytes, register)
 		require.ErrorIs(t, err, errSatelliteTraceSpoolCapacity)
 		t.Setenv("SATELLITE_TRACE_SPOOL_MAX_FILES", "1048576")
-		t.Setenv("SATELLITE_TRACE_SPOOL_MAX_BYTES", "85899345920")
+		t.Setenv("SATELLITE_TRACE_SPOOL_MAX_BYTES", "137438953473")
+		_, err = storeSatelliteTraceSpool(body, SatelliteLogEventMaxBytes, register)
+		require.ErrorContains(t, err, "limit is invalid")
+		t.Setenv("SATELLITE_TRACE_SPOOL_MAX_BYTES", "137438953472")
 		space := satelliteTraceSpoolDiskSpace
 		t.Cleanup(func() { satelliteTraceSpoolDiskSpace = space })
 		satelliteTraceSpoolDiskSpace = func(string) (uint64, uint64, error) { return 200 << 30, 30 << 30, nil }
@@ -1323,7 +1361,7 @@ func TestSatelliteTraceSpoolCapacityBackpressure(t *testing.T) {
 	t.Run("compression stops consuming an oversized body", func(t *testing.T) {
 		t.Setenv("SATELLITE_TRACE_SPOOL_DIR", t.TempDir())
 		compressed := satelliteTraceSpoolBuffer{limit: 32, maxBytes: 32, maxFiles: 1}
-		writer, err := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
+		writer, err := fastgzip.NewWriterLevel(&compressed, fastgzip.BestSpeed)
 		require.NoError(t, err)
 		source := &io.LimitedReader{R: strings.NewReader(body), N: int64(len(body))}
 		_, err = io.Copy(writer, source)
@@ -1341,7 +1379,7 @@ func TestSatelliteTraceSpoolCapacityBackpressure(t *testing.T) {
 		remaining, err := satelliteTraceSpoolCapacity(1048576, 2)
 		require.NoError(t, err)
 		compressed := satelliteTraceSpoolBuffer{limit: remaining, maxBytes: 1048576, maxFiles: 2}
-		writer, err := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
+		writer, err := fastgzip.NewWriterLevel(&compressed, fastgzip.BestSpeed)
 		require.NoError(t, err)
 		_, err = writer.Write([]byte("complete body"))
 		require.NoError(t, err)

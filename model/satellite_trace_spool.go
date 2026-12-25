@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	fastgzip "github.com/klauspost/compress/gzip"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -26,7 +27,7 @@ const (
 	satelliteTraceSpoolEncoding = "spool_v1"
 	// Validation ceilings only. The configured quotas and filesystem reserve
 	// still apply independently to every publication.
-	satelliteTraceSpoolMaxBytes = 80 << 30
+	satelliteTraceSpoolMaxBytes = 128 << 30
 	satelliteTraceSpoolMaxFiles = 1 << 20
 )
 
@@ -34,7 +35,7 @@ var satelliteTraceSpoolDiskSpace = getSatelliteTraceSpoolDiskSpace
 var errSatelliteTraceSpoolCapacity = errors.New("satellite trace spool capacity reached")
 
 var traceSpoolWriters = sync.Pool{New: func() any {
-	w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	w, _ := fastgzip.NewWriterLevel(io.Discard, fastgzip.BestSpeed)
 	return w
 }}
 
@@ -327,24 +328,35 @@ func storeSatelliteTraceSpool(body string, maxJSONBytes int, register func(strin
 	if err != nil {
 		return "", err
 	}
-	compressed := satelliteTraceSpoolBuffer{limit: remaining, maxBytes: maxBytes, maxFiles: maxFiles}
-	writer := traceSpoolWriters.Get().(*gzip.Writer)
-	writer.Reset(&compressed)
-	digest := sha256.New()
-	if _, err := io.Copy(writer, io.TeeReader(strings.NewReader(body), digest)); err != nil {
-		return "", err
+	// Only the escaped length is needed now. Reuse its storage for the gzip
+	// output, leaving the original bytes intact for compression and receipts.
+	compressed := satelliteTraceSpoolBuffer{
+		Buffer: *bytes.NewBuffer(jsonBody[:0]),
+		limit:  remaining, maxBytes: maxBytes, maxFiles: maxFiles,
 	}
-	if err := writer.Close(); err != nil {
-		return "", err
+	raw := common.StringToByteSlice(body)
+	writer := traceSpoolWriters.Get().(*fastgzip.Writer)
+	writer.Reset(&compressed)
+	// Keep the gzip checksum work bounded when the spool fills mid-write.
+	for chunk := range slices.Chunk(raw, 32<<10) {
+		if _, err = writer.Write(chunk); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = writer.Close()
 	}
 	writer.Reset(io.Discard)
 	traceSpoolWriters.Put(writer)
+	if err != nil {
+		return "", err
+	}
 	var randomID [32]byte
 	if _, err := rand.Read(randomID[:]); err != nil {
 		return "", errors.New("satellite trace spool ID generation failed")
 	}
 	ref := satelliteTraceSpoolRef{
-		ID: hex.EncodeToString(randomID[:]), Digest: hex.EncodeToString(digest.Sum(nil)),
+		ID: hex.EncodeToString(randomID[:]), Digest: requestTraceDigest(raw),
 		Size: int64(len(body)), CompressedSize: int64(compressed.Len()), JSONSize: jsonSize,
 	}
 	encoded, err := common.Marshal(ref)
