@@ -432,6 +432,7 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				var tampered atomic.Bool
 				var legacy atomic.Bool
 				var partial atomic.Bool
+				duringReport := make(chan struct{}, 1)
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
 					if unavailable.Load() {
@@ -462,6 +463,12 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 						response.DailyQuotaSnapshot = &model.DailyQuotaSnapshot{Day: day, ObservedAt: now, Ready: true, Users: []model.DailyQuotaAnchor{}}
 					}
 					for _, op := range request.DailyQuota {
+						if op.RequestID == "delivered-while-reporting" {
+							select {
+							case duringReport <- struct{}{}:
+							default:
+							}
+						}
 						result := model.DailyQuotaResult{RequestID: op.RequestID, Revision: op.Revision}
 						if partial.Load() && op.RequestID == "partial-c" {
 							result.Code = "unavailable"
@@ -591,6 +598,51 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				pending, err = model.PendingDailyQuotaOperations(ctx, 64)
 				require.NoError(t, err)
 				assert.Empty(t, pending)
+				t.Run("delivery continues while the progress report is blocked", func(t *testing.T) {
+					t.Setenv("SYNC_LANE", "daily_quota")
+					component, receiver := common.AppComponent, common.SatelliteReceiverOnly
+					common.AppComponent, common.SatelliteReceiverOnly = common.ComponentSync, false
+					defer func() { common.AppComponent, common.SatelliteReceiverOnly = component, receiver }()
+					prev := satelliteProgress.DailyQuota
+					defer func() { satelliteProgress.DailyQuota = prev }()
+					entered := make(chan context.Context, 1)
+					var blocked atomic.Bool
+					const hook = "test:hold_daily_report"
+					require.NoError(t, db.Callback().Row().Before("gorm:row").Register(hook, func(tx *gorm.DB) {
+						if _, ok := tx.Statement.Model.(*model.DailyQuotaOutbox); ok && blocked.CompareAndSwap(false, true) {
+							entered <- tx.Statement.Context
+							<-tx.Statement.Context.Done()
+						}
+					}))
+					defer func() { require.NoError(t, db.Callback().Row().Remove(hook)) }()
+					workerCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+					defer func() {
+						cancel()
+						require.NoError(t, WaitComponentWorkers(ctx))
+					}()
+					StartDailyQuotaAccounting(workerCtx)
+					var report context.Context
+					select {
+					case report = <-entered:
+					case <-workerCtx.Done():
+						t.Fatal("the satellite did not start reporting")
+					}
+					op, err := model.StageDailyQuotaOperation(ctx, "delivered-while-reporting", owner.Id, now, "settle", 1)
+					require.NoError(t, err)
+					select {
+					case <-duringReport:
+					case <-report.Done():
+						t.Fatal("quota delivery waited for the progress report")
+					}
+					// The server saw the request. Join this delivery before reading its durable local receipt.
+					dailyQuotaDeliveryMu.Lock()
+					dailyQuotaDeliveryMu.Unlock()
+					var row model.DailyQuotaOutbox
+					require.NoError(t, db.Where("request_id = ?", op.RequestID).First(&row).Error)
+					assert.Equal(t, op.Revision, row.Revision)
+					assert.False(t, row.Pending)
+					assert.NoError(t, report.Err())
+				})
 			})
 			t.Run("confirmed external share and upgrade projections", func(t *testing.T) {
 				owner := model.User{Username: "replica-owner", Password: "hash", AffCode: "replica-owner", DailyQuotaLimit: 100, Quota: 1000}

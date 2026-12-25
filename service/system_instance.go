@@ -576,9 +576,12 @@ func recordDailyQuotaInitializationProgress(ctx context.Context) {
 	if !common.IsSatellite() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	progress, err := model.GetSatelliteDailyQuotaProgress(ctx)
+	sample, cancel := context.WithTimeout(ctx, 8*time.Second)
+	progress, err := model.GetSatelliteDailyQuotaProgress(sample)
+	cancel()
+	if ctx.Err() != nil {
+		return
+	}
 	satelliteProgressMu.Lock()
 	defer satelliteProgressMu.Unlock()
 	if err != nil {

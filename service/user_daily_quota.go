@@ -38,10 +38,26 @@ func StartDailyQuotaAccounting(ctx context.Context) {
 	if !componentSyncLaneEnabled("daily_quota") {
 		return
 	}
+	if common.IsSatellite() {
+		// Counting the day's records is diagnostic. Never make delivery or
+		// the next limit snapshot wait for it. Keep a single read in flight
+		// and leave more time between expensive samples on busy replicas.
+		startComponentWorker(func() {
+			for ctx.Err() == nil {
+				started := time.Now()
+				recordDailyQuotaInitializationProgress(ctx)
+				delay := min(40*time.Second, max(5*time.Second, 8*time.Since(started)))
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
+				}
+			}
+		})
+	}
 	startComponentWorker(func() {
 		lastCleanup := time.Time{}
 		lastSnapshot := time.Time{}
-		lastProgress := time.Time{}
 		lastReady, lastVersion := int64(0), int64(-1)
 		retryDelay := time.Second
 		for ctx.Err() == nil {
@@ -72,10 +88,6 @@ func StartDailyQuotaAccounting(ctx context.Context) {
 			finishDelivery()
 			if deliveryErr != nil {
 				err = deliveryErr
-			}
-			if time.Since(lastProgress) >= 5*time.Second {
-				recordDailyQuotaInitializationProgress(runCtx)
-				lastProgress = time.Now()
 			}
 			if err == nil && time.Since(lastCleanup) > time.Minute {
 				err = model.CleanupDailyQuotaRecords(runCtx)
