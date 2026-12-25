@@ -157,7 +157,7 @@
     transform: translateX(-50%) !important;
   }
 }
-@container (max-width: 670px) {
+@container (max-width: 760px) {
   .routing-fit-key > span {
     display: none;
   }
@@ -165,9 +165,21 @@
     display: none;
   }
 }
-@container (max-width: 395px) {
+@container (max-width: 600px) {
+  .routing-fit-key button > span {
+    display: none;
+  }
+}
+@container (max-width: 432px) {
   .routing-fit-key i {
     display: none;
+  }
+  .routing-fit-key {
+    gap: 0;
+  }
+  .routing-fit-key button[data-slot="toggle"] {
+    padding-inline: 3px;
+    min-width: 20px;
   }
   .routing-comparison-toolbar:has(.routing-fit-key) [data-slot="toggle-group-item"] {
     padding-inline: 4px;

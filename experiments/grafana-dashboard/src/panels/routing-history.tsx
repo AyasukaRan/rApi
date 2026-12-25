@@ -36,7 +36,32 @@ import { formatNumber } from "@/lib/format";
 import { toIntlLocale } from "@/i18n/languages";
 import { formatShareGap, type RoutingComparison } from "../channel-key-report";
 
-type Account = RoutingComparison["items"][number] & { color: string };
+type Share = [from: number, to: number, percent: number, since?: number];
+type Account = {
+  name: string;
+  color: string;
+  history: Array<[number, number]>;
+  actualHistory?: Share[];
+};
+
+// Reconstruct the share of the combined spend, not an unweighted mean
+// of percentages. Restart after a gap instead of pulling older traffic in.
+function rollingSiteShares(history: Share[], costs: Map<number, number>): Share[] {
+  return history.map(([start, end, raw], i) => {
+    let from = start,
+      confirmed = 0,
+      total = 0;
+    for (let j = i; j >= Math.max(0, i - 2); j--) {
+      const [at, until, share] = history[j];
+      const cost = costs.get(at);
+      if (!cost || (j < i && until !== from)) break;
+      from = at;
+      confirmed += cost * share;
+      total += cost;
+    }
+    return [start, end, total > 0 ? confirmed / total : raw, from];
+  });
+}
 const legend = {
   displayMode: LegendDisplayMode.List,
   placement: "bottom" as const,
@@ -71,9 +96,14 @@ function RoutingReadout(props: {
   const measured = rows.find((r) => r.period)?.period;
   const onePeriod =
     measured &&
-    rows.every((r) => !r.period || (r.period[0] === measured[0] && r.period[1] === measured[1]));
+    rows.every(
+      (r) =>
+        !r.period ||
+        ((r.period[3] ?? r.period[0]) === (measured[3] ?? measured[0]) &&
+          r.period[1] === measured[1]),
+    );
   const span = onePeriod
-    ? stamp(measured[0], "HH:mm:ss") + "–" + stamp(measured[1], "HH:mm:ss")
+    ? stamp(measured[3] ?? measured[0], "HH:mm:ss") + "–" + stamp(measured[1], "HH:mm:ss")
     : "";
   const columns: StaticDataTableColumn<(typeof rows)[number]>[] = [
     {
@@ -191,6 +221,7 @@ export function RoutingHistory(props: {
   trend?: PanelPlugin;
   options: PanelProps;
   showSite: boolean;
+  rolling: boolean;
 }) {
   const theme = useTheme2();
   const context = usePanelContext();
@@ -203,8 +234,10 @@ export function RoutingHistory(props: {
     const byAccount = new Intl.Collator(locale, { numeric: true });
     const list: Account[] = [];
     for (const group of props.groups) {
+      const costs = props.rolling ? new Map(group.windowCosts) : undefined;
       for (const row of [...group.items].sort((a, b) => byAccount.compare(a.name, b.name))) {
-        const actualHistory = props.showSite ? row.actualHistory : undefined;
+        let actualHistory: Share[] | undefined = props.showSite ? row.actualHistory : undefined;
+        if (costs && actualHistory) actualHistory = rollingSiteShares(actualHistory, costs);
         if (!row.history.length && !actualHistory?.length) continue;
         const name = props.groups.length > 1 ? group.channel + " · " + row.name : row.name;
         const palette = theme.visualization.palette;
@@ -214,7 +247,7 @@ export function RoutingHistory(props: {
       }
     }
     return list;
-  }, [props.groups, props.showSite, theme, locale, colors]);
+  }, [props.groups, props.showSite, props.rolling, theme, locale, colors]);
   const visible = useMemo(() => {
     const selected = accounts.filter((row) => selection.includes(row.name));
     return selected.length ? selected : accounts;

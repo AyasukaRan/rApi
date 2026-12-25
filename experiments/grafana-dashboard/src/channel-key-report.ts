@@ -37,6 +37,7 @@ export const tableAmountFormat: FieldConfig = {
 };
 
 interface Amount {
+  windowCosts?: MetricSeries["window_costs"];
   usage: number | null;
   share: number | null;
   note: string;
@@ -63,6 +64,7 @@ interface ReportRow {
 
 export interface RoutingComparison {
   channel: string;
+  windowCosts?: MetricSeries["window_costs"];
   unconfirmed: number;
   upperBound: boolean;
   classification: string;
@@ -353,6 +355,7 @@ export function channelKeyReportFrame(
           .sort((a, b) => (b.target ?? -1) - (a.target ?? -1));
         routingComparison.push({
           channel: channel.total.channel,
+          windowCosts: channel.total.cost?.windowCosts,
           unconfirmed: channel.total.cost?.unconfirmed ?? 0,
           upperBound: channel.total.external?.upperBound ?? false,
           classification: costClassification(channel.total.cost),

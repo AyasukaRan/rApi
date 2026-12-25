@@ -736,6 +736,10 @@ describe("retained Grafana runRequest", () => {
           refId: "C",
           metric: official,
           labels: { ...third, target_weight: "200" },
+          window_costs: [
+            [1000, 20],
+            [3000, 1],
+          ],
           actual_history: [[1000, 2000, 10]],
           target_history: [
             [1000, 16],
@@ -834,6 +838,10 @@ describe("retained Grafana runRequest", () => {
       const comparison = table.meta?.custom?.routingComparison;
       expect(comparison).toHaveLength(1);
       expect(comparison[0].unconfirmed).toBe(3);
+      expect(comparison[0].windowCosts).toEqual([
+        [1000, 20],
+        [3000, 1],
+      ]);
       expect(comparison[0].upperBound).toBe(true);
       expect(field("Estimated external usage").values).toEqual([5, 4, 1, null, null, null]);
       expect(field("Estimated external share").values).toEqual([100, 80, 20, null, null, null]);

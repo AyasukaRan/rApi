@@ -16,6 +16,7 @@ export interface MetricSeries {
   labels: Record<string, string>;
   points: MetricPoint[];
   target_history?: Array<[number, number]>;
+  window_costs?: Array<[number, number]>;
   actual_history?: Array<[from: number, to: number, share: number]>;
 }
 export interface MetricCoverage {
@@ -152,30 +153,32 @@ function parseSeries(value: unknown, removed = false): MetricSeries {
   const points = removed ? [] : value.points;
   if (!Array.isArray(points) || points.length > 10000) throw new Error("Invalid metric points");
   const unique = new Map<number, MetricPoint>();
-  let history: MetricSeries["target_history"];
-  if (value.target_history !== undefined) {
+  const histories: Pick<MetricSeries, "target_history" | "window_costs"> = {};
+  for (const kind of ["target_history", "window_costs"] as const) {
+    const source = value[kind];
+    if (source === undefined) continue;
     if (
       value.metric !== "channel_key_official_cost" ||
-      !Array.isArray(value.target_history) ||
-      value.target_history.length > 10000
+      !Array.isArray(source) ||
+      source.length > 10000
     )
-      throw new Error("Invalid target history");
-    history = [];
+      throw new Error("Invalid routing history");
+    const points: Array<[number, number]> = [];
     let last = -1;
-    for (const row of value.target_history) {
+    for (const row of source) {
       if (
         !Array.isArray(row) ||
         row.length !== 2 ||
         !Number.isSafeInteger(row[0]) ||
         row[0] <= last ||
         !Number.isFinite(row[1]) ||
-        row[1] < 0 ||
-        row[1] > 100
+        (kind === "target_history" ? row[1] < 0 || row[1] > 100 : row[1] <= 0)
       )
-        throw new Error("Invalid target history");
-      history.push([row[0], row[1]]);
+        throw new Error("Invalid routing history");
+      points.push([row[0], row[1]]);
       last = row[0];
     }
+    histories[kind] = points;
   }
   let actual: MetricSeries["actual_history"];
   if (value.actual_history !== undefined) {
@@ -267,7 +270,7 @@ function parseSeries(value: unknown, removed = false): MetricSeries {
     refId: value.refId,
     metric: value.metric as MetricName,
     labels: value.labels as Record<string, string>,
-    ...(history ? { target_history: history } : {}),
+    ...histories,
     ...(actual ? { actual_history: actual } : {}),
     points: [...unique.values()].sort((a, b) => a.ts - b.ts),
   };
@@ -445,6 +448,13 @@ export function mergeMetricBatch(
         ? {
             target_history: entry.target_history.filter(
               ([ts]) => ts >= incoming.from && ts < incoming.to,
+            ),
+          }
+        : {}),
+      ...(entry.window_costs
+        ? {
+            window_costs: entry.window_costs.filter(
+              ([at]) => at >= incoming.from && at < incoming.to,
             ),
           }
         : {}),

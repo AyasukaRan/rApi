@@ -53,6 +53,8 @@ type DashboardSeries struct {
 	TargetHistory [][2]float64 `json:"target_history,omitempty"`
 	// [inclusive start in ms, exclusive end in ms, confirmed site cost share in percent].
 	ActualHistory [][3]float64 `json:"actual_history,omitempty"`
+	// [window start in ms, confirmed CNY total]. Shared by all Keys in this channel.
+	WindowCosts [][2]float64 `json:"window_costs,omitempty"`
 }
 
 type DashboardCoverage struct {

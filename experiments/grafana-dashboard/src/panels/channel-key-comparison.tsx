@@ -2,7 +2,7 @@ import { createElement, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { PanelPlugin, PanelProps } from "@grafana/data";
 import { Toggle } from "@/components/ui/toggle";
-import { ChartLine, ChartNoAxesColumn, Info, Table2 } from "lucide-react";
+import { ChartLine, ChartNoAxesColumn, ChartSpline, Info, Table2 } from "lucide-react";
 import {
   StaticDataTable,
   type StaticDataTableColumn,
@@ -93,7 +93,15 @@ function AccountComparison({ group, narrow }: { group: RoutingComparison; narrow
   );
 }
 
-function ShareHelp({ groups, showCount }: { groups: RoutingComparison[]; showCount: boolean }) {
+function ShareHelp({
+  groups,
+  showCount,
+  history,
+}: {
+  groups: RoutingComparison[];
+  showCount: boolean;
+  history: boolean;
+}) {
   const { t, i18n } = useTranslation();
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language);
   const unconfirmed = groups.reduce((sum, group) => sum + group.unconfirmed, 0);
@@ -117,21 +125,34 @@ function ShareHelp({ groups, showCount }: { groups: RoutingComparison[]; showCou
       </PopoverTrigger>
       <PopoverContent align="end" className="w-[min(21rem,90vw)] gap-2 p-3 text-xs">
         <PopoverTitle>{t("How shares are calculated")}</PopoverTitle>
-        <p>
-          {t(
-            "Gap is confirmed official cost share for the selected period minus the current target, in percentage points.",
-          )}
-        </p>
-        <p>
-          {t(
-            "External share uses balance drops less confirmed gateway cost over matching intervals. Targets adjust gradually using 1h, 6h and 24h shares.",
-          )}
-        </p>
-        <p>
-          {t(
-            "Site share uses confirmed official cost in each interval. Gaps show no confirmed spend. The chart compares with the target at the cursor.",
-          )}
-        </p>
+        {!history && (
+          <>
+            <p>
+              {t(
+                "Gap is confirmed official cost share for the selected period minus the current target, in percentage points.",
+              )}
+            </p>
+            <p>
+              {t(
+                "External share uses balance drops less confirmed gateway cost over matching intervals. Targets adjust gradually using 1h, 6h and 24h shares.",
+              )}
+            </p>
+          </>
+        )}
+        {history && (
+          <>
+            <p>
+              {t(
+                "Site share uses confirmed official cost in each interval. Gaps show no confirmed spend. The chart compares with the target at the cursor.",
+              )}
+            </p>
+            <p>
+              {t(
+                "The rolling share combines confirmed spend in the current interval and up to two preceding intervals. Gaps restart the calculation.",
+              )}
+            </p>
+          </>
+        )}
         {groups.map((group, index) => {
           if (!group.classification && !group.upperBound && !group.unconfirmed) return null;
           return (
@@ -164,16 +185,20 @@ export function ChannelKeyComparisonPanel({
   const { t } = useTranslation();
   const [view, setView] = useState("comparison");
   const [showSite, setShowSite] = useState(true);
+  const [rolling, setRolling] = useState(false);
   const canCompare =
     view === "history" &&
     groups.some((group) => group.items.some((row) => row.actualHistory?.length));
   const toolbarHeight = 28;
+  const canRoll =
+    canCompare && showSite && groups.some((group) => (group.windowCosts?.length ?? 0) >= 3);
   const panel = { ...options, height: Math.max(1, options.height - toolbarHeight) };
   let content;
   if (view === "history") {
     content = (
       <RoutingHistory
         showSite={canCompare && showSite}
+        rolling={canRoll && rolling}
         groups={groups}
         trend={trend}
         options={panel}
@@ -217,7 +242,7 @@ export function ChannelKeyComparisonPanel({
             {t("Details")}
           </ToggleGroupItem>
         </ToggleGroup>
-        {groups.length === 1 && options.width > (canCompare ? 760 : 580) && (
+        {groups.length === 1 && options.width > (canCompare ? 900 : 580) && (
           <span className="routing-channel">{groups[0].channel}</span>
         )}
         {canCompare && (
@@ -228,13 +253,34 @@ export function ChannelKeyComparisonPanel({
                 {t("Recorded target")}
               </span>
             )}
-            <Toggle size="sm" pressed={showSite} onPressedChange={setShowSite}>
+            <Toggle
+              size="sm"
+              aria-label={t("Site share")}
+              pressed={showSite}
+              onPressedChange={setShowSite}
+            >
               <i aria-hidden />
               {t("Site share")}
             </Toggle>
+            {canRoll && (
+              <Toggle
+                aria-label={t("Last 3 intervals")}
+                title={t("Last 3 intervals")}
+                size="sm"
+                pressed={rolling}
+                onPressedChange={setRolling}
+              >
+                <ChartSpline aria-hidden />
+                <span>{t("Last 3 intervals")}</span>
+              </Toggle>
+            )}
           </div>
         )}
-        <ShareHelp groups={groups} showCount={options.width >= (canCompare ? 760 : 480)} />
+        <ShareHelp
+          groups={groups}
+          history={view === "history"}
+          showCount={options.width >= (canCompare ? 900 : 480)}
+        />
       </div>
       {content}
     </div>

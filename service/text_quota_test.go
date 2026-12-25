@@ -579,6 +579,8 @@ func TestRoutingActualShareUsesConfirmedCostInEachWindow(t *testing.T) {
 	require.Len(t, series, 2)
 	assert.Equal(t, [][3]float64{{3600000, 3900000, 75}, {3900000, 4200000, 25}}, series[0].ActualHistory)
 	assert.Equal(t, [][3]float64{{3600000, 3900000, 25}, {3900000, 4200000, 75}}, series[1].ActualHistory)
+	assert.Equal(t, [][2]float64{{3600000, 4}, {3900000, 8}}, series[0].WindowCosts)
+	assert.Empty(t, series[1].WindowCosts, "one copy of the shared denominator per channel")
 	assert.Equal(t, [][2]float64{{3615000, 40}}, series[0].TargetHistory)
 	assert.EqualValues(t, 1, series[0].Points[0].UnconfirmedCount)
 	require.NotNil(t, series[0].Points[0].PartialValue)
@@ -621,11 +623,12 @@ func TestRoutingActualShareUsesConfirmedCostInEachWindow(t *testing.T) {
 	assert.Empty(t, get(4000500, 4181000)[0].ActualHistory)
 
 	// A long range combines monetary amounts, never the two percentages.
-	coarse := routingActualHistory([]routingCostWindow{
+	coarse, costs := routingActualHistory([]routingCostWindow{
 		{hour, hour + 3600, map[string]channelKeyDashboardAmount{"a": {Cost: 1}, "b": {Cost: 1}}},
 		{hour + 3600, hour + 7200, map[string]channelKeyDashboardAmount{"b": {Cost: 8}}},
 	}, []string{"a", "b"}, 1, 10799999)
 	assert.Equal(t, [][3]float64{{3600000, 10799999, 10}}, coarse["a"])
+	assert.Equal(t, [][2]float64{{3600000, 10}}, costs)
 	assert.Equal(t, [][3]float64{{3600000, 10799999, 90}}, coarse["b"])
 }
 

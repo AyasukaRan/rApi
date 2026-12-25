@@ -144,6 +144,7 @@ function summarizeKeys(
       channel: channel.name,
       key: i18n.t("Total"),
       usage: total,
+      windowCosts: channel.members.find((member) => member.window_costs)?.window_costs,
       share: denominator !== null ? 100 : null,
       unconfirmed: unconfirmedCount,
       estimated: points.reduce((n, p) => n + (p?.estimated_count ?? 0), 0),

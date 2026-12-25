@@ -168,6 +168,15 @@ describe("metric data protocol", () => {
     const series = { ...initial.series[0], metric: "channel_key_official_cost", actual_history };
     const batch = parseMetricBatch({ ...initial, series: [series] });
     expect(batch.series[0].actual_history).toEqual(actual_history);
+    const window_costs = [
+      [1000, 0.01],
+      [2300, 752],
+    ];
+    const withCost = parseMetricBatch({ ...initial, series: [{ ...series, window_costs }] });
+    expect(withCost.series[0].window_costs).toEqual(window_costs);
+    expect(() =>
+      parseMetricBatch({ ...initial, series: [{ ...series, window_costs: [[1000, -1]] }] }),
+    ).toThrow();
     expect(
       mergeMetricBatch(batch, { ...initial, from: 1500, series: [] }, false).series[0]
         .actual_history,

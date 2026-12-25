@@ -951,8 +951,9 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 	}
 	slices.Sort(identities)
 	var actual map[string][][3]float64
+	var windowCosts [][2]float64
 	if officialSupported && len(windows) > 0 {
-		actual = routingActualHistory(windows, identities, limit, query.To)
+		actual, windowCosts = routingActualHistory(windows, identities, limit, query.To)
 	}
 	series := make([]model.DashboardSeries, 0, len(identities))
 	for _, id := range identities {
@@ -971,6 +972,11 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 			}
 			item.TargetHistory = history[id]
 			item.ActualHistory = actual[id]
+			// The dashboard needs one denominator per interval, independent
+			// of the number of Keys and how the UI groups accounts.
+			if len(series) == 0 {
+				item.WindowCosts = windowCosts
+			}
 			if group := latest.sharedAccounts[id]; group != "" && latest.labels[id] != "" {
 				item.Labels["shared_account"] = group
 			}
@@ -1066,10 +1072,11 @@ func routingCostWindows(data *channelKeyDashboardHour, hour, start, end, width i
 
 // Bound the entire channel, combining money before dividing. Missing cost
 // and a real zero are different. Never extrapolate across an empty window.
-func routingActualHistory(windows []routingCostWindow, ids []string, limit int, untilMS int64) map[string][][3]float64 {
-	if len(windows) == 0 {
-		return nil
+func routingActualHistory(windows []routingCostWindow, ids []string, limit int, untilMS int64) (map[string][][3]float64, [][2]float64) {
+	if len(windows) == 0 || limit <= 0 {
+		return nil, nil
 	}
+	var costs [][2]float64
 	result := make(map[string][][3]float64, len(ids))
 	stride := (len(windows) + limit - 1) / limit
 	for batch := range slices.Chunk(windows, stride) {
@@ -1090,6 +1097,11 @@ func routingActualHistory(windows []routingCostWindow, ids []string, limit int, 
 			continue
 		}
 		start, end := batch[0].from*1000, min(untilMS, batch[len(batch)-1].to*1000)
+		// Stabilize sub-unit roundoff from the open hour's unordered seconds.
+		rounded := math.Round(total*1e8) / 1e8
+		if rounded > 0 {
+			costs = append(costs, [2]float64{float64(start), rounded})
+		}
 		for _, id := range ids {
 			v := amounts[id]
 			if v.UnknownCost > 0 && v.KnownCost == 0 {
@@ -1099,7 +1111,7 @@ func routingActualHistory(windows []routingCostWindow, ids []string, limit int, 
 			result[id] = append(result[id], [3]float64{float64(start), float64(end), share})
 		}
 	}
-	return result
+	return result, costs
 }
 
 // Only record targets actually observed with a complete denominator. Keep the

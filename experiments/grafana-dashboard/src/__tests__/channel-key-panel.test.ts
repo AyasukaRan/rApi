@@ -68,6 +68,13 @@ it("plots confirmed spend against the target at the cursor and leaves empty inte
   const group: RoutingComparison = {
     channel: "DeepSeek",
     unconfirmed: 0,
+    windowCosts: [
+      [1000, 2],
+      [4000, 1],
+      [5000, 3],
+      [6000, 6],
+      [7000, 1],
+    ],
     classification: "",
     upperBound: false,
     items: [
@@ -87,6 +94,9 @@ it("plots confirmed spend against the target at the cursor and leaves empty inte
         actualHistory: [
           [1000, 3000, 42.5],
           [4000, 5000, 0],
+          [5000, 6000, 20],
+          [6000, 7000, 50],
+          [7000, 8000, 10],
         ],
       },
     ],
@@ -138,8 +148,23 @@ it("plots confirmed spend against the target at the cursor and leaves empty inte
       "80%",
       "−80",
     ]);
+    const switchRoll = () =>
+      act(async () =>
+        el.querySelector<HTMLButtonElement>('button[aria-label="Last 3 intervals"]')!.click(),
+      );
+    await switchRoll();
+    // No carry over the gap. Weight intervals by confirmed money, not mean share.
+    expect(el.querySelector("tbody tr td:nth-child(2)")?.textContent).toBe("0%");
+    chart.at = 6000;
+    await show();
+    expect(el.querySelector("tbody tr td:nth-child(2)")?.textContent).toBe("36%");
+    chart.at = 7000;
+    await show();
+    expect(el.querySelector("tbody tr td:nth-child(2)")?.textContent).toBe("37%");
+    await switchRoll();
+    expect(el.querySelector("tbody tr td:nth-child(2)")?.textContent).toBe("10%");
     await act(async () =>
-      el.querySelector<HTMLButtonElement>('[aria-pressed="true"][data-slot="toggle"]')!.click(),
+      el.querySelector<HTMLButtonElement>('button[aria-label="Site share"]')!.click(),
     );
     expect(chart.frames[0].fields).toHaveLength(2);
     expect(chart.frames[0].fields[1].values).toEqual([30, 40, 55, 80]);

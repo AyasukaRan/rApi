@@ -104,6 +104,10 @@ func TestDashboardDataDeltaActualHistory(t *testing.T) {
 	after := &model.DashboardQueryResult{From: 1000, To: 3000, Series: []model.DashboardSeries{series}}
 	assert.Equal(t, after.Series, dashboardDataDelta(before, after, true).Series)
 	assert.Equal(t, after.Series, dashboardDataDelta(before, after, false).Series)
+	withCosts := *after
+	series.WindowCosts = [][2]float64{{1000, 1}, {2000, 3}}
+	withCosts.Series = []model.DashboardSeries{series}
+	assert.Equal(t, withCosts.Series, dashboardDataDelta(after, &withCosts, true).Series)
 }
 
 func TestDashboardDataDeltaPointRemovals(t *testing.T) {
