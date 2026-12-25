@@ -209,14 +209,54 @@ func applyDailyQuotaOperation(tx *gorm.DB, nodeID string, op DailyQuotaOperation
 	return applyDailyQuotaForLockedUser(tx, nodeID, op, &user, alreadyAdmitted, local)
 }
 
-// The caller must read the user and daily limit under lock in this transaction.
-// Staging acquires that lock before the outbox, so reuse its snapshot here.
+// Only a current local observation with no daily limit can publish its final
+// first revision in the initial INSERT. A rollback also removes that revision.
+func (op DailyQuotaOperation) initialObservation(user *User) bool {
+	return op.Action == "observe" && op.Revision == 1 && !op.Retain && user.DailyQuotaLimit == 0 &&
+		common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL) &&
+		DailyQuotaDay(op.StartedAt) == DailyQuotaDay(time.Now().Unix())
+}
+
+// A successful initial observation leaves previous at revision zero so the
+// existing budget checks and both aggregate updates still run exactly once.
+// A conflict always reads the locked row, including the original owner's ACK.
+func lockDailyQuotaRecord[T DailyQuotaRequest | DailyQuotaOutbox](tx *gorm.DB, previous, observation *T, action, predicate string, args ...any) (bool, error) {
+	satellitePG := common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL)
+	if satellitePG && (action == "settle" || action == "release") {
+		return false, lockLedgerAggregate(tx, previous, predicate, args...)
+	}
+	insert := tx.Clauses(clause.OnConflict{DoNothing: true})
+	returning := satellitePG && (action == "observe" || action == "reserve")
+	row := previous
+	if returning {
+		insert = insert.Clauses(clause.Returning{})
+		if observation != nil {
+			initial := *observation
+			row = &initial
+		}
+	}
+	result := insert.Create(row)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if returning && result.RowsAffected == 1 {
+		if observation != nil && *row != *observation {
+			return false, ErrDailyQuotaUnavailable
+		}
+		return observation != nil, nil
+	}
+	return false, lockForUpdate(tx).Where(predicate, args...).First(previous).Error
+}
+
+// The caller must hold this user in this transaction, with the limit and
+// revision loaded for admission. Settlement never re-evaluates the limit.
 func applyDailyQuotaForLockedUser(tx *gorm.DB, nodeID string, op DailyQuotaOperation, user *User, alreadyAdmitted, local bool) error {
 	if user == nil || user.Id != op.UserID {
 		return ErrDailyQuotaUnavailable
 	}
 	day := DailyQuotaDay(op.StartedAt)
 	var previous DailyQuotaRequest
+	var insertedObservation bool
 	if day < DailyQuotaDay(time.Now().Unix())-30*86400 && !op.Retain {
 		// Expired unknown identities remain ignored. A missing-row lock here
 		// is safe because this branch never inserts that identity afterward.
@@ -228,13 +268,15 @@ func applyDailyQuotaForLockedUser(tx *gorm.DB, nodeID string, op DailyQuotaOpera
 			return nil
 		}
 	} else {
-		// Seed before the locking read: under MySQL REPEATABLE READ, locking
-		// two missing IDs first can create a cross-user gap-lock deadlock.
 		previous = DailyQuotaRequest{NodeID: nodeID, RequestID: op.RequestID, UserID: op.UserID, Day: day}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&previous).Error; err != nil {
-			return err
+		var initial *DailyQuotaRequest
+		if local && !alreadyAdmitted && op.initialObservation(user) {
+			initial = &DailyQuotaRequest{NodeID: nodeID, RequestID: op.RequestID, UserID: op.UserID, Day: day, Revision: 1,
+				Action: op.Action, Amount: op.Amount, Reserved: op.Amount, NodeRevision: 1, NodeReserved: op.Amount}
 		}
-		if err := lockForUpdate(tx).Where("node_id = ? AND request_id = ?", nodeID, op.RequestID).First(&previous).Error; err != nil {
+		var err error
+		insertedObservation, err = lockDailyQuotaRecord(tx, &previous, initial, op.Action, "node_id = ? AND request_id = ?", nodeID, op.RequestID)
+		if err != nil {
 			return err
 		}
 	}
@@ -319,6 +361,9 @@ func applyDailyQuotaForLockedUser(tx *gorm.DB, nodeID string, op DailyQuotaOpera
 	if err := updateDailyQuotaNodeUsage(tx, nodeID, op.UserID, day, usedDelta, reservedDelta); err != nil {
 		return err
 	}
+	if insertedObservation {
+		return nil
+	}
 	record := DailyQuotaRequest{NodeID: nodeID, RequestID: op.RequestID, UserID: op.UserID, Day: day, Revision: op.Revision, Action: op.Action, Amount: op.Amount, Reserved: reserved, Retain: op.Retain || previous.Retain, NodeRevision: op.Revision, NodeUsed: used, NodeReserved: reserved}
 	return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "node_id"}, {Name: "request_id"}}, DoUpdates: clause.AssignmentColumns([]string{"revision", "action", "amount", "reserved", "retain", "node_revision", "node_used", "node_reserved"})}).Create(&record).Error
 }
@@ -368,29 +413,40 @@ func StageDailyQuotaOperation(ctx context.Context, requestID string, userID int,
 
 func stageDailyQuotaOperationTx(tx *gorm.DB, requestID string, userID int, startedAt int64, action string, amount int64, retain bool) (DailyQuotaOperation, error) {
 	op := DailyQuotaOperation{RequestID: requestID, UserID: userID, StartedAt: startedAt, Revision: 1, Action: action, Amount: amount, Retain: retain}
+	return stageDailyQuotaWithAccount(tx, op, nil)
+}
+
+func stageDailyQuotaWithAccount(tx *gorm.DB, op DailyQuotaOperation, locked *SatelliteAccountingAnchor) (DailyQuotaOperation, error) {
 	if err := ValidateDailyQuotaOperation(op); err != nil {
 		return op, err
 	}
 	var user User
-	if err := lockForUpdate(tx.Unscoped()).Select("id", "daily_quota_limit", "daily_quota_revision").First(&user, userID).Error; err != nil {
+	if locked != nil && common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		// Only the terminal ledger transaction already owns this user lock.
+		// A reservation must always read its live limit and revision.
+		if locked.Entity != "user" || locked.EntityID != op.UserID || (op.Action != "settle" && op.Action != "release") {
+			return op, ErrDailyQuotaUnavailable
+		}
+		user.Id = locked.EntityID
+	} else if err := lockForUpdate(tx.Unscoped()).Select("id", "daily_quota_limit", "daily_quota_revision").First(&user, op.UserID).Error; err != nil {
 		return op, err
 	}
-	// The user lock serializes its budget, but an earlier consistent read in
-	// the caller may still be stale. Insert first, then read the current row;
-	// never lock a missing ID and upgrade that gap lock to an insert later.
-	previous := DailyQuotaOutbox{RequestID: requestID, UserID: userID, StartedAt: startedAt}
-	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&previous).Error; err != nil {
+	previous := DailyQuotaOutbox{RequestID: op.RequestID, UserID: op.UserID, StartedAt: op.StartedAt}
+	var initial *DailyQuotaOutbox
+	if op.initialObservation(&user) {
+		initial = &DailyQuotaOutbox{RequestID: op.RequestID, UserID: op.UserID, StartedAt: op.StartedAt, Revision: 1,
+			Action: op.Action, Amount: op.Amount, Pending: true, LocalRevision: 1}
+	}
+	insertedObservation, err := lockDailyQuotaRecord(tx, &previous, initial, op.Action, "request_id = ?", op.RequestID)
+	if err != nil {
 		return op, err
 	}
-	if err := lockForUpdate(tx).Where("request_id = ?", requestID).First(&previous).Error; err != nil {
-		return op, err
-	}
-	if previous.UserID != userID || DailyQuotaDay(previous.StartedAt) != DailyQuotaDay(startedAt) {
+	if previous.UserID != op.UserID || DailyQuotaDay(previous.StartedAt) != DailyQuotaDay(op.StartedAt) {
 		return op, ErrDailyQuotaUnavailable
 	}
 	if previous.Revision > 0 {
 		op.Retain = op.Retain || previous.Retain
-		if previous.Action == action && previous.Amount == amount && previous.Retain == op.Retain {
+		if previous.Action == op.Action && previous.Amount == op.Amount && previous.Retain == op.Retain {
 			op.Revision = previous.Revision
 		} else if previous.Revision >= math.MaxInt64-1 {
 			return op, ErrDailyQuotaUnavailable
@@ -401,7 +457,10 @@ func stageDailyQuotaOperationTx(tx *gorm.DB, requestID string, userID int, start
 	if err := applyDailyQuotaForLockedUser(tx, DailyQuotaNodeID(), op, &user, false, true); err != nil {
 		return op, err
 	}
-	row := DailyQuotaOutbox{RequestID: requestID, UserID: userID, StartedAt: startedAt, Revision: op.Revision, Action: action, Amount: amount, Pending: true, Retain: op.Retain, LocalRevision: op.Revision}
+	if insertedObservation {
+		return op, nil
+	}
+	row := DailyQuotaOutbox{RequestID: op.RequestID, UserID: op.UserID, StartedAt: op.StartedAt, Revision: op.Revision, Action: op.Action, Amount: op.Amount, Pending: true, Retain: op.Retain, LocalRevision: op.Revision}
 	if previous.Revision > 0 && previous.Revision == op.Revision {
 		row.Pending = previous.Pending
 	}

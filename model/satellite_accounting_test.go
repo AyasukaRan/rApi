@@ -96,6 +96,46 @@ func TestSatelliteAccountingDatabaseMatrix(t *testing.T) {
 			}
 			reconcile(anchors())
 			DB = satellite
+			t.Run("local journal respects signed bounds and preserves the acknowledged baseline", func(t *testing.T) {
+				tx := satellite.Begin()
+				require.NoError(t, tx.Error)
+				defer func() { assert.NoError(t, tx.Rollback().Error) }()
+				before, _, err := satelliteAccountingEntity(tx, "user", 1, true)
+				require.NoError(t, err)
+				const limit = int64(common.MaxWalletQuota)
+				for _, tc := range []struct {
+					name                         string
+					quota, used, count, revision int64
+					valid                        bool
+				}{
+					{"exact limits", -limit + 2, limit - 3, limit - 1, limit - 1, true},
+					{"cross quota floor", -limit + 1, 1, 1, 8, false},
+					{"cross used ceiling", 1, limit - 2, 1, 8, false},
+					{"cross count ceiling", 1, 1, limit, 8, false},
+					{"revision exhausted", 1, 1, 1, limit, false},
+					{"invalid quota moving inward", limit + 1, 1, 1, 8, false},
+					{"invalid used moving inward", 1, -limit - 1, 1, 8, false},
+					{"damaged bigint", math.MinInt64, 1, 1, 8, false},
+				} {
+					want := SatelliteAccountingState{
+						NodeID: common.SatelliteNodeID(), Entity: before.Entity, EntityID: before.EntityID,
+						BaselineInitialized: true, ExternalQuota: 71, ExternalUsedQuota: 13, ExternalRequestCount: 5,
+						Revision: tc.revision, AcknowledgedRevision: 7, QuotaDelta: tc.quota,
+						UsedQuotaDelta: tc.used, RequestCountDelta: tc.count,
+					}
+					require.NoError(t, saveSatelliteAccountingState(tx, &want))
+					err := recordSatelliteAccountingMutation(tx, before, -2, 3, 1)
+					if tc.valid {
+						require.NoError(t, err, tc.name)
+						want.QuotaDelta, want.UsedQuotaDelta, want.RequestCountDelta, want.Revision = -limit, limit, limit, limit
+					} else {
+						require.ErrorIs(t, err, ErrSatelliteAccounting, tc.name)
+					}
+					var got SatelliteAccountingState
+					require.NoError(t, tx.Where("node_id = ? AND entity = ? AND entity_id = ? AND generation = 0", want.NodeID, want.Entity, want.EntityID).First(&got).Error)
+					assert.Equal(t, want, got, tc.name)
+				}
+			})
 			redisAddress := os.Getenv("TEST_SATELLITE_REDIS_ADDR")
 			if redisAddress != "" {
 				oldRDB := common.RDB

@@ -1429,6 +1429,114 @@ func TestRequestSettlementDatabaseMatrix(t *testing.T) {
 					}
 				})
 			}
+			t.Run("satellite_daily_locking", func(t *testing.T) {
+				t.Setenv("SATELLITE_ROLE", "satellite")
+				t.Setenv("SATELLITE_NODE_ID", "daily-locking")
+				ctx, now := t.Context(), common.GetTimestamp()
+				user, other := createReserveTestUser(t, 100), createReserveTestUser(t, 100)
+				const id = "daily-locking"
+				userReads, identityReads, identityWrites := 0, 0, 0
+				require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:daily_locking", func(tx *gorm.DB) {
+					if tx.Statement.Schema == nil {
+						return
+					}
+					switch tx.Statement.Schema.Name {
+					case "User":
+						userReads++
+					case "DailyQuotaRequest", "DailyQuotaOutbox":
+						identityReads++
+					}
+				}))
+				t.Cleanup(func() { require.NoError(t, db.Callback().Query().Remove("test:daily_locking")) })
+				require.NoError(t, db.Callback().Create().After("gorm:create").Register("test:observation_writes", func(tx *gorm.DB) {
+					if tx.Statement.Schema != nil && (tx.Statement.Schema.Name == "DailyQuotaRequest" || tx.Statement.Schema.Name == "DailyQuotaOutbox") {
+						identityWrites++
+					}
+				}))
+				t.Cleanup(func() { require.NoError(t, db.Callback().Create().Remove("test:observation_writes")) })
+				first, err := StageDailyQuotaOperation(ctx, id, user.Id, now, "observe", 10)
+				require.NoError(t, err)
+				assert.Equal(t, 1, userReads)
+				if dialect == "postgres" {
+					assert.Zero(t, identityReads, "new identities are returned by their inserts")
+					assert.Equal(t, 2, identityWrites, "first observation writes each identity once")
+				} else {
+					assert.Equal(t, 2, identityReads)
+					assert.Equal(t, 4, identityWrites)
+				}
+				var observed DailyQuotaRequest
+				require.NoError(t, db.First(&observed, "node_id = ? AND request_id = ?", DailyQuotaNodeID(), id).Error)
+				assert.Equal(t, DailyQuotaRequest{NodeID: DailyQuotaNodeID(), RequestID: id, UserID: user.Id, Day: DailyQuotaDay(now), Revision: 1,
+					Action: "observe", Amount: 10, Reserved: 10, NodeRevision: 1, NodeReserved: 10}, observed)
+				require.NoError(t, AcknowledgeDailyQuotaOperation(ctx, id, first.Revision))
+				replay, err := StageDailyQuotaOperation(ctx, id, user.Id, now, "observe", 10)
+				require.NoError(t, err)
+				assert.Equal(t, first, replay)
+				var initial DailyQuotaOutbox
+				require.NoError(t, db.First(&initial, "request_id = ?", id).Error)
+				assert.False(t, initial.Pending, "retry must preserve a previous ACK")
+				assert.EqualValues(t, 1, initial.LocalRevision)
+				_, err = StageDailyQuotaOperation(ctx, id, other.Id, now, "observe", 10)
+				require.ErrorIs(t, err, ErrDailyQuotaUnavailable)
+				_, err = StageDailyQuotaOperation(ctx, id, other.Id, now, "reserve", 10)
+				require.ErrorIs(t, err, ErrDailyQuotaUnavailable)
+				_, err = StageDailyQuotaOperation(ctx, id, user.Id, now-86400, "observe", 10)
+				require.ErrorIs(t, err, ErrDailyQuotaUnavailable)
+				_, err = ReserveRequestSettlement(ctx, RequestReservation{RequestID: id, UserID: user.Id, Funding: "wallet", StartedAt: now, Target: 10, RequireQuota: true})
+				require.NoError(t, err)
+				require.NoError(t, StageRequestSettlement(ctx, id, RequestSettlementPayload{Version: 1, Actual: 7, DailyQuota: true}))
+				userReads = 0
+				_, err = ApplyUserRequestSettlement(ctx, id, user.Id)
+				require.NoError(t, err)
+				if dialect == "postgres" {
+					assert.Equal(t, 1, userReads, "the settlement already holds its user's row")
+				} else {
+					assert.Equal(t, 2, userReads)
+				}
+				_, err = ApplyRequestSettlement(ctx, id)
+				require.NoError(t, err)
+				assert.Equal(t, 93, getUserQuotaFromDB(t, user.Id))
+				_, err = StageDailyQuotaOperation(ctx, id, user.Id, now, "reserve", 20)
+				require.ErrorIs(t, err, ErrDailyQuotaUnavailable, "a late request must not reopen settled usage")
+				var budget UserDailyQuota
+				require.NoError(t, db.Where("user_id = ? AND day = ?", user.Id, DailyQuotaDay(now)).First(&budget).Error)
+				assert.EqualValues(t, 7, budget.Used)
+				assert.Zero(t, budget.Reserved)
+				require.EqualValues(t, 2, budget.Revision)
+				var event DailyQuotaOutbox
+				require.NoError(t, db.First(&event, "request_id = ?", id).Error)
+				assert.EqualValues(t, 2, event.Revision)
+				assert.Equal(t, "settle", event.Action)
+				assert.True(t, event.Pending)
+
+				// A first terminal event still seeds both rows. An expired unknown
+				// identity must not create a new daily ledger entry.
+				_, err = StageDailyQuotaOperation(ctx, "terminal-first", other.Id, now, "release", 0)
+				require.NoError(t, err)
+				var released DailyQuotaRequest
+				require.NoError(t, db.Where("node_id = ? AND request_id = ?", DailyQuotaNodeID(), "terminal-first").First(&released).Error)
+				assert.Equal(t, "release", released.Action)
+				assert.EqualValues(t, 1, released.Revision)
+				_, err = StageDailyQuotaOperation(ctx, "expired", other.Id, now-32*86400, "settle", 7)
+				require.NoError(t, err)
+				var count int64
+				require.NoError(t, db.Model(&DailyQuotaRequest{}).Where("request_id = ?", "expired").Count(&count).Error)
+				assert.Zero(t, count)
+
+				// Fail the second aggregate after the first write. Neither early
+				// identity nor the change to the first aggregate may escape.
+				require.NoError(t, db.Model(&DailyQuotaNodeUsage{}).Where("node_id = ? AND user_id = ? AND day = ?", DailyQuotaNodeID(), other.Id, DailyQuotaDay(now)).Update("reserved", common.MaxWalletQuota).Error)
+				_, err = StageDailyQuotaOperation(ctx, "overflow", other.Id, now, "observe", 1)
+				require.ErrorIs(t, err, ErrDailyQuotaUnavailable)
+				for _, table := range []any{&DailyQuotaRequest{}, &DailyQuotaOutbox{}} {
+					require.NoError(t, db.Model(table).Where("request_id = ?", "overflow").Count(&count).Error)
+					assert.Zero(t, count)
+				}
+				var rolledBack UserDailyQuota
+				require.NoError(t, db.First(&rolledBack, "user_id = ? AND day = ?", other.Id, DailyQuotaDay(now)).Error)
+				assert.Zero(t, rolledBack.Reserved)
+				assert.EqualValues(t, 1, rolledBack.Revision)
+			})
 			t.Run("terminal_intent", func(t *testing.T) { testRequestSettlementIntents(t, db, separateLogs) })
 			t.Run("observed_terminal", func(t *testing.T) { testObservedRequestTerminals(t, db, separateLogs) })
 			t.Run("computed_terminal", func(t *testing.T) { testDurableRequestTerminalLayouts(t, db, separateLogs, 1) })

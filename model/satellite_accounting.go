@@ -338,6 +338,32 @@ func recordSatelliteAccountingMutation(tx *gorm.DB, before SatelliteAccountingAn
 	if !validSatelliteNodeID(node) || validateSatelliteDelta(delta) != nil {
 		return ErrSatelliteAccounting
 	}
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) && before.Entity != "subscription" {
+		// The caller already holds the entity lock. UPDATE locks its journal row
+		// and increments only local deltas. For a validated increment d, the old
+		// value and its sum must both lie in [-limit, limit]. Bound the old value
+		// directly so even a damaged bigint is never added to in a predicate.
+		const limit = int64(common.MaxWalletQuota)
+		result := tx.Model(&SatelliteAccountingState{}).
+			Where("node_id = ? AND entity = ? AND entity_id = ? AND generation = ?", node, before.Entity, before.EntityID, before.Generation).
+			Where("baseline_initialized = ? AND revision >= 0 AND revision < ? AND acknowledged_revision BETWEEN 0 AND revision", true, limit).
+			Where("quota_delta BETWEEN ? AND ?", -limit-min(quota, 0), limit-max(quota, 0)).
+			Where("used_quota_delta BETWEEN ? AND ?", -limit-min(used, 0), limit-max(used, 0)).
+			Where("request_count_delta BETWEEN ? AND ?", -limit-min(count, 0), limit-max(count, 0)).
+			Updates(map[string]any{
+				"quota_delta":         gorm.Expr("quota_delta + ?", quota),
+				"used_quota_delta":    gorm.Expr("used_quota_delta + ?", used),
+				"request_count_delta": gorm.Expr("request_count_delta + ?", count),
+				"revision":            gorm.Expr("revision + 1"),
+			})
+		if result.Error != nil || result.RowsAffected == 1 {
+			return result.Error
+		}
+		if result.RowsAffected != 0 {
+			return ErrSatelliteAccounting
+		}
+		// Missing, uninitialized or out-of-range rows use the locked path.
+	}
 	state, err := satelliteAccountingState(tx, node, before.Entity, before.EntityID, before.Generation)
 	if err != nil {
 		return err

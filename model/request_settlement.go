@@ -618,7 +618,8 @@ func ApplyUserRequestSettlement(ctx context.Context, requestID string, userID in
 			if payload.Refund {
 				action = "release"
 			}
-			if _, err := stageDailyQuotaOperationTx(tx, requestID, row.UserID, row.StartedAt, action, int64(row.ActualQuota), false); err != nil {
+			op := DailyQuotaOperation{RequestID: requestID, UserID: row.UserID, StartedAt: row.StartedAt, Revision: 1, Action: action, Amount: int64(row.ActualQuota)}
+			if _, err := stageDailyQuotaWithAccount(tx, op, &before); err != nil {
 				return err
 			}
 		}
