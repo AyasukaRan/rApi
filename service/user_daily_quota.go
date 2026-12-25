@@ -200,15 +200,18 @@ func deliverDailyQuotaOperations(ctx context.Context, operations []model.DailyQu
 		if err != nil {
 			return err
 		}
-		for _, result := range results {
-			if err := dailyQuotaResultError(result.Code); err != nil && !errors.Is(err, model.ErrDailyQuotaUserDeleted) {
-				return err
-			}
-			if err := model.AcknowledgeDailyQuotaOperation(ctx, result.RequestID, result.Revision); err != nil {
-				return err
+		// exchangeDailyQuota verified the signature and every ID/revision in
+		// order. Only acknowledge the successful prefix, as on a single retry.
+		for i, result := range results {
+			if resultErr := dailyQuotaResultError(result.Code); resultErr != nil && !errors.Is(resultErr, model.ErrDailyQuotaUserDeleted) {
+				operations, err = operations[:i], resultErr
+				break
 			}
 		}
-		return nil
+		if ackErr := model.AcknowledgeDailyQuotaBatch(ctx, operations); ackErr != nil {
+			return ackErr
+		}
+		return err
 	}
 	for _, operation := range operations {
 		if err := model.ApplyDailyQuotaOperation(ctx, model.DailyQuotaNodeID(), operation, true); err != nil && !errors.Is(err, model.ErrDailyQuotaUserDeleted) {

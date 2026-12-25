@@ -481,6 +481,27 @@ func AcknowledgeDailyQuotaOperation(ctx context.Context, requestID string, revis
 	return DB.WithContext(ctx).Model(&DailyQuotaOutbox{}).Where("request_id = ? AND revision = ?", requestID, revision).Update("pending", false).Error
 }
 
+// AcknowledgeDailyQuotaBatch clears only the revisions accepted by the primary.
+// A settlement may replace an observation while the batch is in flight. Group
+// IDs by their exact revision so an older receipt cannot clear that settlement.
+func AcknowledgeDailyQuotaBatch(ctx context.Context, accepted []DailyQuotaOperation) error {
+	if len(accepted) == 1 {
+		return AcknowledgeDailyQuotaOperation(ctx, accepted[0].RequestID, accepted[0].Revision)
+	}
+	byRevision := make(map[int64][]string)
+	for _, op := range accepted {
+		byRevision[op.Revision] = append(byRevision[op.Revision], op.RequestID)
+	}
+	for revision, ids := range byRevision {
+		if err := DB.WithContext(ctx).Model(&DailyQuotaOutbox{}).
+			Where("request_id IN ? AND revision = ?", ids, revision).
+			Update("pending", false).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type UserDailyQuotaUsage struct {
 	Day       int64  `json:"day"`
 	ResetAt   int64  `json:"reset_at"`

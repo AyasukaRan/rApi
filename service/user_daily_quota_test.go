@@ -431,6 +431,7 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				var unavailable atomic.Bool
 				var tampered atomic.Bool
 				var legacy atomic.Bool
+				var partial atomic.Bool
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
 					if unavailable.Load() {
@@ -462,6 +463,9 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 					}
 					for _, op := range request.DailyQuota {
 						result := model.DailyQuotaResult{RequestID: op.RequestID, Revision: op.Revision}
+						if partial.Load() && op.RequestID == "partial-c" {
+							result.Code = "unavailable"
+						}
 						response.DailyQuota = append(response.DailyQuota, result)
 					}
 					payload, err := common.Marshal(response)
@@ -534,15 +538,48 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				pending, err = model.PendingDailyQuotaOperations(ctx, 64)
 				require.NoError(t, err)
 				assert.Empty(t, pending)
+				// While a signed receipt is in flight, one observation becomes
+				// a settlement. A different request already has that revision.
+				var batch []model.DailyQuotaOperation
+				for _, id := range []string{"partial-a", "partial-b", "partial-c", "partial-d"} {
+					staged, err := model.StageDailyQuotaOperation(ctx, id, owner.Id, now, "observe", 2)
+					require.NoError(t, err)
+					if id == "partial-b" {
+						staged, err = model.StageDailyQuotaOperation(ctx, id, owner.Id, now, "settle", 1)
+						require.NoError(t, err)
+					}
+					batch = append(batch, staged)
+				}
+				newer, err := model.StageDailyQuotaOperation(ctx, "partial-a", owner.Id, now, "settle", 1)
+				require.NoError(t, err)
+				require.Equal(t, batch[1].Revision, newer.Revision)
+				require.Greater(t, newer.Revision, batch[0].Revision)
+				partial.Store(true)
+				require.ErrorIs(t, deliverDailyQuotaOperations(ctx, batch), model.ErrDailyQuotaUnavailable)
+				pending, err = model.PendingDailyQuotaOperations(ctx, 64)
+				require.NoError(t, err)
+				assert.Equal(t, []model.DailyQuotaOperation{newer, batch[2], batch[3]}, pending)
+				partial.Store(false)
+				delivered, err = flushDailyQuotaOperations(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, 3, delivered)
 				// One busy delivery turn must yield after one batch, leaving the rest durable.
 				for index := range 65 {
 					_, err = model.StageDailyQuotaOperation(ctx, fmt.Sprintf("bounded-delivery-%02d", index), owner.Id, now, "settle", 1)
 					require.NoError(t, err)
 				}
 				beforeDelivery := calls.Load()
+				ackWrites := 0
+				require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:daily_batch_ack", func(tx *gorm.DB) {
+					if tx.Statement.Schema != nil && tx.Statement.Schema.Name == "DailyQuotaOutbox" {
+						ackWrites++
+					}
+				}))
 				delivered, err = flushDailyQuotaOperations(ctx)
+				require.NoError(t, db.Callback().Update().Remove("test:daily_batch_ack"))
 				require.NoError(t, err)
 				assert.Equal(t, 64, delivered)
+				assert.Equal(t, 1, ackWrites, "one confirmed revision group needs just one local write")
 				assert.Equal(t, beforeDelivery+1, calls.Load())
 				pending, err = model.PendingDailyQuotaOperations(ctx, 64)
 				require.NoError(t, err)
