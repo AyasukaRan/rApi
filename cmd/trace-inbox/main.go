@@ -187,7 +187,7 @@ func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.sending {
-		s.sendBatch(w, r, raw, secret)
+		s.sendBatch(w, r, raw, secret, len(raw) > smallLimit)
 		return
 	}
 	if mode != "2" {

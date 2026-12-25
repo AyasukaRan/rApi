@@ -828,6 +828,52 @@ func TestTraceEgressCanReduceLargeGzipBeforeAdmission(t *testing.T) {
 	assert.Empty(t, w.Header().Get("X-Satellite-Signature"))
 }
 
+func TestTraceEgressSmallReceiptWhileLargeUploadIsBlocked(t *testing.T) {
+	large, err := service.EncodeSatelliteSyncBody(bytes.Repeat([]byte("history "), (3<<20)+1))
+	require.NoError(t, err)
+	small, err := service.EncodeSatelliteSyncBody(bytes.Repeat([]byte("reply   "), 512<<10))
+	require.NoError(t, err)
+	require.Greater(t, len(small), 4096)
+	q, err := newDiskQueue(t.TempDir(), 1<<20, 4)
+	require.NoError(t, err)
+	defer q.Close()
+	peers := map[string]string{"node": testInboxSecret}
+	receiver := &inbox{q: q, peers: peers, cache: newDeltaCache(1 << 20), slots: make(chan struct{}, 1), codec: make(chan struct{}, 1)}
+	sender := &inbox{sending: true, peers: peers, target: "http://127.0.0.1" + service.SatelliteSyncPath,
+		cache: newDeltaCache(1 << 20), slots: make(chan struct{}, 3), codec: make(chan struct{}, 1), large: make(chan struct{}, 1)}
+	blocked := strings.Repeat("ab", 24)
+	sender.client = &http.Client{Transport: importTransport(func(req *http.Request) (*http.Response, error) {
+		defer req.Body.Close()
+		reply := httptest.NewRecorder()
+		if req.Header.Get("X-Satellite-Nonce") != blocked {
+			receiver.ServeHTTP(reply, req)
+			return reply.Result(), nil
+		}
+		// Keep the first upload outstanding until the smaller batch gets an
+		// authentic receipt. The excess large batch must stay in the outbox.
+		w := httptest.NewRecorder()
+		r := testInboxRequest(small, strings.Repeat("ef", 24), time.Now().Unix())
+		sender.ServeHTTP(w, r)
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Equal(t, service.SatelliteSyncSignature(testInboxSecret, "trace-receipt", "node",
+			r.Header.Get("X-Satellite-Time"), r.Header.Get("X-Satellite-Nonce"), w.Body.Bytes()), w.Header().Get("X-Satellite-Signature"))
+		excess := httptest.NewRecorder()
+		sender.ServeHTTP(excess, testInboxRequest(large, strings.Repeat("cd", 24), time.Now().Unix()))
+		assert.Equal(t, http.StatusServiceUnavailable, excess.Code)
+		assert.Empty(t, excess.Header().Get("X-Satellite-Signature"))
+		reply.WriteHeader(http.StatusInsufficientStorage)
+		return reply.Result(), nil
+	})}
+	w := httptest.NewRecorder()
+	sender.ServeHTTP(w, testInboxRequest(large, blocked, time.Now().Unix()))
+	require.Equal(t, http.StatusInsufficientStorage, w.Code)
+	batch, err := q.next(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, batch)
+	assert.Equal(t, small, batch.Raw)
+	require.NoError(t, q.complete(t.Context(), batch.ID))
+}
+
 func TestClaimedBatchesRemainDurableAcrossImporters(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

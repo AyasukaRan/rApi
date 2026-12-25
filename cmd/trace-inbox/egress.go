@@ -17,7 +17,7 @@ import (
 
 // The local egress never creates an ACK. Only the original gateway-signed gzip
 // is eligible to be persisted, and the primary's signed receipt goes back verbatim.
-func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, secret string) {
+func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, secret string, hasLargeSlot bool) {
 	ctx, cancel := context.WithTimeout(r.Context(), 48*time.Second)
 	defer cancel()
 	node, stamp, nonce := r.Header.Get("X-Satellite-Node"), r.Header.Get("X-Satellite-Time"), r.Header.Get("X-Satellite-Nonce")
@@ -36,6 +36,20 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 			return
 		}
 		plain, err := service.DecodeSatelliteSyncBody(raw, "gzip")
+		// Large gzip bodies already hold a transfer slot. Include highly
+		// compressed batches in the same limit without tying either encoder
+		// to a WAN round trip or waiting for a slot with plaintext in memory.
+		if len(plain) > 24<<20 && !hasLargeSlot {
+			select {
+			case s.large <- struct{}{}:
+				defer func() { <-s.large }()
+			default:
+				<-s.codec
+				log.Print("oversize trace upload deferred")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
 		if err == nil {
 			if format == deltaMagicV2 {
 				encoded, records, err = s.cache.encodeV2(plain)
@@ -43,13 +57,7 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 				encoded, records, err = s.cache.encode(plain)
 			}
 		}
-		// Keep the large-upload limit even though the plaintext can now
-		// be collected before waiting for the remote receipt.
-		if len(plain) > 24<<20 {
-			defer func() { <-s.codec }()
-		} else {
-			<-s.codec
-		}
+		<-s.codec
 		if err != nil || len(encoded) > queueBatchLimit || len(encoded) >= len(raw) {
 			encoded = nil
 			records = nil
