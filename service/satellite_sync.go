@@ -503,6 +503,9 @@ type traceUpload struct {
 	ids        []int64
 	compressed []byte
 	err        error
+	events     []model.SatelliteLogEvent
+	reserved   int
+	catchUp    bool
 }
 
 // Reuse the heartbeat's queue sample. Never put another queue scan on the
@@ -513,7 +516,8 @@ func (p *SatelliteSyncProgress) traceUploadBudget(now int64) int {
 	logs, traces := &p.Logs, &p.Traces
 	// On a slow tunnel, retry smaller groups to avoid timing out repeatedly
 	// on the same large batch. An individual large event is still sent whole.
-	if traces.LastFailureAt > 0 && traces.LastFailureAt <= now && now-traces.LastFailureAt < 60 {
+	if traces.LastFailureAt > 0 && traces.LastFailureAt <= now && now-traces.LastFailureAt < 60 &&
+		(traces.LastSuccessAt < traces.LastFailureAt+10 || now-traces.LastSuccessAt > 10) {
 		return normal / 2
 	}
 	if p.queueSampleAt <= 0 || p.queueSampleAt > now || now-p.queueSampleAt > 30 ||
@@ -532,9 +536,9 @@ func (p *SatelliteSyncProgress) traceUploadBudget(now int64) int {
 	return 12 << 20
 }
 
-// Only one producer reads and compresses payloads. Uploads hold just the
-// compressed bytes and IDs while waiting for the remote disk receipt.
-func prepareTraceUpload(ctx context.Context, fifo bool, inFlight []int64) (traceUpload, error) {
+// A single dispatcher selects disjoint outbox rows. Reserve them before
+// compression, including candidates not yet submitted to the local egress.
+func selectTraceUpload(ctx context.Context, fifo bool, inFlight []int64) (traceUpload, error) {
 	batch := traceUpload{started: time.Now()}
 	if err := ValidateSatelliteSyncConfiguration(); err != nil {
 		return batch, err
@@ -550,18 +554,31 @@ func prepareTraceUpload(ctx context.Context, fifo bool, inFlight []int64) (trace
 	if err != nil || len(events) == 0 {
 		return batch, err
 	}
-	body, err := common.Marshal(SatelliteSyncRequest{Version: 1, Mode: SatelliteSyncModeTraces, Events: events})
-	if err != nil {
-		return batch, err
-	}
-	batch.compressed, err = EncodeSatelliteTraceBody(body)
-	if err != nil {
-		return batch, err
-	}
+	batch.events = events
+	batch.catchUp = budget > model.SatelliteTraceBatchBytes
 	for i := range events {
 		batch.ids = append(batch.ids, events[i].ID)
+		batch.reserved += len(events[i].Payload) + len(events[i].TracePayloadTemplate)
 	}
 	return batch, nil
+}
+
+func (b *traceUpload) compress() error {
+	body, err := common.Marshal(SatelliteSyncRequest{Version: 1, Mode: SatelliteSyncModeTraces, Events: b.events})
+	b.events = nil
+	if err != nil {
+		return err
+	}
+	b.compressed, err = EncodeSatelliteTraceBody(body)
+	return err
+}
+
+func prepareTraceUpload(ctx context.Context, fifo bool, inFlight []int64) (traceUpload, error) {
+	b, err := selectTraceUpload(ctx, fifo, inFlight)
+	if err == nil && len(b.ids) != 0 {
+		err = b.compress()
+	}
+	return b, err
 }
 
 func (b traceUpload) send(ctx context.Context) error {
@@ -615,21 +632,38 @@ func (b *traceUploadBackoff) record(started, finished time.Time, err error) {
 func runTraceUploads(ctx context.Context) {
 	const parallel = 6
 	const mode = SatelliteSyncModeTraces
+	// One selection can overlap the previous compression. A second encoder
+	// is allowed only during healthy catch-up. Both stages share the existing
+	// ID, memory and upload ceilings. Buffered completions also drain on stop.
+	const maxEncoders = 2
+	prepared := make(chan traceUpload, maxEncoders)
 	results := make(chan traceUpload, parallel)
 	reserved := make(map[int64]struct{})
 	var workers sync.WaitGroup
 	defer workers.Wait()
-	pending, bytesInFlight, turn := 0, 0, 0
+	pending, packing, bytesInFlight, turn := 0, 0, 0, 0
+	encoders := 1
 	var backoff traceUploadBackoff
 	var next time.Time
 	for ctx.Err() == nil {
 		var ready <-chan time.Time
-		if pending < parallel && bytesInFlight < 32<<20 {
+		if pending < parallel && packing < encoders && bytesInFlight < 32<<20 {
 			ready = time.After(max(time.Until(next), time.Until(backoff.until)))
 		}
 		select {
 		case <-ctx.Done():
 			return
+		case batch := <-prepared:
+			packing--
+			bytesInFlight += len(batch.compressed) - batch.reserved
+			if batch.err != nil {
+				results <- batch
+				continue
+			}
+			workers.Go(func() {
+				batch.err = batch.send(ctx)
+				results <- batch
+			})
 		case batch := <-results:
 			pending--
 			bytesInFlight -= len(batch.compressed)
@@ -649,7 +683,7 @@ func runTraceUploads(ctx context.Context) {
 			}
 		case <-ready:
 			prepareCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			batch, err := prepareTraceUpload(prepareCtx, turn == 7, slices.Collect(maps.Keys(reserved)))
+			batch, err := selectTraceUpload(prepareCtx, turn == 7, slices.Collect(maps.Keys(reserved)))
 			cancel()
 			if err != nil {
 				recordSatelliteSyncProgress(mode, false, batch.started, 0, err)
@@ -669,13 +703,21 @@ func runTraceUploads(ctx context.Context) {
 				reserved[id] = struct{}{}
 			}
 			pending++
-			bytesInFlight += len(batch.compressed)
+			packing++
+			bytesInFlight += batch.reserved
 			turn = (turn + 1) % 8
+			encoders = 1
 			next = batch.started.Add(250 * time.Millisecond)
+			if batch.catchUp {
+				encoders = maxEncoders
+				// Six starts per second remains below both the dedicated
+				// importer rate (eight) and the receiver quota (ten).
+				next = batch.started.Add(167 * time.Millisecond)
+			}
 			recordSatelliteSyncProgress(mode, true, batch.started, 0, nil)
 			workers.Go(func() {
-				batch.err = batch.send(ctx)
-				results <- batch
+				batch.err = batch.compress()
+				prepared <- batch
 			})
 		}
 	}

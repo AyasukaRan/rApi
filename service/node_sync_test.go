@@ -1875,6 +1875,16 @@ func TestSatelliteTraceUploadsContinueWhileAwaitingReceipt(t *testing.T) {
 	combined, err := prepareTraceUpload(ctx, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, []int64{events[0].ID, events[1].ID}, combined.ids)
+	// Recovery must see a new successful receipt after the cooldown.
+	// Stale successes and old queue telemetry cannot authorize a burst.
+	recovery := progress
+	recovery.Traces.LastFailureAt = now - 20
+	recovery.Traces.LastSuccessAt = now - 19
+	assert.Equal(t, model.SatelliteTraceBatchBytes/2, recovery.traceUploadBudget(now))
+	recovery.Traces.LastSuccessAt = now
+	assert.Equal(t, 12<<20, recovery.traceUploadBudget(now))
+	recovery.queueSampleAt = now - 31
+	assert.Equal(t, model.SatelliteTraceBatchBytes, recovery.traceUploadBudget(now))
 	satelliteProgressMu.Lock()
 	satelliteProgress.queueSampleAt = now - 90
 	satelliteProgressMu.Unlock()

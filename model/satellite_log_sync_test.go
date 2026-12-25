@@ -771,6 +771,17 @@ func TestSatelliteTraceSpoolDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, events, replayed, "receipt hashes must survive retries without reserialization drift")
 			for i, event := range events {
+				// Rebuild the pre-pipeline representation from the original
+				// outbox record, including its escaped and non-ASCII text.
+				legacy, err := sjson.SetBytes([]byte(queued[i].Payload), "body", body)
+				require.NoError(t, err)
+				legacy, err = sjson.SetBytes(legacy, "body_encoding", "")
+				require.NoError(t, err)
+				template, err := satelliteTraceInlineTemplate(legacy, body)
+				require.NoError(t, err)
+				require.NotEmpty(t, template)
+				assert.Equal(t, template, event.TracePayloadTemplate)
+				assert.Equal(t, legacy, []byte(event.Payload))
 				var record satelliteTraceRecord
 				require.NoError(t, common.Unmarshal(event.Payload, &record))
 				assert.Equal(t, body, record.Body)

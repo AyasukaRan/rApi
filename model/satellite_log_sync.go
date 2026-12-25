@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -403,17 +404,29 @@ func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, order t
 					if err != nil {
 						return nil, err
 					}
-					payload, err = sjson.SetBytes(payload, "body", body)
+					// Build the legacy receipt template while this is still a
+					// small spool reference. Insert the verified body just once.
+					payload, err = sjson.SetBytes(payload, "body_encoding", "")
 					if err != nil {
 						return nil, err
 					}
-					payload, err = sjson.SetBytes(payload, "body_encoding", "")
+					if !wireEnabled && len(body) > requestTraceResponseInlineBytes {
+						template, err := sjson.SetBytes(payload, "body", "")
+						if err != nil {
+							return nil, err
+						}
+						traceTemplate = base64.StdEncoding.EncodeToString(template)
+						payload = template
+					}
+					payload, err = sjson.SetBytes(payload, "body", body)
 					if err != nil {
 						return nil, err
 					}
 					record.Body, record.BodyEncoding = body, ""
 				}
-				canonical, err := canonicalSatelliteTracePayload(payload)
+				// Only the wire size is needed for admission. The receiver still
+				// validates both the canonical and the exact legacy receipt.
+				canonical, err := common.Marshal(common.RawMessage(payload))
 				if err != nil {
 					return nil, err
 				}
@@ -435,7 +448,7 @@ func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, order t
 				deliverySize = len(payload)
 				if bytes.Equal(payload, inlinePayload) {
 					deliverySize = canonicalSize
-					if record.BodyEncoding == "" && len(record.Body) > requestTraceResponseInlineBytes {
+					if traceTemplate == "" && record.BodyEncoding == "" && len(record.Body) > requestTraceResponseInlineBytes {
 						var err error
 						traceTemplate, err = satelliteTraceInlineTemplate(payload, record.Body)
 						if err != nil {
