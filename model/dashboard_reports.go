@@ -373,10 +373,22 @@ func getDashboardConsumedReports(ctx context.Context, start, end int64, username
 	}
 }
 
+const DashboardMaxPoints = 50_000
+
 func QueryDashboardConsumedReports(ctx context.Context, query DashboardQuery) (*DashboardQueryResult, error) {
+	return QueryDashboardConsumedReportsWithBudget(ctx, query, DashboardMaxPoints)
+}
+
+// QueryDashboardConsumedReportsWithBudget keeps instant totals and fits the
+// trends into the space left by other panels in the same dashboard response.
+func QueryDashboardConsumedReportsWithBudget(ctx context.Context, query DashboardQuery, pointBudget int) (*DashboardQueryResult, error) {
 	if err := ValidateDashboardQuery(&query); err != nil {
 		return nil, err
 	}
+	if pointBudget <= 0 {
+		return nil, ErrDashboardQueryLimit
+	}
+	pointBudget = min(pointBudget, DashboardMaxPoints)
 	requestCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -397,7 +409,14 @@ func QueryDashboardConsumedReports(ctx context.Context, query DashboardQuery) (*
 		}
 	}
 	loaded := map[consumedReportPlan]dashboardReportResult{}
-	pointCount := 0
+	type reportView struct {
+		target       DashboardTarget
+		report       *dashboardConsumedReport
+		coverage     DashboardCoverage
+		needsFinance bool
+	}
+	views := make([]reportView, 0, len(query.Queries))
+	instantPoints, trendSeries := 0, 0
 	for _, target := range query.Queries {
 		if target.Hide || !IsDashboardConsumedMetric(target.Metric) {
 			continue
@@ -453,6 +472,48 @@ func QueryDashboardConsumedReports(ctx context.Context, query DashboardQuery) (*
 		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) && needsLedger {
 			coverage.Status, coverage.Reason = "unavailable", "ledger_scope_unavailable"
 		}
+		views = append(views, reportView{target, report, coverage, needsFinance})
+		if coverage.Status == "unavailable" {
+			instantPoints++
+			continue
+		}
+		count := 1
+		if target.GroupBy != "" {
+			dimensions := make(map[string]struct{})
+			for key := range report.Values {
+				if len(target.Filters.Models) > 0 && !slices.Contains(target.Filters.Models, key.Dimension) {
+					continue
+				}
+				dimensions[key.Dimension] = struct{}{}
+				if target.TopN > 0 && len(dimensions) > target.TopN {
+					break // The remaining dimensions form one Other series.
+				}
+			}
+			count = max(1, len(dimensions))
+		}
+		if target.Instant {
+			instantPoints += count
+		} else {
+			trendSeries += count
+		}
+	}
+	if instantPoints > pointBudget || instantPoints+trendSeries > 2048 {
+		return nil, ErrDashboardQueryLimit
+	}
+	// Both partial hours count. Coarsen before computing means, ratios,
+	// and Top N so each bucket uses its own exact sums and denominators.
+	for start <= end && int64(instantPoints)+int64(trendSeries)*(end/step-start/step+1) > int64(pointBudget) {
+		if step >= 86400 {
+			return nil, ErrDashboardQueryLimit
+		}
+		step += 3600
+	}
+	pointCount := 0
+	for _, view := range views {
+		target, report, coverage := view.target, view.report, view.coverage
+		if !target.Instant {
+			coverage.EffectiveIntervalMS = step * 1000
+		}
 		if coverage.Status == "unavailable" {
 			result.Coverage = append(result.Coverage, coverage)
 			result.Series = append(result.Series, DashboardSeries{RefID: target.RefID, Metric: target.Metric, Labels: map[string]string{}, Points: []DashboardPoint{{Ts: query.From}}})
@@ -494,7 +555,7 @@ func QueryDashboardConsumedReports(ctx context.Context, query DashboardQuery) (*
 		if !total.valid() {
 			return nil, ErrDashboardInvalid
 		}
-		if needsFinance && target.Metric != "consumed_revenue_cny" && total.Unrecorded > 0 {
+		if view.needsFinance && target.Metric != "consumed_revenue_cny" && total.Unrecorded > 0 {
 			coverage.Status, coverage.Reason = "partial", "consumed_report_cost_partial"
 			if total.Actual+total.Estimated == 0 && total.Cost == 0 {
 				coverage.Reason = "consumed_report_cost_unrecorded"
@@ -556,7 +617,7 @@ func QueryDashboardConsumedReports(ctx context.Context, query DashboardQuery) (*
 				}
 			}
 			pointCount += len(series.Points)
-			if pointCount > 50000 || len(result.Series)+len(targetSeries) >= 2048 {
+			if pointCount > pointBudget || len(result.Series)+len(targetSeries) >= 2048 {
 				return nil, ErrDashboardQueryLimit
 			}
 			targetSeries = append(targetSeries, series)

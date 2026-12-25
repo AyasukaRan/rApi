@@ -299,7 +299,7 @@ func QueryDashboard(c *gin.Context) {
 	if !ok {
 		return
 	}
-	data, err := authorizedDashboardQuery(c, c.Request.Context(), query)
+	data, err := authorizedDashboardQuery(c, c.Request.Context(), query, nil)
 	if err != nil {
 		if errors.Is(err, model.ErrDashboardQueryLimit) {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Dashboard query limit exceeded. Reduce the time range, panels, or distinct filters and groups."), gin.H{"code": "dashboard_query_limit", "max_combinations": model.DashboardMaxQueryCombinations})
@@ -313,7 +313,7 @@ func QueryDashboard(c *gin.Context) {
 
 // Permission checks precede every Key cache read, including SSE updates. Keep
 // denied targets out of the global query cache and never mutate shared results.
-func authorizedDashboardQuery(c *gin.Context, ctx context.Context, query model.DashboardQuery, progress ...func(*model.DashboardQueryResult)) (*model.DashboardQueryResult, error) {
+func authorizedDashboardQuery(c *gin.Context, ctx context.Context, query model.DashboardQuery, retained []model.DashboardSeries, progress ...func(*model.DashboardQueryResult)) (*model.DashboardQueryResult, error) {
 	ordinary, keys, reports := query, query, query
 	ordinary.Queries, keys.Queries, reports.Queries = nil, nil, nil
 	for _, target := range query.Queries {
@@ -354,21 +354,29 @@ func authorizedDashboardQuery(c *gin.Context, ctx context.Context, query model.D
 		}
 	}
 	if len(reports.Queries) > 0 {
-		data, err := model.QueryDashboardConsumedReports(ctx, reports)
+		budget := model.DashboardMaxPoints
+		for _, series := range result.Series {
+			budget -= len(series.Points)
+		}
+		// A fixed-range retry replaces only pending reports. Account for the
+		// other panels already on screen, excluding the old placeholders.
+		if len(retained) > 0 {
+			replacing := make(map[string]bool, len(reports.Queries))
+			for _, target := range reports.Queries {
+				replacing[target.RefID] = true
+			}
+			for _, series := range retained {
+				if !replacing[series.RefID] {
+					budget -= len(series.Points)
+				}
+			}
+		}
+		data, err := model.QueryDashboardConsumedReportsWithBudget(ctx, reports, budget)
 		if errors.Is(err, context.Canceled) {
 			return nil, err
 		}
-		if err == nil {
-			points := 0
-			for _, series := range result.Series {
-				points += len(series.Points)
-			}
-			for _, series := range data.Series {
-				points += len(series.Points)
-			}
-			if points > 50000 || len(result.Series)+len(data.Series) > 2048 {
-				err = model.ErrDashboardQueryLimit
-			}
+		if err == nil && len(result.Series)+len(data.Series) > 2048 {
+			err = model.ErrDashboardQueryLimit
 		}
 		if err == nil {
 			result.Series = append(result.Series, data.Series...)
@@ -392,7 +400,7 @@ func authorizedDashboardQuery(c *gin.Context, ctx context.Context, query model.D
 	for _, series := range result.Series {
 		points += len(series.Points)
 	}
-	if points > 50000 || len(result.Series) > 2048 {
+	if points > model.DashboardMaxPoints || len(result.Series) > 2048 {
 		return nil, model.ErrDashboardQueryLimit
 	}
 	return result, nil
@@ -638,7 +646,7 @@ func mergeDashboardProgress(previous, part *model.DashboardQueryResult) *model.D
 	for _, series := range next.Series {
 		points += len(series.Points)
 	}
-	if points > 50000 || len(next.Series) > 2048 {
+	if points > model.DashboardMaxPoints || len(next.Series) > 2048 {
 		return previous // Wait for the final globally budgeted snapshot instead.
 	}
 	return next
@@ -700,7 +708,7 @@ func StreamDashboard(c *gin.Context) {
 				}
 			})
 		}
-		data, err := authorizedDashboardQuery(readContext, ctx, query, progress...)
+		data, err := authorizedDashboardQuery(readContext, ctx, query, nil, progress...)
 		completed <- queryResult{data, err}
 	}()
 	defer func() {
@@ -831,7 +839,7 @@ func StreamDashboard(c *gin.Context) {
 					return
 				}
 				keyQuery.From, keyQuery.To = previous.From, previous.To
-				keys, err := authorizedDashboardQuery(c, ctx, keyQuery)
+				keys, err := authorizedDashboardQuery(c, ctx, keyQuery, nil)
 				if err != nil {
 					write("error", gin.H{"code": "dashboard_query_unavailable"})
 					return
@@ -887,11 +895,13 @@ func StreamDashboard(c *gin.Context) {
 				continue
 			}
 			refresh := query
+			var retained []model.DashboardSeries
 			if !live {
 				// Retry a pending report on the existing connection without
 				// re-reading already completed metrics or other report families.
 				if pending := pendingDashboardReports(query, previous.Coverage); len(pending.Queries) > 0 {
 					refresh = pending
+					retained = previous.Series
 				} else if ready != nil {
 					continue
 				}
@@ -908,7 +918,7 @@ func StreamDashboard(c *gin.Context) {
 				refresh.To = time.Now().UnixMilli()
 				refresh.From = refresh.To - width
 			}
-			next, err := authorizedDashboardQuery(c, ctx, refresh)
+			next, err := authorizedDashboardQuery(c, ctx, refresh, retained)
 			if err != nil {
 				code := "dashboard_query_unavailable"
 				if errors.Is(err, model.ErrDashboardQueryLimit) {

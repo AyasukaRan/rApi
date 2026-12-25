@@ -898,6 +898,45 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 	require.NotNil(t, value.value("consumed_mean_billed_cny", true))
 	assert.InDelta(t, 150/common.QuotaPerUnit*operation_setting.USDExchangeRate, *value.value("consumed_mean_billed_cny", true), 1e-10)
 	assert.Nil(t, value.value("consumed_upstream_cost_cny", false), "unknown costs stay unknown")
+	t.Run("monthly model and source charts keep every group and the instant table", func(t *testing.T) {
+		const start = 90 * 86400
+		// Even a single populated hour produces 78 complete trend series
+		// across the selected month, including all the empty hours.
+		rows := make([]QuotaData, 43)
+		for i := range rows {
+			rows[i] = QuotaData{CreatedAt: start + 3600, ModelName: fmt.Sprintf("m%d", i%35), ClientTool: fmt.Sprintf("s%d", i), Count: 1}
+		}
+		require.NoError(t, db.Create(&rows).Error)
+		q := DashboardQuery{From: (start + 30) * 1000, To: (start + 30*86400 + 30) * 1000, IntervalMS: 5000,
+			Queries: []DashboardTarget{
+				{RefID: "table", Metric: "consumed_requests", GroupBy: "model", Instant: true},
+				{RefID: "sources", Metric: "consumed_requests", GroupBy: "source"},
+				{RefID: "models", Metric: "consumed_requests", GroupBy: "model"},
+			}}
+		got, err := QueryDashboardConsumedReports(t.Context(), q)
+		require.NoError(t, err)
+		require.Len(t, got.Coverage, 3)
+		assert.EqualValues(t, 7200000, got.Coverage[1].EffectiveIntervalMS)
+		counts, sums := map[string]int{}, map[string]float64{}
+		for _, series := range got.Series {
+			counts[series.RefID]++
+			require.NotEmpty(t, series.Points)
+			assert.Equal(t, q.From, series.Points[0].Ts)
+			if series.RefID == "table" {
+				require.Len(t, series.Points, 1)
+			} else {
+				require.Len(t, series.Points, 361)
+				assert.Equal(t, q.To-30000, series.Points[360].Ts)
+			}
+			for _, p := range series.Points {
+				if p.Value != nil {
+					sums[series.RefID] += *p.Value
+				}
+			}
+		}
+		assert.Equal(t, map[string]int{"table": 35, "models": 35, "sources": 43}, counts)
+		assert.Equal(t, map[string]float64{"table": 43, "models": 43, "sources": 43}, sums)
+	})
 	t.Run("live-range-reuses-closed-hours-and-invalidates-repaired-amounts", func(t *testing.T) {
 		const bucket int64 = 38 * 86400
 		invoices := []Log{
@@ -929,6 +968,25 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 			}
 		}
 		check(100)
+		// Other panels leave just two points for a table and a trend. The
+		// second partial hour has one billed request, the first has two.
+		short := q
+		short.Queries = []DashboardTarget{
+			{RefID: "total", Metric: "consumed_billed_cny", Instant: true},
+			{RefID: "mean", Metric: "consumed_mean_billed_cny"},
+		}
+		combined, err := QueryDashboardConsumedReportsWithBudget(t.Context(), short, 2)
+		require.NoError(t, err)
+		require.Len(t, combined.Series, 2)
+		require.Len(t, combined.Coverage, 2)
+		assert.EqualValues(t, 7200000, combined.Coverage[1].EffectiveIntervalMS)
+		for i, want := range []float64{100, 100.0 / 3} {
+			require.Len(t, combined.Series[i].Points, 1)
+			require.NotNil(t, combined.Series[i].Points[0].Value)
+			assert.InDelta(t, want*factor, *combined.Series[i].Points[0].Value, 1e-10)
+		}
+		_, err = QueryDashboardConsumedReportsWithBudget(t.Context(), short, 1)
+		require.ErrorIs(t, err, ErrDashboardQueryLimit)
 		q.To += 1000
 		check(105)
 		q.From += 2000
