@@ -82,6 +82,25 @@ class NetworkMigration(unittest.TestCase):
                     'Gateway': prefix + '1', 'GwPriority': priority, 'Aliases': [alias] if alias else []}
         return network, peers
 
+    def test_us1_telemetry_is_optional_and_pinned_on_both_bridges(self):
+        network, peers = self.fixture()
+        name = 'new-api-us1-metrics-native'
+        network['Containers']['us1-id'] = {'Name': name}
+        peers[name] = {'Id': 'us1-id', 'State': {'Running': True, 'StartedAt': 'unchanged'},
+                       'NetworkSettings': {'Networks': {}}}
+        links = peers[name]['NetworkSettings']['Networks']
+        for net, prefix, priority in ((release.NETWORK, '172.17.7.', 0),
+                                      (release.APPLICATION_NETWORK, '172.17.8.', -1)):
+            links[net] = {'NetworkID': net, 'EndpointID': name + net, 'IPAddress': prefix + '11',
+                          'Gateway': prefix + '1', 'GwPriority': priority, 'Aliases': ['new-api-ran-us1-metrics']}
+        with patch.object(release, 'command', return_value=json.dumps([network])), \
+                patch.object(release, 'inspect', side_effect=lambda name: peers[name]):
+            binding = release.migration_network_binding(release.APPLICATION_NETWORK, 2)
+            self.assertEqual(binding['peers'][name]['id'], 'us1-id')
+            links[release.APPLICATION_NETWORK]['Aliases'] = ['new-api-ran-us2b-metrics']
+            with self.assertRaisesRegex(RuntimeError, 'migration_dependency_endpoint_changed'):
+                release.migration_network_binding(release.APPLICATION_NETWORK, 2)
+
     def test_exact_dual_attachment_and_resume_identity(self):
         network, peers = self.fixture()
         with patch.object(release, 'command', return_value=json.dumps([network])), \

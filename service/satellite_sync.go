@@ -537,6 +537,24 @@ func (p *SatelliteSyncProgress) traceUploadBudget(now int64) int {
 	return 12 << 20
 }
 
+// SatelliteTraceFlightLimit bounds the sender and both private trace proxies.
+// Operators widen the receiver first. A missing or invalid setting keeps the
+// original six slots, including during a rolling deployment.
+func SatelliteTraceFlightLimit() int {
+	limit, err := strconv.Atoi(os.Getenv("SATELLITE_TRACE_INFLIGHT_LIMIT"))
+	if err != nil || limit < 6 || limit > 12 {
+		return 6
+	}
+	return limit
+}
+
+func (p *SatelliteSyncProgress) traceFlightWindow(now int64, limit int) int {
+	if limit > 6 && p.traceUploadBudget(now) > model.SatelliteTraceBatchBytes {
+		return limit
+	}
+	return 6
+}
+
 // A single dispatcher selects disjoint outbox rows. Reserve them before
 // compression, including candidates not yet submitted to the local egress.
 func selectTraceUpload(ctx context.Context, fifo bool, inFlight []int64) (traceUpload, error) {
@@ -632,11 +650,10 @@ func (b *traceUploadBackoff) record(started, finished time.Time, err error) {
 // The database remains the sole outbox. On cancellation or process death all
 // unconfirmed IDs become eligible again, including batches already on the wire.
 func runTraceUploads(ctx context.Context) {
-	const parallel = 6
+	parallel := SatelliteTraceFlightLimit()
 	const mode = SatelliteSyncModeTraces
-	// During healthy catch-up one selection can overlap the previous
-	// expansion and compression. All stages share a six-batch ID limit.
-	// Buffered completions also drain on stop.
+	// More requests may wait for a distant receipt without adding compressor
+	// workers, raising the start rate, or increasing the SQL parameter limit.
 	const maxEncoders = 2
 	prepared := make(chan traceUpload, maxEncoders)
 	results := make(chan traceUpload, parallel)
@@ -652,11 +669,17 @@ func runTraceUploads(ctx context.Context) {
 	var reading, packingTime, sending, confirming time.Duration
 	for ctx.Err() == nil {
 		var ready <-chan time.Time
+		satelliteProgressMu.Lock()
+		flights := satelliteProgress.traceFlightWindow(time.Now().Unix(), parallel)
+		satelliteProgressMu.Unlock()
 		windowBytes := 32 << 20
+		if flights > 6 {
+			windowBytes = 48 << 20
+		}
 		if encoders > 1 && packing > 0 {
 			windowBytes += 16 << 20
 		}
-		if pending < parallel && packing < encoders && bytesInFlight < windowBytes {
+		if pending < flights && packing < encoders && bytesInFlight < windowBytes && len(reserved) <= model.SatelliteTraceReservedIDLimit {
 			ready = time.After(max(time.Until(next), time.Until(backoff.until)))
 		}
 		select {

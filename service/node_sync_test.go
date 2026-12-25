@@ -1810,6 +1810,32 @@ func TestSatelliteTraceConcurrentFailuresShareOneRetry(t *testing.T) {
 	assert.Equal(t, recovered.Add(2*time.Second), backoff.until)
 }
 
+func TestSatelliteTraceCatchUpGivesWayToBilling(t *testing.T) {
+	const now = int64(1000)
+	oldest, traces, logs := now-60, int64(9000), int64(0)
+	p := SatelliteSyncProgress{
+		queueSampleAt: now,
+		Logs:          SatelliteSyncLaneProgress{PendingCount: &logs},
+		Traces:        SatelliteSyncLaneProgress{LastSuccessAt: now, PendingCount: &traces, OldestPendingAt: &oldest},
+	}
+	t.Setenv("SATELLITE_TRACE_INFLIGHT_LIMIT", "")
+	assert.Equal(t, 6, p.traceFlightWindow(now, SatelliteTraceFlightLimit()))
+	t.Setenv("SATELLITE_TRACE_INFLIGHT_LIMIT", "12")
+	limit := SatelliteTraceFlightLimit()
+	assert.Equal(t, 12, p.traceFlightWindow(now, limit))
+	logs = 65
+	assert.Equal(t, 6, p.traceFlightWindow(now, limit))
+	logs = 0
+	p.Logs.LastFailureAt = now - 1
+	assert.Equal(t, 6, p.traceFlightWindow(now, limit))
+	p.Logs.LastFailureAt = 0
+	assert.Equal(t, 6, p.traceFlightWindow(now+31, limit))
+	p.Traces.LastFailureAt = now
+	assert.Equal(t, 6, p.traceFlightWindow(now, limit))
+	t.Setenv("SATELLITE_TRACE_INFLIGHT_LIMIT", "9999")
+	assert.Equal(t, 6, SatelliteTraceFlightLimit())
+}
+
 // A late WAN receipt must neither hold up the next request nor acknowledge it.
 // Cancel with one outstanding batch, as happens on a drained node replacement.
 func TestSatelliteTraceUploadsContinueWhileAwaitingReceipt(t *testing.T) {

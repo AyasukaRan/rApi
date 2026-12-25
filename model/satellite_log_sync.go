@@ -24,6 +24,9 @@ import (
 const SatelliteLogEventMaxBytes = 64 << 20
 const SatelliteTraceBatchBytes = 8 << 20
 
+// Keep enough SQL parameter slots for the next page of spool candidates.
+const SatelliteTraceReservedIDLimit = 5 * 128
+
 type traceDeliveryOrder uint8
 
 const (
@@ -274,7 +277,7 @@ func PendingSatelliteTraceBatch(ctx context.Context, maxBytes int, fifo bool, in
 
 func ReserveSatelliteTraceBatch(ctx context.Context, maxBytes int, fifo bool, inFlight []int64) (*SatelliteTraceReservation, error) {
 	// Leave room for the 128 spool candidates even with SQLite's 999 binds.
-	if len(inFlight) > 5*128 {
+	if len(inFlight) > SatelliteTraceReservedIDLimit {
 		return nil, errors.New("too many satellite trace events in flight")
 	}
 	order := tracePriorityThenFiles

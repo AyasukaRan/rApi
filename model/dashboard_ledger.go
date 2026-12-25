@@ -100,8 +100,27 @@ func dashboardLedgerSource() string {
 
 func decodeDashboardLedgerHour(row DashboardFinanceHour) (dashboardLedgerHour, bool) {
 	var value dashboardLedgerHour
-	if len(row.LedgerPayload) == 0 || len(row.LedgerPayload) > 8<<20 || row.LedgerRevision != row.Revision || common.Unmarshal(row.LedgerPayload, &value) != nil || value.Version != 2 || value.Source != dashboardLedgerSource() || len(value.Cells) > 20000 {
+	if len(row.LedgerPayload) == 0 || len(row.LedgerPayload) > 8<<20 || row.LedgerRevision != row.Revision || common.Unmarshal(row.LedgerPayload, &value) != nil || value.Version != 2 || len(value.Cells) > 20000 {
 		return value, false
+	}
+	// A receipt-partitioned ledger records every receipt's actual node, even
+	// before the node appears in the dashboard filter. Expanding that filter
+	// does not change historical attribution. Never reuse a different store,
+	// a re-partitioned local source, or a source that lost a member.
+	if current := dashboardLedgerSource(); value.Source != current {
+		var prior, next DashboardBusinessSource
+		if common.UnmarshalJsonStr(value.Source, &prior) != nil || prior.Validate() != nil ||
+			common.UnmarshalJsonStr(current, &next) != nil || next.Validate() != nil ||
+			prior.ID != next.ID || prior.LogLocalNode == "" || prior.LogLocalNode != next.LogLocalNode ||
+			len(prior.Nodes) >= len(next.Nodes) {
+			return value, false
+		}
+		for _, node := range prior.Nodes {
+			if !slices.Contains(next.Nodes, node) {
+				return value, false
+			}
+		}
+		value.Source = current
 	}
 	return value, true
 }

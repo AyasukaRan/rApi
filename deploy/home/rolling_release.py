@@ -74,10 +74,13 @@ def migration_network_binding(target, required_slots=0):
           and network['IPAM']['Config'] == [{'Subnet': '172.17.8.0/24', 'Gateway': '172.17.8.1'}]
           and (network.get('Labels') or {}).get('io.new-api.home.network') == 'v2', 'unapproved_application_network')
     check(253 - len(network.get('Containers') or {}) >= required_slots, 'application_network_capacity_exhausted')
-    check(all(item.get('Name') in {*NETWORK_DEPENDENCIES, APP, BRIDGE, MANAGEMENT}
+    dependencies = NETWORK_DEPENDENCIES.copy()
+    if any(item.get('Name') == 'new-api-us1-metrics-native' for item in (network.get('Containers') or {}).values()):
+        dependencies['new-api-us1-metrics-native'] = (11, 'new-api-ran-us1-metrics')
+    check(all(item.get('Name') in {*dependencies, APP, BRIDGE, MANAGEMENT}
               for item in (network.get('Containers') or {}).values()), 'unexpected_application_network_member')
     peers = {}
-    for name, (suffix, alias) in NETWORK_DEPENDENCIES.items():
+    for name, (suffix, alias) in dependencies.items():
         item = inspect(name)
         endpoints = item['NetworkSettings']['Networks']
         check(item['State']['Running'] and set(endpoints) == {NETWORK, target}, 'migration_dependency_networks_changed')

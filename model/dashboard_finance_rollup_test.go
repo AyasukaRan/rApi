@@ -571,6 +571,23 @@ func testDashboardLedgerProjection(t *testing.T, db *gorm.DB) {
 			assert.InDelta(t, tc.quota*factor, *values[0].Points[0].Value, 1e-10)
 		})
 	}
+	t.Run("add-receipted-node-without-losing-published-history", func(t *testing.T) {
+		t.Setenv("DASHBOARD_BUSINESS_SOURCE", `{"id":"ledger-test","nodes":["home","us","new"],"log_local_node":"home"}`)
+		values, cov := get(DashboardFilters{Nodes: []string{"us"}}, query.From, query.To)
+		require.Equal(t, "ok", cov.Status)
+		require.Len(t, values, 1)
+		require.NotNil(t, values[0].Points[0].Value)
+		assert.InDelta(t, 200*factor, *values[0].Points[0].Value, 1e-10)
+		for _, incompatible := range []string{
+			`{"id":"other","nodes":["home","us","new"],"log_local_node":"home"}`,
+			`{"id":"ledger-test","nodes":["home","us","new"],"log_local_node":"new"}`,
+			`{"id":"ledger-test","nodes":["home","new"],"log_local_node":"home"}`,
+		} {
+			t.Setenv("DASHBOARD_BUSINESS_SOURCE", incompatible)
+			_, cov = get(DashboardFilters{}, query.From, query.To)
+			assert.Equal(t, "unavailable", cov.Status)
+		}
+	})
 	// Warm reads must not scan raw logs, including exact partial-minute edges.
 	hook := "test:ledger_no_raw_read"
 	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
@@ -737,6 +754,39 @@ func testDashboardLedgerProjection(t *testing.T, db *gorm.DB) {
 	require.NotNil(t, values[0].Points[0].Value)
 	assert.InDelta(t, 259*factor, *values[0].Points[0].Value, 1e-10)
 
+	// A normal live append can span several pages. Interrupt the second
+	// page: a reader must still see the last complete publication, never an
+	// unfinished prefix or a synthetic zero. Retrying counts each charge once.
+	for i := range upgradeRows {
+		upgradeRows[i].Id += 1000
+	}
+	require.NoError(t, db.CreateInBatches(&upgradeRows, 100).Error)
+	interrupted := fmt.Errorf("interrupted ledger append")
+	const interrupt = "test:interrupt_live_entries"
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register(interrupt, func(tx *gorm.DB) {
+		if tx.Statement.Table != "dashboard_finance_entries" {
+			return
+		}
+		if entries, ok := tx.Statement.ReflectValue.Interface().([]DashboardFinanceEntry); ok {
+			for _, entry := range entries {
+				if entry.LogID == upgradeRows[256].Id {
+					tx.AddError(interrupted)
+				}
+			}
+		}
+	}))
+	err = refreshDashboardFinanceHour(t.Context(), upgradeHour)
+	require.NoError(t, db.Callback().Create().Remove(interrupt))
+	require.ErrorIs(t, err, interrupted)
+	values, cov = get(DashboardFilters{}, upgradeHour*1000, (upgradeHour+3600)*1000)
+	require.Equal(t, "ok", cov.Status)
+	require.NotNil(t, values[0].Points[0].Value)
+	assert.InDelta(t, 259*factor, *values[0].Points[0].Value, 1e-10)
+	require.NoError(t, refreshDashboardFinanceHour(t.Context(), upgradeHour))
+	values, cov = get(DashboardFilters{}, upgradeHour*1000, (upgradeHour+3600)*1000)
+	require.Equal(t, "ok", cov.Status)
+	require.NotNil(t, values[0].Points[0].Value)
+	assert.InDelta(t, 516*factor, *values[0].Points[0].Value, 1e-10)
 }
 
 func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {

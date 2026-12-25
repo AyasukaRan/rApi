@@ -303,6 +303,13 @@ func refreshDashboardFinanceHour(ctx context.Context, hour int64) (err error) {
 		for _, cell := range cells {
 			costs[cell.Key] = cell.Finance
 		}
+		// Ordinary live appends span several 256-row reads. Preserve the last
+		// complete revision until all of this bounded tail is ready. A timeout
+		// or failed entry upsert then leaves the previous report readable.
+		// Historical rebuilds still checkpoint progress after each page.
+		const liveTailLimit = 2048
+		atomicTail := ledgerOK && ledger.Complete && state.SourceCount > state.LogCount && state.SourceCount-state.LogCount <= liveTailLimit
+		var entries []DashboardFinanceEntry
 		for {
 			// Complete the fixed snapshot rather than chasing a live stream forever.
 			type input struct {
@@ -325,7 +332,6 @@ func refreshDashboardFinanceHour(ctx context.Context, hour int64) (err error) {
 			if err != nil {
 				return err
 			}
-			entries := make([]DashboardFinanceEntry, 0, len(batch))
 			for _, log := range batch {
 				state.LastID = log.Id
 				state.LogCount++
@@ -340,6 +346,9 @@ func refreshDashboardFinanceHour(ctx context.Context, hour int64) (err error) {
 			}
 
 			done := len(batch) == 0 || state.LastID >= state.SourceMax
+			if atomicTail && !done && len(entries) < liveTailLimit {
+				continue
+			}
 			reset := done && (state.LogCount != state.SourceCount || state.LastID != state.SourceMax)
 			cells = cells[:0]
 			if !reset {
@@ -375,7 +384,7 @@ func refreshDashboardFinanceHour(ctx context.Context, hour int64) (err error) {
 				if len(entries) == 0 || reset {
 					return nil
 				}
-				return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "log_id"}}, DoUpdates: clause.AssignmentColumns([]string{"cost_quota", "free_quota", "estimated"})}).Create(&entries).Error
+				return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "log_id"}}, DoUpdates: clause.AssignmentColumns([]string{"cost_quota", "free_quota", "estimated"})}).CreateInBatches(entries, 200).Error
 			})
 			if errors.Is(err, errFinanceHourChanged) {
 				break
@@ -384,6 +393,7 @@ func refreshDashboardFinanceHour(ctx context.Context, hour int64) (err error) {
 				return err
 			}
 			state.Revision++
+			entries = entries[:0]
 			if reset {
 				break
 			}
@@ -454,7 +464,7 @@ func WarmDashboardFinanceHours(ctx context.Context) {
 			}
 			if now.Unix()-lastLive >= 15 {
 				lastLive = now.Unix()
-				work, cancel := context.WithTimeout(ctx, time.Second)
+				work, cancel := context.WithTimeout(ctx, 3*time.Second)
 				err := refreshDashboardFinanceHour(work, hour)
 				cancel()
 				if err != nil && ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {

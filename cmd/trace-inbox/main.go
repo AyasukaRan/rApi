@@ -364,7 +364,8 @@ func main() {
 	if err != nil || port == 0 {
 		log.Fatal("invalid loopback target port")
 	}
-	s := &inbox{q: q, peers: peers, slots: make(chan struct{}, 6), large: make(chan struct{}, 1), target: fmt.Sprintf("http://127.0.0.1:%d%s", port, service.SatelliteSyncPath),
+	flights := service.SatelliteTraceFlightLimit()
+	s := &inbox{q: q, peers: peers, slots: make(chan struct{}, flights), large: make(chan struct{}, 1), target: fmt.Sprintf("http://127.0.0.1:%d%s", port, service.SatelliteSyncPath),
 		client: &http.Client{Transport: &http.Transport{MaxConnsPerHost: 2}, Timeout: 90 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	var reports sync.WaitGroup
@@ -405,7 +406,7 @@ func main() {
 			// uploads that were committed but whose receipts are still in flight.
 			s.cache = newDeltaCache(320 << 20)
 			s.cache.maxEntries = 48 << 10
-			s.client = &http.Client{Transport: &http.Transport{MaxConnsPerHost: 6, MaxIdleConnsPerHost: 6}, Timeout: 47 * time.Second, CheckRedirect: s.client.CheckRedirect}
+			s.client = &http.Client{Transport: &http.Transport{MaxConnsPerHost: flights, MaxIdleConnsPerHost: flights}, Timeout: 47 * time.Second, CheckRedirect: s.client.CheckRedirect}
 		} else {
 			s.cache = newDeltaCache(480 << 20)
 		}
