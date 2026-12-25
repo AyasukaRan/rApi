@@ -62,6 +62,7 @@ import {
 } from '@/components/ui/tooltip'
 import { getFlowQuotaDates } from '@/features/dashboard/api'
 import { FinancialSummary } from '@/features/dashboard/components/models/financial-summary'
+import { BillingReportState } from '@/features/dashboard/components/ui/billing-report-state'
 import {
   buildDashboardFlowData,
   buildFlowSankeySpec,
@@ -91,7 +92,10 @@ import type {
 import { hasPermission } from '@/lib/admin-permissions'
 import { formatQuota } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
-import { requireServerSuccess } from '@/lib/server-error-message'
+import {
+  isBillingReportPending,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 import { useThemeColor } from '@/lib/theme-color'
 import { computeTimeRange } from '@/lib/time'
 import { useChartTheme } from '@/lib/use-chart-theme'
@@ -457,6 +461,7 @@ export function FlowCharts(props: FlowChartsProps) {
   const {
     data: flowResponse,
     error: flowError,
+    refetch: refetchFlow,
     isError,
     isLoading,
   } = useQuery({
@@ -678,6 +683,14 @@ export function FlowCharts(props: FlowChartsProps) {
   )
   if (displayState === 'loading') {
     chartContent = <Skeleton className='h-full w-full' />
+  } else if (displayState === 'error' && isBillingReportPending(flowError)) {
+    chartContent = (
+      <BillingReportState
+        error={flowError}
+        onRetry={() => void refetchFlow()}
+        className='min-h-48'
+      />
+    )
   } else if (displayState === 'error') {
     chartContent = (
       <div className='flex h-full items-center justify-center p-4'>

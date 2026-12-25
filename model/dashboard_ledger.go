@@ -343,7 +343,7 @@ func queryDashboardLedger(ctx context.Context, query DashboardQuery, target Dash
 		return nil
 	})
 	if err != nil {
-		if !errors.Is(err, errDashboardConsumedPending) {
+		if !errors.Is(err, ErrDashboardConsumedPending) {
 			coverage.Reason = "ledger_snapshot_unavailable"
 		}
 		return empty, coverage
@@ -537,7 +537,7 @@ func visitDashboardLedger(ctx context.Context, start, end int64, hourly bool, vi
 		return now, false, nil
 	}
 	if !DashboardFinanceRollupEnabled() {
-		return 0, false, errDashboardConsumedPending
+		return 0, false, ErrDashboardConsumedPending
 	}
 	first, last := start/3600*3600, (end-1)/3600*3600
 	if last-first > 31*86400 {
@@ -584,7 +584,7 @@ func visitDashboardLedger(ctx context.Context, start, end int64, hourly bool, vi
 					value, valid = decodeDashboardLedgerHour(row)
 					if !found || !valid || !value.Complete {
 						requestDashboardLedgerHour(hour)
-						return errDashboardConsumedPending
+						return ErrDashboardConsumedPending
 					}
 					if hourly && start <= hour && hour+3600 <= closedEnd {
 						totals, hit = row.summarizeLedgerHour(value)
@@ -778,7 +778,7 @@ func readDashboardLedgerUsage(ctx context.Context, start, end int64, username st
 		return nil, err
 	}
 	if stale {
-		return nil, errDashboardConsumedPending
+		return nil, ErrDashboardConsumedPending
 	}
 	return result, nil
 }

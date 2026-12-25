@@ -139,7 +139,9 @@ type dashboardConsumedReport struct {
 
 var dashboardConsumedLoads singleflight.Group
 var dashboardConsumedSlots = make(chan struct{}, 2)
-var errDashboardConsumedPending = errors.New("Billing reports are being prepared.")
+
+// ErrDashboardConsumedPending means the ledger snapshot is still being built.
+var ErrDashboardConsumedPending = common.NewMessage("Billing reports are being prepared.")
 
 type consumedReportPlan struct {
 	family   string
@@ -344,7 +346,7 @@ func getDashboardConsumedReports(ctx context.Context, start, end int64, username
 		ownerID = id
 	}
 	if ctx.Err() != nil {
-		return nil, errDashboardConsumedPending
+		return nil, ErrDashboardConsumedPending
 	}
 	key := fmt.Sprintf("%p/%p/%d/%d/%v/%q/%d", DB, LOG_DB, start, end, families, username, ownerID)
 	loaded := dashboardConsumedLoads.DoChan(key, func() (any, error) {
@@ -354,7 +356,7 @@ func getDashboardConsumedReports(ctx context.Context, start, end int64, username
 		case dashboardConsumedSlots <- struct{}{}:
 			defer func() { <-dashboardConsumedSlots }()
 		case <-ctx.Done():
-			return nil, errDashboardConsumedPending
+			return nil, ErrDashboardConsumedPending
 		}
 		work, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -362,7 +364,7 @@ func getDashboardConsumedReports(ctx context.Context, start, end int64, username
 	})
 	select {
 	case <-ctx.Done():
-		return nil, errDashboardConsumedPending
+		return nil, ErrDashboardConsumedPending
 	case result := <-loaded:
 		if result.Err != nil {
 			return nil, result.Err
@@ -437,7 +439,7 @@ func QueryDashboardConsumedReports(ctx context.Context, query DashboardQuery) (*
 			}
 			if err != nil {
 				coverage.Status, coverage.Reason = "unavailable", "consumed_report_unavailable"
-				if errors.Is(err, errDashboardConsumedPending) || errors.Is(err, context.DeadlineExceeded) {
+				if errors.Is(err, ErrDashboardConsumedPending) || errors.Is(err, context.DeadlineExceeded) {
 					coverage.Reason = "consumed_report_pending"
 				} else if errors.Is(err, ErrDashboardQueryLimit) || errors.Is(err, errDashboardLedgerLimit) {
 					coverage.Reason = "consumed_report_limit"

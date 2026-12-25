@@ -22,10 +22,10 @@ import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { EmptyState } from '@/components/empty-state'
-import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
 import { getSourceQuotaData } from '@/features/dashboard/api'
+import { BillingReportState } from '@/features/dashboard/components/ui/billing-report-state'
 import { DEFAULT_TIME_GRANULARITY } from '@/features/dashboard/constants'
 import { buildChartTimeDomain } from '@/features/dashboard/lib/charts'
 import { getDefaultDays } from '@/features/dashboard/lib/filters'
@@ -138,7 +138,8 @@ export function CallSources(props: CallSourcesProps) {
     )
   } else if (query.isError) {
     content = (
-      <ErrorState
+      <BillingReportState
+        error={query.error}
         title={loadError}
         description={getServerErrorMessage(
           query.error,

@@ -141,6 +141,19 @@ export function isServerErrorCancelled(value: unknown): boolean {
   )
 }
 
+export function isBillingReportPending(value: unknown): boolean {
+  const status = getServerErrorStatus(value)
+  if (status != null && status !== 200) return false
+  return getServerErrorSources(value).some(
+    (source) =>
+      source.success === false &&
+      (source.code === 'BILLING_REPORT_PENDING' ||
+        // Older nodes only return the original message during a rolling update.
+        (source.code == null &&
+          source.message === 'Billing reports are being prepared.'))
+  )
+}
+
 function messageText(value: unknown): string | undefined {
   if (
     typeof value !== 'string' ||

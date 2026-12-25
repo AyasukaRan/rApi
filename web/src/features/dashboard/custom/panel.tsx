@@ -15,7 +15,6 @@ import {
 } from 'recharts'
 
 import { EmptyState } from '@/components/empty-state'
-import { ErrorState } from '@/components/error-state'
 import {
   ChartContainer,
   ChartTooltip,
@@ -31,6 +30,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { getSourceQuotaData, getUserQuotaDates } from '@/features/dashboard/api'
+import { BillingReportState } from '@/features/dashboard/components/ui/billing-report-state'
 import { MonitoringScope } from '@/features/performance-metrics/monitoring-scope'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatQuotaWithCurrency } from '@/lib/currency'
@@ -147,7 +147,8 @@ export function DashboardPanelView(props: {
   if (query.isPending) return <Skeleton className='m-3 min-h-24 flex-1' />
   if (query.isError && !data) {
     return (
-      <ErrorState
+      <BillingReportState
+        error={query.error}
         onRetry={() => void query.refetch()}
         className='min-h-0 flex-1'
       />

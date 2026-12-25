@@ -17,7 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, render, screen, within } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from '@testing-library/react'
 import i18next from 'i18next'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
@@ -285,6 +292,45 @@ it('keeps free usage out of hourly revenue, negative profit visible and partial 
     { time: 7200, revenue: 900000, cost: null, profit: null },
     { time: 10800, revenue: 1400000, cost: null, profit: null },
   ])
+})
+
+it('shows a neutral pending report with a working retry instead of a zero total', async () => {
+  const now = Math.floor(Date.now() / 1000)
+  const get = vi
+    .spyOn(api, 'get')
+    .mockResolvedValueOnce({
+      data: {
+        success: false,
+        code: 'BILLING_REPORT_PENDING',
+        message: 'Billing reports are being prepared.',
+      },
+    })
+    .mockResolvedValueOnce({
+      data: { success: true, data: [{ ...data[0], created_at: now - 3600 }] },
+    })
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'owner', role: 10, quota: 0 })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  render(
+    <QueryClientProvider client={client}>
+      <OverviewFinancialSummary hours={24} />
+    </QueryClientProvider>
+  )
+  expect(
+    await screen.findByText('Billing reports are being prepared.')
+  ).toBeVisible()
+  expect(
+    screen.queryByRole('region', { name: 'Financial summary' })
+  ).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+  expect(
+    await screen.findByRole('figure', { name: 'Financial summary · Trend' })
+  ).toBeVisible()
+  expect(get).toHaveBeenCalledTimes(2)
+  client.clear()
 })
 
 it('reads sitewide finance in aligned 24 or 168 hourly buckets and only for administrators', async () => {

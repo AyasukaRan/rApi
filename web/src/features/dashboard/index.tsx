@@ -20,11 +20,11 @@ import { useQuery } from '@tanstack/react-query'
 import { useState, useCallback, useMemo, lazy, Suspense } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout'
 import { FadeIn } from '@/components/page-transition'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
+import { BillingReportState } from '@/features/dashboard/components/ui/billing-report-state'
 import { toIntlLocale } from '@/i18n/languages'
 import { ROLE } from '@/lib/roles'
 import { requireServerSuccess } from '@/lib/server-error-message'
@@ -277,7 +277,8 @@ export function Dashboard() {
       <div className='grid min-w-0 grid-cols-1 items-stretch gap-3 lg:grid-cols-2'>
         {modelQuery.isError && (
           <PanelWrapper title={t('Model Call Analytics')}>
-            <ErrorState
+            <BillingReportState
+              error={modelQuery.error}
               className='min-h-48'
               title={t('Failed to fetch usage')}
               onRetry={() => void modelQuery.refetch()}

@@ -21,10 +21,10 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { EmptyState } from '@/components/empty-state'
-import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import { BillingReportState } from '@/features/dashboard/components/ui/billing-report-state'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber, formatQuota, formatTimeStr } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -102,7 +102,8 @@ export function UsageTrend() {
         <LoadingState className='bg-card min-h-64 rounded-xl border' />
       )}
       {query.isError && (
-        <ErrorState
+        <BillingReportState
+          error={query.error}
           className='bg-card min-h-64 rounded-xl border'
           onRetry={() => void query.refetch()}
         />

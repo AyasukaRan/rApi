@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -13,6 +14,15 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+func dashboardReportError(c *gin.Context, err error) {
+	if errors.Is(err, model.ErrDashboardConsumedPending) {
+		c.Header("Retry-After", "2")
+		common.ApiErrorStatus(c, http.StatusOK, model.ErrDashboardConsumedPending, gin.H{"code": "BILLING_REPORT_PENDING"})
+		return
+	}
+	common.ApiError(c, err)
+}
 
 func parseFlowQuotaTimeRange(c *gin.Context) (int64, int64, bool) {
 	startTimestamp, err := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
@@ -42,7 +52,7 @@ func GetAllQuotaDates(c *gin.Context) {
 		err = model.AttachQuotaFinance(ctx, dates, startTimestamp, endTimestamp, username, false)
 	}
 	if err != nil {
-		common.ApiError(c, err)
+		dashboardReportError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -62,7 +72,7 @@ func GetQuotaDatesByUser(c *gin.Context) {
 		err = model.AttachQuotaFinance(ctx, dates, startTimestamp, endTimestamp, "", true)
 	}
 	if err != nil {
-		common.ApiError(c, err)
+		dashboardReportError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -83,7 +93,7 @@ func GetUserQuotaDates(c *gin.Context) {
 	}
 	dates, err := model.GetQuotaDataByUserIdContext(c.Request.Context(), userId, startTimestamp, endTimestamp)
 	if err != nil {
-		common.ApiError(c, err)
+		dashboardReportError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -147,7 +157,7 @@ func GetAllFlowQuotaDates(c *gin.Context) {
 		err = model.AttachFlowFinance(ctx, dates, startTimestamp, endTimestamp, username, c.GetInt("role"))
 	}
 	if err != nil {
-		common.ApiError(c, err)
+		dashboardReportError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -174,7 +184,7 @@ func GetUserFlowQuotaDates(c *gin.Context) {
 	}
 	dates, err := model.GetFlowQuotaDataContext(c.Request.Context(), startTimestamp, endTimestamp, "", userId, common.RoleCommonUser)
 	if err != nil {
-		common.ApiError(c, err)
+		dashboardReportError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -201,7 +211,7 @@ func GetAllSourceQuotaDates(c *gin.Context) {
 		err = model.AttachSourceFinance(ctx, rows, startTimestamp, endTimestamp, username, timeSeries)
 	}
 	if err != nil {
-		common.ApiError(c, err)
+		dashboardReportError(c, err)
 		return
 	}
 	common.ApiSuccess(c, rows)
@@ -222,7 +232,7 @@ func GetUserSourceQuotaDates(c *gin.Context) {
 	}
 	rows, err := model.GetSourceQuotaDataContext(c.Request.Context(), startTimestamp, endTimestamp, "", c.GetInt("id"), common.RoleCommonUser, timeSeries)
 	if err != nil {
-		common.ApiError(c, err)
+		dashboardReportError(c, err)
 		return
 	}
 	common.ApiSuccess(c, rows)

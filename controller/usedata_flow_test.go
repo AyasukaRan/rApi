@@ -20,12 +20,22 @@ type flowQuotaResponse struct {
 
 func setupFlowControllerTestDB(t *testing.T) {
 	t.Helper()
+	t.Setenv("DASHBOARD_BUSINESS_SOURCE", "")
 	db := setupModelListControllerTestDB(t)
 	previousLogDB := model.LOG_DB
 	model.LOG_DB = db
 	t.Cleanup(func() { model.LOG_DB = previousLogDB })
 	require.NoError(t, db.AutoMigrate(&model.Token{}, &model.QuotaData{}, &model.Log{}))
 	require.NoError(t, model.MigrateDashboardFinance())
+	// The flow endpoint reads amounts from the published ledger. Leave the
+	// following hour unpublished to exercise the report-in-progress response.
+	require.NoError(t, db.Create(&model.DashboardFinanceHour{
+		Hour: 0, LogCount: 3, LastID: 3,
+		LedgerPayload: []byte(`{"Version":2,"Complete":true,"LogCount":3,"LastID":3,"Cells":[
+			{"Key":{"Minute":1080,"UserID":1,"User":"alice","Node":"node-a","TokenID":11,"Model":"gpt-a","Group":"default","Channel":1},"Seconds":{"20":{"Quota":101,"Count":2}}},
+			{"Key":{"Minute":1200,"UserID":2,"User":"bob","Node":"node-b","TokenID":22,"Model":"gpt-b","Group":"vip","Channel":1},"Seconds":{"0":{"Quota":71,"Count":1}}}
+		]}`),
+	}).Error)
 	require.NoError(t, model.DB.Create(&model.Channel{Id: 1, Name: "east"}).Error)
 	require.NoError(t, model.DB.Create(&model.Token{Id: 11, UserId: 1, Key: "sk-primary", Name: "primary"}).Error)
 	require.NoError(t, model.DB.Create(&model.Token{Id: 22, UserId: 2, Key: "sk-backup", Name: "backup"}).Error)
@@ -66,6 +76,24 @@ func decodeFlowQuotaResponse(t *testing.T, recorder *httptest.ResponseRecorder) 
 	return payload
 }
 
+func TestDashboardReportPendingResponse(t *testing.T) {
+	setupFlowControllerTestDB(t)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Set("role", common.RoleAdminUser)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/data/flow?start_timestamp=1000&end_timestamp=4000", nil)
+	GetAllFlowQuotaDates(ctx)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	assert.Equal(t, "2", recorder.Header().Get("Retry-After"))
+	assert.JSONEq(t, `{"success":false,"code":"BILLING_REPORT_PENDING","message":"Billing reports are being prepared.","message_key":"Billing reports are being prepared."}`, recorder.Body.String())
+
+	recorder = httptest.NewRecorder()
+	ctx, _ = gin.CreateTestContext(recorder)
+	dashboardReportError(ctx, common.NewMessage("Failed to load"))
+	assert.Empty(t, recorder.Header().Get("Retry-After"))
+	assert.JSONEq(t, `{"success":false,"message":"Failed to load","message_key":"Failed to load"}`, recorder.Body.String())
+}
+
 func TestGetAllFlowQuotaDatesUsesAdminDimensions(t *testing.T) {
 	setupFlowControllerTestDB(t)
 
@@ -79,6 +107,7 @@ func TestGetAllFlowQuotaDatesUsesAdminDimensions(t *testing.T) {
 	payload := decodeFlowQuotaResponse(t, recorder)
 	require.Len(t, payload.Data, 1)
 	require.Equal(t, "bob", payload.Data[0].Username)
+	assert.EqualValues(t, 71, payload.Data[0].Quota)
 	require.Equal(t, "vip", payload.Data[0].UseGroup)
 	require.Equal(t, "east", payload.Data[0].ChannelName)
 	require.Empty(t, payload.Data[0].TokenName)
@@ -98,6 +127,7 @@ func TestGetAllFlowQuotaDatesUsesRootDimensions(t *testing.T) {
 	payload := decodeFlowQuotaResponse(t, recorder)
 	require.Len(t, payload.Data, 1)
 	require.Equal(t, "alice", payload.Data[0].Username)
+	assert.EqualValues(t, 101, payload.Data[0].Quota)
 	require.Equal(t, "node-a", payload.Data[0].NodeName)
 	require.Equal(t, "primary", payload.Data[0].TokenName)
 	require.Equal(t, "default", payload.Data[0].UseGroup)

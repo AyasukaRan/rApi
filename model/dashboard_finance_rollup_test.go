@@ -810,7 +810,7 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 	// The statistics cache deliberately disagrees and has no row for the old name.
 	require.NoError(t, db.Create(&QuotaData{UserID: 42, Username: "renamed", ModelName: "ds", CreatedAt: hour, Count: 99, Quota: 99999, TokenUsed: 77}).Error)
 	_, err := GetQuotaDataByUserId(42, hour, hour+20)
-	require.ErrorIs(t, err, errDashboardConsumedPending)
+	require.ErrorIs(t, err, ErrDashboardConsumedPending)
 	// A fixed period must become usable as soon as its ledger is published.
 	// A preceding "preparing" response must not keep the report blank.
 	request := DashboardQuery{From: hour * 1000, To: (hour + 3600) * 1000, IntervalMS: 5000,
@@ -946,11 +946,11 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 		require.NotNil(t, before[0].Finance)
 		assert.EqualValues(t, 2, before[0].Finance.UnrecordedCount)
 		_, err = GetQuotaDataByUserIdContext(reportCtx, 42, bucket, bucket+3599)
-		require.ErrorIs(t, err, errDashboardConsumedPending)
+		require.ErrorIs(t, err, ErrDashboardConsumedPending)
 		_, err = GetAllQuotaDatesContext(reportCtx, bucket, bucket+3599, "renamed")
-		require.ErrorIs(t, err, errDashboardConsumedPending)
+		require.ErrorIs(t, err, ErrDashboardConsumedPending)
 		_, err = GetAllQuotaDatesContext(reportCtx, bucket, bucket+120, "")
-		require.ErrorIs(t, err, errDashboardConsumedPending)
+		require.ErrorIs(t, err, ErrDashboardConsumedPending)
 		pending, err := QueryDashboardConsumedReports(t.Context(), q)
 		require.NoError(t, err)
 		for _, coverage := range pending.Coverage {
@@ -1121,7 +1121,7 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 	require.NoError(t, err)
 	require.NoError(t, db.Model(&DashboardFinanceHour{}).Where("hour = ?", hour).Update("ledger_payload", raw).Error)
 	_, err = GetQuotaDataByUserId(42, hour, hour+20)
-	require.ErrorIs(t, err, errDashboardConsumedPending)
+	require.ErrorIs(t, err, ErrDashboardConsumedPending)
 	require.NoError(t, refreshDashboardFinanceHour(t.Context(), hour))
 	var rebuilt DashboardFinanceHour
 	require.NoError(t, db.First(&rebuilt, "hour = ?", hour).Error)

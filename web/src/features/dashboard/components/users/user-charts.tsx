@@ -22,12 +22,12 @@ import { Users, Loader2 } from 'lucide-react'
 import { useEffect, useMemo, useState, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { ErrorState } from '@/components/error-state'
 import { IconBadge } from '@/components/ui/icon-badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useTheme } from '@/context/theme-provider'
 import { getUserQuotaDataByUsers } from '@/features/dashboard/api'
+import { BillingReportState } from '@/features/dashboard/components/ui/billing-report-state'
 import {
   FINANCE_METRICS,
   TIME_GRANULARITY_OPTIONS,
@@ -154,6 +154,7 @@ export function UserCharts(props: UserChartsProps) {
 
   const {
     data: userData,
+    error,
     isLoading,
     isError,
     refetch,
@@ -188,7 +189,8 @@ export function UserCharts(props: UserChartsProps) {
   if (!isAdmin) return null
   if (isError) {
     return (
-      <ErrorState
+      <BillingReportState
+        error={error}
         title={t('Failed to fetch usage')}
         onRetry={() => void refetch()}
       />

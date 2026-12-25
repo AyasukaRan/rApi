@@ -167,14 +167,14 @@ func (w logLedgerWindow) published(tx *gorm.DB) (dashboardLedgerUsage, error) {
 	}
 	ledger, ok := decodeDashboardLedgerHour(row)
 	if !ok || row.Revision != w.revision {
-		return dashboardLedgerUsage{}, errDashboardConsumedPending
+		return dashboardLedgerUsage{}, ErrDashboardConsumedPending
 	}
 	return w.cachePublishedTotal(ledger)
 }
 
 func (w logLedgerWindow) cachePublishedTotal(ledger dashboardLedgerHour) (dashboardLedgerUsage, error) {
 	if !ledger.Complete || ledger.Source != w.source || ledger.LogCount != w.logCount || ledger.LastID != w.lastID {
-		return dashboardLedgerUsage{}, errDashboardConsumedPending
+		return dashboardLedgerUsage{}, ErrDashboardConsumedPending
 	}
 	var usage dashboardLedgerUsage
 	for _, cell := range ledger.Cells {
@@ -183,11 +183,11 @@ func (w logLedgerWindow) cachePublishedTotal(ledger dashboardLedgerHour) (dashbo
 		}
 		minute := cell.Key.Minute
 		if minute < w.hour || minute >= w.hour+3600 || minute%60 != 0 {
-			return dashboardLedgerUsage{}, errDashboardConsumedPending
+			return dashboardLedgerUsage{}, ErrDashboardConsumedPending
 		}
 		for second, value := range cell.Seconds {
 			if second < 0 || second >= 60 {
-				return dashboardLedgerUsage{}, errDashboardConsumedPending
+				return dashboardLedgerUsage{}, ErrDashboardConsumedPending
 			}
 			if at := minute + int64(second); at >= w.from && at <= w.to {
 				if err := usage.add(value); err != nil {
@@ -197,7 +197,7 @@ func (w logLedgerWindow) cachePublishedTotal(ledger dashboardLedgerHour) (dashbo
 		}
 	}
 	if usage.Count > w.logCount || usage.Finance.RecordedCount > usage.Count {
-		return dashboardLedgerUsage{}, errDashboardConsumedPending
+		return dashboardLedgerUsage{}, ErrDashboardConsumedPending
 	}
 	logLedgerTotals.Set(w, usage)
 	return usage, nil
@@ -237,7 +237,7 @@ func (w logLedgerWindow) appendTail(tx *gorm.DB, usage *dashboardLedgerUsage, ex
 		return err
 	}
 	if count != expected {
-		return errDashboardConsumedPending
+		return ErrDashboardConsumedPending
 	}
 	return nil
 }
@@ -272,14 +272,14 @@ func (f LogFilter) ledgerStat(ctx context.Context, scope logLedgerScope) (Stat, 
 			key.scope = scope
 			diff := row.SourceCount - row.LogCount
 			var part dashboardLedgerUsage
-			err = errDashboardConsumedPending
+			err = ErrDashboardConsumedPending
 			if row.LogCount > 0 && row.LastID > 0 && row.LedgerRevision == row.Revision && diff >= 0 && diff <= 2048 {
 				part, err = key.published(tx)
 				if err == nil && diff != 0 {
 					err = key.appendTail(tx, &part, diff)
 				}
 			}
-			if errors.Is(err, errDashboardConsumedPending) {
+			if errors.Is(err, ErrDashboardConsumedPending) {
 				// Missing, repaired or out-of-order hour: query only that slice
 				// with the same authoritative join as the general log search.
 				q := applyLogSourceFilter(tx.Model(&Log{})).Where("logs.type = ? AND logs.created_at BETWEEN ? AND ?", LogTypeConsume, key.from, key.to)

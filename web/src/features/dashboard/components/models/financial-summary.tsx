@@ -22,9 +22,9 @@ import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { EmptyState } from '@/components/empty-state'
-import { ErrorState } from '@/components/error-state'
 import { Progress } from '@/components/ui/progress'
 import { getUserQuotaDates } from '@/features/dashboard/api'
+import { BillingReportState } from '@/features/dashboard/components/ui/billing-report-state'
 import {
   hasDashboardFinanceValues,
   hourlyDashboardFinance,
@@ -211,7 +211,8 @@ export function OverviewFinancialSummary(
   if (!isAdmin) return null
   if (query.isError) {
     return (
-      <ErrorState
+      <BillingReportState
+        error={query.error}
         title={t('Financial summary')}
         onRetry={() => void query.refetch()}
       />

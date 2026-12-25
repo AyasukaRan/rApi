@@ -182,6 +182,34 @@ it('only reports a query failure after retries are exhausted and stays silent wh
   client.clear()
 })
 
+it('keeps a preparing report silent, retries, and preserves the last completed result', async () => {
+  const client = createAppQueryClient()
+  const notify = vi.spyOn(toast, 'error').mockReturnValue('error')
+  const pending = createServerError({
+    success: false,
+    code: 'BILLING_REPORT_PENDING',
+    message: 'Billing reports are being prepared.',
+  })
+  const queryKey = ['dashboard', 'user-quota']
+  const queryFn = vi.fn().mockRejectedValueOnce(pending).mockResolvedValue(42)
+  const options = { queryKey, queryFn, retryDelay: 0, staleTime: 0 }
+  await expect(client.fetchQuery(options)).resolves.toBe(42)
+  expect(queryFn).toHaveBeenCalledTimes(2)
+  queryFn.mockReset().mockRejectedValue(pending)
+  await expect(client.fetchQuery(options)).rejects.toBe(pending)
+  expect(queryFn.mock.calls.length).toBeGreaterThan(1)
+  expect(queryFn.mock.calls.length).toBeLessThan(10)
+  expect(client.getQueryData(queryKey)).toBe(42)
+  expect(notify).not.toHaveBeenCalled()
+  const failed = createServerError({ success: false, message: 'Report failed' })
+  queryFn.mockRejectedValue(failed)
+  await expect(client.fetchQuery({ ...options, retry: false })).rejects.toBe(
+    failed
+  )
+  expect(notify).toHaveBeenCalledWith('Report failed')
+  client.clear()
+})
+
 it('lets a local handler own notifications when automatic error toasts are disabled', async () => {
   const client = createAppQueryClient()
   const notify = vi.spyOn(toast, 'error').mockReturnValue('error')
