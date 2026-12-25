@@ -206,6 +206,15 @@ func applyDailyQuotaOperation(tx *gorm.DB, nodeID string, op DailyQuotaOperation
 		}
 		return err
 	}
+	return applyDailyQuotaForLockedUser(tx, nodeID, op, &user, alreadyAdmitted, local)
+}
+
+// The caller must read the user and daily limit under lock in this transaction.
+// Staging acquires that lock before the outbox, so reuse its snapshot here.
+func applyDailyQuotaForLockedUser(tx *gorm.DB, nodeID string, op DailyQuotaOperation, user *User, alreadyAdmitted, local bool) error {
+	if user == nil || user.Id != op.UserID {
+		return ErrDailyQuotaUnavailable
+	}
 	day := DailyQuotaDay(op.StartedAt)
 	var previous DailyQuotaRequest
 	if day < DailyQuotaDay(time.Now().Unix())-30*86400 && !op.Retain {
@@ -363,7 +372,7 @@ func stageDailyQuotaOperationTx(tx *gorm.DB, requestID string, userID int, start
 		return op, err
 	}
 	var user User
-	if err := lockForUpdate(tx.Unscoped()).Select("id").First(&user, userID).Error; err != nil {
+	if err := lockForUpdate(tx.Unscoped()).Select("id", "daily_quota_limit", "daily_quota_revision").First(&user, userID).Error; err != nil {
 		return op, err
 	}
 	// The user lock serializes its budget, but an earlier consistent read in
@@ -389,7 +398,7 @@ func stageDailyQuotaOperationTx(tx *gorm.DB, requestID string, userID int, start
 			op.Revision = previous.Revision + 1
 		}
 	}
-	if err := applyDailyQuotaOperation(tx, DailyQuotaNodeID(), op, false, true); err != nil {
+	if err := applyDailyQuotaForLockedUser(tx, DailyQuotaNodeID(), op, &user, false, true); err != nil {
 		return op, err
 	}
 	row := DailyQuotaOutbox{RequestID: requestID, UserID: userID, StartedAt: startedAt, Revision: op.Revision, Action: action, Amount: amount, Pending: true, Retain: op.Retain, LocalRevision: op.Revision}

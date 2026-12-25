@@ -188,10 +188,26 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, 1000, original.Quota, "daily budget never charges the wallet itself")
 
 			t.Run("durable revisions and failed projection", func(t *testing.T) {
+				userReads := 0
+				require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:daily_staged_user_reads", func(tx *gorm.DB) {
+					if tx.Statement.Schema != nil && tx.Statement.Schema.Name == "User" {
+						userReads++
+					}
+				}))
+				t.Cleanup(func() { require.NoError(t, db.Callback().Query().Remove("test:daily_staged_user_reads")) })
 				first, err := model.StageDailyQuotaOperation(ctx, "durable", 1, now, "observe", 30)
 				require.NoError(t, err)
+				_, err = model.StageDailyQuotaOperation(ctx, "over-limit", 1, now, "reserve", 31)
+				require.ErrorIs(t, err, model.ErrDailyQuotaExceeded, "the locked budget already includes the 30-unit observation")
 				final, err := model.StageDailyQuotaOperation(ctx, "durable", 1, now, "settle", 20)
 				require.NoError(t, err)
+				assert.LessOrEqual(t, userReads, 3, "avoid repeated user reads per transaction, including a rejected admission")
+				assert.Zero(t, budget().Reserved)
+				missing := op("missing", "settle", 1, 20)
+				missing.UserID = 99999
+				_, err = model.StageDailyQuotaOperation(ctx, missing.RequestID, missing.UserID, now, missing.Action, missing.Amount)
+				assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+				assert.ErrorIs(t, model.ApplyDailyQuotaOperation(ctx, "daily-us2", missing), model.ErrDailyQuotaUserDeleted)
 				require.NoError(t, model.AcknowledgeDailyQuotaOperation(ctx, first.RequestID, first.Revision))
 				pending, err := model.PendingDailyQuotaOperations(ctx, 64)
 				require.NoError(t, err)
