@@ -782,7 +782,7 @@ func (s *BillingSession) finishDurableRequest(payload model.RequestSettlementPay
 		err = model.StageRequestSettlementIntent(ctx, s.terminalIntent, s.terminalDiagnosticLog)
 		if err == nil {
 			s.terminalStaged = true
-			row, err = model.ApplyRequestSettlement(ctx, s.relayInfo.RequestId)
+			row, err = model.ApplyUserRequestSettlement(ctx, s.relayInfo.RequestId, s.relayInfo.UserId)
 		}
 		if err == nil || ctx.Err() != nil {
 			break

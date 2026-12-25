@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -948,6 +949,45 @@ func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.
 	assert.Equal(t, 100, cached.RemainQuota)
 }
 
+func TestSatelliteAccountLedgerAdmission(t *testing.T) {
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	synctest.Test(t, func(t *testing.T) {
+		a, err := enterSatelliteAccount(t.Context(), 7)
+		require.NoError(t, err)
+		b, err := enterSatelliteAccount(t.Context(), 7)
+		require.NoError(t, err)
+		defer b()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		waiters := make(chan error, 3)
+		go func() {
+			_, err := ReserveRequestSettlement(ctx, RequestReservation{RequestID: "waiting", Funding: "wallet", UserID: 7, StartedAt: 1, Target: 1})
+			waiters <- err
+		}()
+		go func() {
+			_, err := StageDailyQuotaOperation(ctx, "waiting", 7, time.Now().Unix(), "observe", 1)
+			waiters <- err
+		}()
+		go func() {
+			_, err := ApplyUserRequestSettlement(ctx, "waiting", 7)
+			waiters <- err
+		}()
+		synctest.Wait()
+		require.Empty(t, waiters, "all three operations wait outside the SQL pool")
+		other, err := enterSatelliteAccount(t.Context(), 8)
+		require.NoError(t, err)
+		other()
+		cancel()
+		for range 3 {
+			require.ErrorIs(t, <-waiters, context.Canceled)
+		}
+		a()
+		next, err := enterSatelliteAccount(t.Context(), 7)
+		require.NoError(t, err)
+		next()
+	})
+}
+
 func TestRequestSettlementDatabaseMatrix(t *testing.T) {
 	previousDB, previousLog := DB, LOG_DB
 	previousMainType, previousLogType := common.MainDatabaseType(), common.LogDatabaseType()
@@ -1195,6 +1235,15 @@ func TestRequestSettlementDatabaseMatrix(t *testing.T) {
 						DB = db
 					}
 					require.NoError(t, StageRequestSettlement(t.Context(), id, payload))
+					if scenario == "satellite" || scenario == "dual_satellite" {
+						_, err = ApplyUserRequestSettlement(t.Context(), id, user.Id+1)
+						require.ErrorIs(t, err, ErrRequestSettlementConflict)
+						var pending RequestSettlement
+						require.NoError(t, db.First(&pending, "request_id = ?", id).Error)
+						require.Equal(t, "pending", pending.State)
+						_, err = ApplyUserRequestSettlement(t.Context(), id, user.Id)
+						require.NoError(t, err)
+					}
 					if scenario == "payload_conflict" {
 						wrong := payload
 						wrong.Actual, wrong.Log = 21, nil

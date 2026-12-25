@@ -355,7 +355,7 @@ func StageDailyQuotaOperation(ctx context.Context, requestID string, userID int,
 	if err := ValidateDailyQuotaOperation(op); err != nil {
 		return op, err
 	}
-	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := accountLedgerTransaction(ctx, userID, func(tx *gorm.DB) error {
 		var err error
 		op, err = stageDailyQuotaOperationTx(tx, requestID, userID, startedAt, action, amount, op.Retain)
 		return err

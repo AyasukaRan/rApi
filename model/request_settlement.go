@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/shopspring/decimal"
+	"golang.org/x/sync/semaphore"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -118,6 +120,58 @@ var ErrRequestTokenInsufficient = errors.New("request token quota insufficient")
 
 var requestSettlementStoreReady atomic.Bool
 
+// Satellite requests for the same account already serialize at the user's
+// SQL row. Allow one transaction and one successor to use connections; the
+// rest wait here before BEGIN, leaving the pool usable by unrelated work.
+// These slots are never held during model inference or cache projection.
+type satelliteAccount struct {
+	slots *semaphore.Weighted
+	refs  int
+}
+
+var satelliteAccounts = make(map[int]*satelliteAccount)
+var satelliteAccountsMu sync.Mutex
+
+func enterSatelliteAccount(ctx context.Context, userID int) (func(), error) {
+	satelliteAccountsMu.Lock()
+	account := satelliteAccounts[userID]
+	if account == nil {
+		account = &satelliteAccount{slots: semaphore.NewWeighted(2)}
+		satelliteAccounts[userID] = account
+	}
+	account.refs++
+	satelliteAccountsMu.Unlock()
+	release := func() {
+		satelliteAccountsMu.Lock()
+		account.refs--
+		if account.refs == 0 {
+			delete(satelliteAccounts, userID)
+		}
+		satelliteAccountsMu.Unlock()
+	}
+	if err := account.slots.Acquire(ctx, 1); err != nil {
+		release()
+		return nil, err
+	}
+	return func() {
+		account.slots.Release(1)
+		release()
+	}, nil
+}
+
+// Admission is process-local. The original database locks, transaction,
+// quota checks and receipt identities remain authoritative across processes.
+func accountLedgerTransaction(ctx context.Context, userID int, fn func(*gorm.DB) error) error {
+	if userID > 0 && common.IsSatellite() {
+		leave, err := enterSatelliteAccount(ctx, userID)
+		if err != nil {
+			return err
+		}
+		defer leave()
+	}
+	return DB.WithContext(ctx).Transaction(fn)
+}
+
 // RequestSettlementEnabled only opts new sessions in; recovery is independent.
 func RequestSettlementEnabled() bool { return os.Getenv("REQUEST_SETTLEMENT_ENABLED") == "true" }
 
@@ -158,7 +212,7 @@ func ReserveRequestSettlement(ctx context.Context, spec RequestReservation) (*Re
 	var walletDelta, tokenDelta int64
 	var tokenKey string
 	var rejectedBeforeCommit bool
-	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) (reservationErr error) {
+	err := accountLedgerTransaction(ctx, spec.UserID, func(tx *gorm.DB) (reservationErr error) {
 		defer func() { rejectedBeforeCommit = reservationErr != nil }()
 		initial := RequestSettlement{RequestID: spec.RequestID, UserID: spec.UserID, TokenID: spec.TokenID, Funding: spec.Funding, ModelName: spec.ModelName, StartedAt: spec.StartedAt, CreatedAt: common.GetTimestamp(), State: "reserved", Realtime: spec.Realtime, RealtimeOwnerConfirmed: spec.RealtimeOwnerConfirmed}
 		created := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&initial)
@@ -393,16 +447,26 @@ func requestSettlementLogOther(other *LogOther, contentTruncated bool) string {
 }
 
 func ApplyRequestSettlement(ctx context.Context, requestID string) (*RequestSettlement, error) {
+	return ApplyUserRequestSettlement(ctx, requestID, 0)
+}
+
+// ApplyUserRequestSettlement uses a known owner to queue before acquiring a
+// connection. Always recheck it against the durable request inside the claim.
+// Recovery callers with only a request ID still use the original SQL path.
+func ApplyUserRequestSettlement(ctx context.Context, requestID string, userID int) (*RequestSettlement, error) {
 	var row RequestSettlement
 	var walletDelta, tokenDelta int64
 	var tokenKey string
-	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := accountLedgerTransaction(ctx, userID, func(tx *gorm.DB) error {
 		claim := tx.Model(&RequestSettlement{}).Where("request_id = ? AND state = ?", requestID, "pending").Update("state", "settled")
 		if claim.Error != nil {
 			return claim.Error
 		}
 		if err := tx.First(&row, "request_id = ?", requestID).Error; err != nil {
 			return err
+		}
+		if userID != 0 && row.UserID != userID {
+			return ErrRequestSettlementConflict
 		}
 		if claim.RowsAffected == 0 && row.State != "settled" {
 			return errors.New("request terminal intent is not durable")
