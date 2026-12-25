@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"os"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -441,7 +443,7 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, p
 		batch := 0
 		if fine {
 			batch = len(reads)
-			reads = append(reads, dashboardMonitoringRead{fine: true})
+			reads = append(reads, dashboardMonitoringRead{fine: true, history: historical})
 			fineBatches++
 		} else if history && target.Instant {
 			batch = len(reads)
@@ -469,11 +471,6 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, p
 		if isRequestCacheHitMetric(target.Metric) {
 			incomplete := dashboardCacheHitCoverageExpression(target, window)
 			expression += fmt.Sprintf(` or label_replace(label_replace((%s),"cache_hit_coverage","partial","__name__",".*"),"dashboard_ref","%s","__name__",".*")`, incomplete, key)
-		}
-		if fine {
-			// An instant subquery retains the simultaneous sum at each sampled
-			// timestamp without query_range's 11,000 evaluation-point limit.
-			expression = fmt.Sprintf("(%s)[%ds:5s]", expression, seconds+5)
 		}
 		reads[batch].expressions = append(reads[batch].expressions, expression)
 	}
@@ -503,69 +500,23 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, p
 					continue
 				}
 				start, interval := (query.From/(step*1000))*step, step
-				pointLimit := 0
+				peaks := 0
 				if reads[batch].instant || reads[batch].fine {
 					start, interval = 0, 0
 				}
 				if reads[batch].fine {
-					pointLimit = 1_100_000 / fineBatches
+					peaks = fineBatches
 				}
 				expression := strings.Join(reads[batch].expressions, " or ")
-				if reads[batch].history {
-					reads[batch].series, reads[batch].snapshot, reads[batch].stale, reads[batch].err = queryDashboardHistory(readCtx, base, expression, query, interval)
-				} else if interval > 0 && query.To-query.From >= (4*time.Hour).Milliseconds() {
+				switch {
+				case reads[batch].history:
+					reads[batch].series, reads[batch].snapshot, reads[batch].stale, reads[batch].err = queryDashboardHistory(readCtx, base, expression, query, interval, peaks)
+				case reads[batch].fine:
+					reads[batch].series, reads[batch].err = queryDashboardPeaks(readCtx, base, expression, query.From, query.To, peaks)
+				case interval > 0 && query.To-query.From >= (4*time.Hour).Milliseconds():
 					reads[batch].series, reads[batch].err = queryDashboardRange(readCtx, base, expression, start, (query.To-1)/1000, interval)
-				} else {
-					reads[batch].series, reads[batch].err = queryPrometheus(readCtx, base, expression, start, (query.To-1)/1000, interval, pointLimit)
-				}
-				if !reads[batch].fine || reads[batch].err != nil {
-					completed <- batch
-					continue
-				}
-				rows := reads[batch].series
-				gridStart := (query.From + 4999) / 5000 * 5
-				gridCount := int64(0)
-				if gridStart*1000 < query.To {
-					gridCount = ((query.To-1)/1000-gridStart)/5 + 1
-				}
-				if gridCount*int64(len(rows)) > int64(pointLimit) {
-					reads[batch].series, reads[batch].err = nil, model.ErrDashboardQueryLimit
-					completed <- batch
-					continue
-				}
-				budget := 8000 / max(1, fineBatches*len(rows))
-				for i := range rows {
-					points := make([]model.DashboardPoint, gridCount)
-					for j := range points {
-						if j%4096 == 0 && ctx.Err() != nil {
-							reads[batch].err = ctx.Err()
-							break
-						}
-						points[j].Ts = (gridStart + int64(j)*5) * 1000
-					}
-					for j, pair := range rows[i].Values {
-						if j%4096 == 0 && ctx.Err() != nil {
-							reads[batch].err = ctx.Err()
-							break
-						}
-						ts, value, ok := prometheusSample(pair, false)
-						index := (ts - gridStart) / 5
-						if ok && ts >= gridStart && (ts-gridStart)%5 == 0 && index < int64(len(points)) {
-							points[index].Value = &value
-						}
-					}
-					if reads[batch].err == nil {
-						rows[i].Points, reads[batch].err = dashboardMonitoringShape(ctx, points, budget)
-					}
-					if reads[batch].err != nil {
-						reads[batch].series = nil
-						break
-					}
-					labels := make(map[string]string, len(rows[i].Metric))
-					for key, value := range rows[i].Metric {
-						labels[strings.Clone(key)] = strings.Clone(value)
-					}
-					rows[i].Metric, rows[i].Values = labels, nil
+				default:
+					reads[batch].series, reads[batch].err = queryPrometheus(readCtx, base, expression, start, (query.To-1)/1000, interval, 0)
 				}
 				completed <- batch
 			}
@@ -591,6 +542,149 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, p
 	result.Series = append(result.Series, complete.Series...)
 	result.Coverage = append(result.Coverage, complete.Coverage...)
 	return result
+}
+
+// Preserve the actual five-second samples, including gaps, across long
+// selections. Each bounded subquery is shaped and discarded before the next
+// response arrives. The total display budget is shared by all slices.
+func queryDashboardPeaks(ctx context.Context, base, expression string, from, to int64, batches int) ([]prometheusQuerySeries, error) {
+	const span = int64(3 * 24 * time.Hour / time.Millisecond)
+	parts := int((to - from + span - 1) / span)
+	if parts < 1 || batches < 1 || parts*batches > 8000 {
+		return nil, model.ErrDashboardQueryLimit
+	}
+	pointLimit := 1_100_000 / batches
+	var result []prometheusQuerySeries
+	for left := from; left < to; left += span {
+		right := min(to, left+span)
+		start := (left + 4999) / 5000 * 5
+		if start*1000 >= right {
+			continue
+		}
+		count := ((right-1)/1000-start)/5 + 1
+		// An instant subquery avoids the 11,000-point range query limit.
+		subquery := fmt.Sprintf("(%s)[%ds:5s]", expression, (right-left+999)/1000+5)
+		rows, err := queryPrometheus(ctx, base, subquery, 0, (right-1)/1000, 0, pointLimit)
+		if err != nil {
+			return nil, err
+		}
+		if count*int64(len(rows)) > int64(pointLimit) {
+			return nil, model.ErrDashboardQueryLimit
+		}
+		budget := 8000 / max(1, batches*parts*len(rows))
+		for _, row := range rows {
+			points := make([]model.DashboardPoint, count)
+			for j := range points {
+				if j%4096 == 0 && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				points[j].Ts = (start + int64(j)*5) * 1000
+			}
+			for j, pair := range row.Values {
+				if j%4096 == 0 && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				ts, value, ok := prometheusSample(pair, false)
+				index := (ts - start) / 5
+				if ok && ts >= start && (ts-start)%5 == 0 && index < count {
+					points[index].Value = &value
+				}
+			}
+			i := slices.IndexFunc(result, func(existing prometheusQuerySeries) bool {
+				return maps.Equal(existing.Metric, row.Metric)
+			})
+			if i < 0 {
+				if len(result) >= 64 {
+					return nil, model.ErrDashboardQueryLimit
+				}
+				// The fast decoder borrows strings from the large response.
+				labels := make(map[string]string, len(row.Metric))
+				for key, value := range row.Metric {
+					labels[strings.Clone(key)] = strings.Clone(value)
+				}
+				i = len(result)
+				result = append(result, prometheusQuerySeries{Metric: labels})
+			}
+			prior := result[i].Points
+			remaining := budget
+			if n := len(prior); n > 0 {
+				next := prior[n-1].Ts + 5000
+				if next > points[0].Ts {
+					return nil, ErrGlobalMonitoringUnavailable
+				}
+				if next < points[0].Ts {
+					// A node missing for a whole slice must not be connected
+					// to the next sample as if it had reported continuously.
+					prior = append(prior, model.DashboardPoint{Ts: next})
+					remaining--
+				}
+			}
+			shaped, err := dashboardMonitoringShape(ctx, points, remaining)
+			if parts > 1 && errors.Is(err, model.ErrDashboardQueryLimit) {
+				shaped, err = dashboardFragmentedPeaks(ctx, points, remaining)
+				result[i].fragmented = true
+			}
+			if err != nil {
+				return nil, err
+			}
+			result[i].Points = append(prior, shaped...)
+		}
+	}
+	return result, nil
+}
+
+// A retired or intermittent collector can have more gap edges than the
+// entire chart budget. Keep measured highs and lows in each time slice,
+// with an actual missing sample wherever a line would bridge an outage.
+func dashboardFragmentedPeaks(ctx context.Context, points []model.DashboardPoint, budget int) ([]model.DashboardPoint, error) {
+	if len(points) <= budget {
+		return points, ctx.Err()
+	}
+	// Two endpoints, two extrema per bucket, plus at most one gap per pair.
+	buckets := (budget - 3) / 4
+	if buckets < 1 {
+		return nil, model.ErrDashboardQueryLimit
+	}
+	indices := make([]int, 1, 2+2*buckets)
+	for bucket := range buckets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		left := 1 + bucket*(len(points)-2)/buckets
+		right := 1 + (bucket+1)*(len(points)-2)/buckets
+		low, high := -1, -1
+		for i := left; i < right; i++ {
+			if points[i].Value == nil {
+				continue
+			}
+			if low < 0 || *points[i].Value < *points[low].Value {
+				low = i
+			}
+			if high < 0 || *points[i].Value >= *points[high].Value {
+				high = i
+			}
+		}
+		if low >= 0 {
+			indices = append(indices, min(low, high))
+			if low != high {
+				indices = append(indices, max(low, high))
+			}
+		}
+	}
+	indices = append(indices, len(points)-1)
+	result := make([]model.DashboardPoint, 0, budget)
+	for i, index := range indices {
+		if i > 0 && points[indices[i-1]].Value != nil && points[index].Value != nil {
+			for _, between := range points[indices[i-1]+1 : index] {
+				if between.Value == nil {
+					result = append(result, between)
+					break
+				}
+			}
+		}
+		result = append(result, points[index])
+	}
+	return result, nil
 }
 
 // Every partial publication and the final snapshot share the same conversion.
@@ -725,6 +819,16 @@ func renderDashboardMonitoring(ctx context.Context, query model.DashboardQuery, 
 			}
 			if read.fine {
 				series.Points = row.Points
+				if row.fragmented {
+					limited[key] = true
+				}
+				if read.history {
+					// Rolling entries keep their measured timestamps. Clip an
+					// older snapshot to the actual request without shifting it.
+					first := sort.Search(len(row.Points), func(i int) bool { return row.Points[i].Ts >= query.From })
+					last := sort.Search(len(row.Points), func(i int) bool { return row.Points[i].Ts >= query.To })
+					series.Points = row.Points[first:last]
+				}
 				appendSeries(key, series)
 				continue
 			}

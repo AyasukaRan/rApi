@@ -151,10 +151,11 @@ func (result *GlobalLiveDashboard) PerformanceSummary() GlobalPerformanceSummary
 }
 
 type prometheusQuerySeries struct {
-	Metric map[string]string      `json:"metric"`
-	Value  []common.RawMessage    `json:"value"`
-	Values [][]common.RawMessage  `json:"values"`
-	Points []model.DashboardPoint `json:"-"`
+	Metric     map[string]string      `json:"metric"`
+	Value      []common.RawMessage    `json:"value"`
+	Values     [][]common.RawMessage  `json:"values"`
+	Points     []model.DashboardPoint `json:"-"`
+	fragmented bool
 }
 
 type prometheusQueryResponse struct {
@@ -408,7 +409,7 @@ func queryPrometheusWithTimeout(ctx context.Context, base, expression string, st
 func dashboardSeriesBytes(series []prometheusQuerySeries) int {
 	retained := 0
 	for _, row := range series {
-		retained += 256 + (len(row.Values)+1)*256
+		retained += 256 + (len(row.Values)+1)*256 + cap(row.Points)*32
 		for name, value := range row.Metric {
 			retained += 128 + len(name) + len(value)
 		}
@@ -525,6 +526,7 @@ func queryDashboardRange(ctx context.Context, base, expression string, start, en
 type dashboardHistoryRequest struct {
 	base, expression string
 	from, to, step   int64
+	peakBatches      int
 	rolling          bool
 }
 
@@ -553,14 +555,14 @@ var errDashboardHistoryPreparing = errors.New("monitoring history is being prepa
 // Historical reads keep their exact whole-window expressions. One on-demand
 // worker warms bounded snapshots while current-value reads retain the other
 // global HTTP slot. There is no historical work in the relay/request path.
-func queryDashboardHistory(ctx context.Context, base, expression string, query model.DashboardQuery, step int64) ([]prometheusQuerySeries, [3]int64, bool, error) {
+func queryDashboardHistory(ctx context.Context, base, expression string, query model.DashboardQuery, step int64, peakBatches int) ([]prometheusQuerySeries, [3]int64, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, [3]int64{}, false, err
 	}
 	dashboardHistory.Lock()
 	defer dashboardHistory.Unlock()
 	now := dashboardHistory.now()
-	request := dashboardHistoryRequest{base: base, expression: expression, from: query.From, to: query.To, step: step}
+	request := dashboardHistoryRequest{base: base, expression: expression, from: query.From, to: query.To, step: step, peakBatches: peakBatches}
 	request.rolling = query.Rolling != nil && *query.Rolling
 	keyFrom, keyTo := query.From, query.To
 	if request.rolling {
@@ -568,7 +570,7 @@ func queryDashboardHistory(ctx context.Context, base, expression string, query m
 		request.from = request.to - (query.To - query.From)
 		keyFrom, keyTo = 0, query.To-query.From
 	}
-	key := sha256.Sum256([]byte(fmt.Sprintf("%q/%q/%d/%d/%d/%t", base, expression, keyFrom, keyTo, step, request.rolling)))
+	key := sha256.Sum256([]byte(fmt.Sprintf("%q/%q/%d/%d/%d/%t/%d", base, expression, keyFrom, keyTo, step, request.rolling, peakBatches)))
 	entry := dashboardHistory.entries[key]
 	if entry == nil {
 		if len(dashboardHistory.entries) >= 128 {
@@ -589,12 +591,22 @@ func queryDashboardHistory(ctx context.Context, base, expression string, query m
 		dashboardHistory.entries[key] = entry
 	}
 	entry.used = now
+	extended := request.to-request.from > (7 * 24 * time.Hour).Milliseconds()
+	if entry.pending && request.rolling && request.to > entry.request.to {
+		// A refresh that is still waiting its turn should use the latest
+		// requested minute. An in-flight read keeps its immutable copy.
+		entry.request = request
+	}
 	refresh := entry.checked.IsZero()
 	if !refresh && entry.err != nil {
 		refresh = now.Sub(entry.checked) >= 15*time.Second
 	} else if !refresh && request.rolling {
 		// Do not chase each minute immediately after a slow snapshot finishes.
-		refresh = request.to > entry.snapshot[1] && now.Sub(entry.checked) >= 15*time.Second
+		cooldown := 15 * time.Second
+		if extended {
+			cooldown = 3 * time.Minute
+		}
+		refresh = request.to > entry.snapshot[1] && now.Sub(entry.checked) >= cooldown
 	} else if !refresh {
 		refresh = now.Sub(entry.checked) >= 10*time.Minute
 	}
@@ -611,6 +623,11 @@ func queryDashboardHistory(ctx context.Context, base, expression string, query m
 	withinWindow := now.UnixMilli()-entry.snapshot[2] <= (11 * time.Minute).Milliseconds()
 	if request.rolling {
 		withinWindow = query.To-entry.snapshot[1] <= (2 * time.Minute).Milliseconds()
+		if extended && entry.err == nil && !withinWindow && query.To >= entry.snapshot[1] && query.To-entry.snapshot[1] <= (10*time.Minute).Milliseconds() && len(entry.series) > 0 {
+			// A month can take several minutes to refresh. Preserve the
+			// original time and explicitly mark the older reading partial.
+			return entry.series, entry.snapshot, true, nil
+		}
 	}
 	if entry.snapshot[2] > 0 && query.To >= entry.snapshot[1] && withinWindow && (entry.err == nil || len(entry.series) > 0) {
 		return entry.series, entry.snapshot, entry.err != nil, nil
@@ -640,14 +657,24 @@ func runDashboardHistory() {
 		}
 		request := entry.request
 		dashboardHistory.Unlock()
-		// This includes bounded admission behind foreground work. The actual
-		// Prometheus timeout remains 2s and HTTP timeout remains 3s.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		start := int64(0)
-		if request.step > 0 {
-			start = request.from / (request.step * 1000) * request.step
+		// Only the single history worker gets a longer query budget. It
+		// leaves the other HTTP slot free and never holds the page open.
+		timeout := 6 * time.Second
+		if request.to-request.from > (7 * 24 * time.Hour).Milliseconds() {
+			timeout = 15 * time.Second
 		}
-		series, err := queryPrometheus(ctx, request.base, request.expression, start, (request.to-1)/1000, request.step, 0)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout+3*time.Second)
+		var series []prometheusQuerySeries
+		var err error
+		if request.peakBatches > 0 {
+			series, err = queryDashboardPeaks(ctx, request.base, request.expression, request.from, request.to, request.peakBatches)
+		} else {
+			start := int64(0)
+			if request.step > 0 {
+				start = request.from / (request.step * 1000) * request.step
+			}
+			series, err = queryPrometheusWithTimeout(ctx, request.base, request.expression, start, (request.to-1)/1000, request.step, 0, timeout)
+		}
 		cancel()
 		retained := 0
 		if err == nil {
