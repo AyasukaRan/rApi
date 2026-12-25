@@ -154,6 +154,12 @@ func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWin
 		if err != nil {
 			return "", ""
 		}
+		// Ledger ownership includes retired nodes so their history remains
+		// searchable. Only the configured monitoring peers and this node
+		// must report simultaneously for the current fleet total.
+		if group == "" && len(peers) > 0 && common.NodeName != "" {
+			nodes = nil
+		}
 		if common.NodeName != "" {
 			nodes = append(nodes, common.NodeName)
 		}

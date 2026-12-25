@@ -949,6 +949,22 @@ func TestNativeDashboardContainerResources(t *testing.T) {
 	assert.Zero(t, *result.Series[0].Points[0].Value)
 	assert.Equal(t, map[string]string{"node": "home", "container": "postgres"}, result.Series[1].Labels)
 	assert.Equal(t, map[string]string{"node": "us2", "container": "postgres"}, result.Series[2].Labels)
+	t.Run("historical log owners do not block live totals", func(t *testing.T) {
+		t.Setenv("DASHBOARD_BUSINESS_SOURCE", `{"id":"resource-source","nodes":["home","retired","us2"],"log_local_node":"home"}`)
+		t.Setenv("DASHBOARD_METRIC_NODES", fmt.Sprintf(`[{"node":"us2","url":"https://collector.invalid","token":%q}]`, strings.Repeat("x", 32)))
+		total, err := QueryDashboardCompleteData(t.Context(), query)
+		require.NoError(t, err)
+		require.Len(t, total.Series, 3)
+		require.NotNil(t, total.Series[0].Points[0].Value)
+		assert.Zero(t, *total.Series[0].Points[0].Value)
+		owners, err := DashboardBusinessNodes()
+		require.NoError(t, err)
+		assert.Equal(t, []string{"home", "retired", "us2"}, owners)
+		selected, _ := dashboardMonitoringExpression(model.DashboardTarget{
+			Metric: "monitor_container_cpu_cores", Filters: model.DashboardFilters{Nodes: []string{"retired"}},
+		}, 60, 20)
+		assert.Contains(t, selected, `node=~"retired"`)
+	})
 	for _, target := range []model.DashboardTarget{{RefID: "bad", Metric: "monitor_requests_rate", GroupBy: "container"}, {RefID: "bad", Metric: "monitor_container_cpu_cores", GroupBy: "model"}} {
 		query.Queries = []model.DashboardTarget{target}
 		require.ErrorIs(t, model.ValidateDashboardQuery(&query), model.ErrDashboardInvalid)
