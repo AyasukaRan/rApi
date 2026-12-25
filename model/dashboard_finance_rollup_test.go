@@ -1137,15 +1137,44 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 		const bucket int64 = 35 * 86400
 		require.NoError(t, db.Create(&[]Log{{Id: 20000, CreatedAt: bucket + 1, Type: LogTypeConsume, Quota: 11, Other: `{}`}, {Id: 20002, CreatedAt: bucket + 2, Type: LogTypeConsume, Quota: 13, Other: `{}`}}).Error)
 		require.NoError(t, refreshDashboardFinanceHour(t.Context(), bucket))
-		require.NoError(t, db.Create(&Log{Id: 19999, CreatedAt: bucket + 3, Type: LogTypeConsume, Quota: 17, Other: `{}`}).Error)
+		q := DashboardQuery{From: bucket * 1000, To: (bucket + 3600) * 1000, IntervalMS: 1000}
+		checkAmount := func(quota float64) {
+			t.Helper()
+			values, coverage := queryDashboardLedger(t.Context(), q, DashboardTarget{RefID: "A", Metric: "ledger_billed_cny", Instant: true})
+			require.Equal(t, "ok", coverage.Status)
+			require.NotNil(t, values[0].Points[0].Value)
+			assert.InDelta(t, quota/common.QuotaPerUnit*operation_setting.USDExchangeRate, *values[0].Points[0].Value, 1e-10)
+		}
+		// A late commit below the original minimum, a gap in the prefix, and
+		// an ordinary append arrive together. Failure must leave the previous
+		// publication readable and roll back all three entry writes.
+		require.NoError(t, db.Create(&[]Log{
+			{Id: 19999, CreatedAt: bucket + 3, Type: LogTypeConsume, Quota: 17, Other: `{}`},
+			{Id: 20001, CreatedAt: bucket + 4, Type: LogTypeConsume, Quota: 19, Other: `{}`},
+			{Id: 20003, CreatedAt: bucket + 5, Type: LogTypeConsume, Quota: 23, Other: `{}`},
+		}).Error)
+		const reject = "test:interrupt_late_commit"
+		interrupted := fmt.Errorf("interrupted late ledger append")
+		require.NoError(t, db.Callback().Create().Before("gorm:create").Register(reject, func(tx *gorm.DB) {
+			if tx.Statement.Table == "dashboard_finance_entries" {
+				tx.AddError(interrupted)
+			}
+		}))
+		err := refreshDashboardFinanceHour(t.Context(), bucket)
+		require.NoError(t, db.Callback().Create().Remove(reject))
+		require.ErrorIs(t, err, interrupted)
+		checkAmount(24)
+		var entries int64
+		require.NoError(t, db.Model(&DashboardFinanceEntry{}).Where("log_id BETWEEN ? AND ?", 19999, 20003).Count(&entries).Error)
+		assert.EqualValues(t, 2, entries)
 		for range 2 {
 			require.NoError(t, refreshDashboardFinanceHour(t.Context(), bucket))
+			checkAmount(83)
 		}
-		q := DashboardQuery{From: bucket * 1000, To: (bucket + 3600) * 1000, IntervalMS: 1000}
-		values, coverage := queryDashboardLedger(t.Context(), q, DashboardTarget{RefID: "A", Metric: "ledger_billed_cny", Instant: true})
-		require.Equal(t, "ok", coverage.Status)
-		require.NotNil(t, values[0].Points[0].Value)
-		assert.InDelta(t, 41/common.QuotaPerUnit*operation_setting.USDExchangeRate, *values[0].Points[0].Value, 1e-10)
+		// A much older missing ID must still get a full reconciliation.
+		require.NoError(t, db.Create(&Log{Id: 9500, CreatedAt: bucket + 6, Type: LogTypeConsume, Quota: 29, Other: `{}`}).Error)
+		require.NoError(t, refreshDashboardFinanceHour(t.Context(), bucket))
+		checkAmount(112)
 	})
 
 	t.Run("legacy-zero-user-id-costs-stay-with-historical-name", func(t *testing.T) {

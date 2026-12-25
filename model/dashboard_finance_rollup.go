@@ -303,26 +303,59 @@ func refreshDashboardFinanceHour(ctx context.Context, hour int64) (err error) {
 		for _, cell := range cells {
 			costs[cell.Key] = cell.Finance
 		}
-		// Ordinary live appends span several 256-row reads. Preserve the last
-		// complete revision until all of this bounded tail is ready. A timeout
-		// or failed entry upsert then leaves the previous report readable.
-		// Historical rebuilds still checkpoint progress after each page.
+		// Keep live appends atomic. During a rebuild, amortize the full ledger
+		// encoding and replacement over several bounded reads per checkpoint.
+		const pageSize = 256
 		const liveTailLimit = 2048
-		atomicTail := ledgerOK && ledger.Complete && state.SourceCount > state.LogCount && state.SourceCount-state.LogCount <= liveTailLimit
+		checkpoint := 4 * pageSize
+		atomicTail := ledger.Complete && state.SourceCount > state.LogCount && state.SourceCount-state.LogCount <= liveTailLimit
+		if atomicTail {
+			checkpoint = liveTailLimit
+		}
+		type input struct {
+			Log        `gorm:"embedded"`
+			LegacyTest bool
+		}
+		source := db.Table("logs").
+			Select("id, created_at, user_id, username, model_name, channel_id, token_id, "+db.Statement.Quote("group")+", quota, other, CASE WHEN COALESCE(token_id, 0) = 0 AND token_name = ? AND content = ? THEN 1 ELSE 0 END AS legacy_test", "模型测试", "模型测试").
+			Where("type = ? AND created_at BETWEEN ? AND ?", LogTypeConsume, hour, hour+3599).
+			Order("id").Session(&gorm.Session{})
 		var entries []DashboardFinanceEntry
 		for {
-			// Complete the fixed snapshot rather than chasing a live stream forever.
-			type input struct {
-				Log        `gorm:"embedded"`
-				LegacyTest bool
-			}
 			var batch []input
-			err := db.Table("logs").
-				Select("id, created_at, user_id, username, model_name, channel_id, token_id, "+db.Statement.Quote("group")+", quota, other, CASE WHEN COALESCE(token_id, 0) = 0 AND token_name = ? AND content = ? THEN 1 ELSE 0 END AS legacy_test", "模型测试", "模型测试").
-				Where("type = ? AND created_at BETWEEN ? AND ? AND id >= ? AND id > ? AND id <= ?", LogTypeConsume, hour, hour+3599, state.SourceMin, state.LastID, state.SourceMax).
-				Order("id").Limit(256).Scan(&batch).Error
+			err := source.Where("id >= ? AND id > ? AND id <= ?", state.SourceMin, state.LastID, state.SourceMax).
+				Limit(pageSize).Scan(&batch).Error
 			if err != nil {
 				return err
+			}
+			done := len(batch) == 0 || batch[len(batch)-1].Id >= state.SourceMax
+			missing := state.SourceCount - state.LogCount - int64(len(batch))
+			if done && atomicTail && missing != 0 {
+				// A transaction can allocate its ID before the last refresh and
+				// commit after it. Every projected log, including a legacy test,
+				// has an entry in the same commit as its hour. Look only behind
+				// the last *published* cursor, never in this uncommitted tail.
+				var late []input
+				if missing > 0 && missing <= pageSize {
+					err := source.Where("id BETWEEN ? AND ?", max(state.SourceMin, ledger.LastID-4095), ledger.LastID).
+						Where("NOT EXISTS (SELECT 1 FROM dashboard_finance_entries f WHERE f.log_id = logs.id)").
+						Limit(int(missing) + 1).Scan(&late).Error
+					if err != nil {
+						return err
+					}
+				}
+				// A second commit during the scan changes the expected gap.
+				// Retry from the intact publication instead of resetting it.
+				var count int64
+				if err := db.Table("logs").Where("type = ? AND created_at BETWEEN ? AND ? AND id <= ?", LogTypeConsume, hour, hour+3599, state.SourceMax).Count(&count).Error; err != nil {
+					return err
+				}
+				if count != state.SourceCount {
+					break
+				}
+				if int64(len(late)) == missing {
+					batch = append(batch, late...)
+				}
 			}
 			ids := make([]int, 0, len(batch))
 			for _, log := range batch {
@@ -333,7 +366,7 @@ func refreshDashboardFinanceHour(ctx context.Context, hour int64) (err error) {
 				return err
 			}
 			for _, log := range batch {
-				state.LastID = log.Id
+				state.LastID = max(state.LastID, log.Id)
 				state.LogCount++
 				entry := DashboardFinanceEntry{LogID: log.Id}
 				if !log.LegacyTest {
@@ -345,8 +378,7 @@ func refreshDashboardFinanceHour(ctx context.Context, hour int64) (err error) {
 				entries = append(entries, entry)
 			}
 
-			done := len(batch) == 0 || state.LastID >= state.SourceMax
-			if atomicTail && !done && len(entries) < liveTailLimit {
+			if !done && len(entries) < checkpoint {
 				continue
 			}
 			reset := done && (state.LogCount != state.SourceCount || state.LastID != state.SourceMax)
