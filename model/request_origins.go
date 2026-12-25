@@ -89,8 +89,13 @@ func BackfillRequestOriginIngressHosts(ctx context.Context, start, end int64, be
 // WarmRequestOriginIngressHosts keeps legacy fallback off the regular map path.
 // Each batch commits separately, so cancellation and restart resume at NULLs.
 func WarmRequestOriginIngressHosts(ctx context.Context) {
+	var refresh <-chan time.Time
+	var latest int
 	if common.UsingLogDatabase(common.DatabaseTypePostgreSQL) && !common.IsSatellite() {
-		warmRecentOriginNodes(ctx)
+		latest = warmRecentOriginNodes(ctx, 0)
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		refresh = ticker.C
 	}
 	var cursor *RequestOriginBackfillCursor
 	var start int64
@@ -115,11 +120,17 @@ func WarmRequestOriginIngressHosts(ctx context.Context) {
 			}
 		}
 		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+	waitForBatch:
+		for {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-refresh:
+				latest = warmRecentOriginNodes(ctx, latest)
+			case <-timer.C:
+				break waitForBatch
+			}
 		}
 	}
 }
@@ -168,14 +179,19 @@ func rememberOriginNodes(entries []originNodeEntry) {
 	}
 }
 
-// The existing management worker warms just one map window, in short,
-// cancellable reads. Cold or evicted entries always fall back to the database.
-func warmRecentOriginNodes(ctx context.Context) {
+// Only warm additions after the initial map window. The high-water mark
+// is a hint, never a visibility filter: late commits and edits are resolved
+// by ID and xmin on the caller's own snapshot.
+func warmRecentOriginNodes(ctx context.Context, after int) int {
 	const batch = 384
+	latest := after
 	var before int
 	for n := 0; n < RequestOriginsSampleLimit; n += batch {
 		work, cancel := context.WithTimeout(ctx, time.Second)
 		tx := LOG_DB.WithContext(work).Model(&Log{}).Where("logs.type IN ?", []int{LogTypeConsume, LogTypeError})
+		if after > 0 {
+			tx = tx.Where("logs.id > ?", after)
+		}
 		if before > 0 {
 			tx = tx.Where("logs.id < ?", before)
 		}
@@ -184,19 +200,21 @@ func warmRecentOriginNodes(ctx context.Context) {
 			Order("logs.id desc").Limit(batch).Find(&entries).Error
 		cancel()
 		if err != nil || len(entries) == 0 {
-			return
+			return latest
 		}
+		latest = max(latest, entries[0].ID)
 		rememberOriginNodes(entries)
 		before = entries[len(entries)-1].ID
 		if len(entries) < batch || before <= 0 {
-			return
+			return latest
 		}
 		select {
 		case <-ctx.Done():
-			return
+			return latest
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+	return latest
 }
 
 func loadOriginNodes(tx *gorm.DB, rows []RequestOriginRow) error {

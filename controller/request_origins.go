@@ -218,6 +218,7 @@ type requestOriginResolver interface {
 func aggregateRequestOrigins(rows []model.RequestOriginRow, resolver requestOriginResolver) requestOriginSnapshot {
 	result := requestOriginSnapshot{Points: make([]requestOriginPoint, 0), Destinations: make([]requestOriginDestination, 0), Routes: make([]requestOriginRoute, 0), Total: len(rows), originLocations: make(map[string]string)}
 	result.GeoIPAvailable, result.GeoIPUpdatedAt = resolver.Status()
+	located := make(map[string]int)
 	points := make(map[common.GeoIPLocation]struct {
 		index   int
 		primary bool
@@ -225,6 +226,13 @@ func aggregateRequestOrigins(rows []model.RequestOriginRow, resolver requestOrig
 	for _, row := range rows {
 		if result.SampleStart == 0 || row.CreatedAt < result.SampleStart {
 			result.SampleStart = row.CreatedAt
+		}
+		if index, ok := located[row.Ip]; ok {
+			point := &result.Points[index]
+			point.Count++
+			point.LastSeen = max(point.LastSeen, row.CreatedAt)
+			result.Located++
+			continue
 		}
 		location, status := resolver.Lookup(row.Ip)
 		if status != "located" {
@@ -291,6 +299,7 @@ func aggregateRequestOrigins(rows []model.RequestOriginRow, resolver requestOrig
 			}
 		}
 		points[identity] = point
+		located[row.Ip] = point.index
 		result.originLocations[row.Ip] = result.Points[point.index].LocationID
 		result.Points[point.index].Count++
 		result.Points[point.index].LastSeen = max(result.Points[point.index].LastSeen, row.CreatedAt)

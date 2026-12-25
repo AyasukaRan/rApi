@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -690,7 +691,40 @@ func dashboardLedgerUserLabels(ctx context.Context, facts map[dashboardLedgerKey
 	return labels, nil
 }
 
+type dashboardReportWindow struct {
+	start, end int64
+	username   string
+	main, logs *gorm.DB
+}
+
+// WithDashboardReportSnapshot shares one immutable ledger read between the
+// counts and finance columns of a single administrator response. Never reuse
+// it for personal queries, a different interval, or a subsequent HTTP request.
+func WithDashboardReportSnapshot(ctx context.Context, start, inclusiveEnd int64, username string) context.Context {
+	if !DashboardFinanceRollupEnabled() || inclusiveEnd == math.MaxInt64 {
+		return ctx
+	}
+	key := dashboardReportWindow{start, inclusiveEnd + 1, username, DB, LOG_DB}
+	read := sync.OnceValues(func() (map[dashboardLedgerKey]dashboardLedgerUsage, error) {
+		return readDashboardLedgerUsage(ctx, key.start, key.end, username, nil)
+	})
+	return context.WithValue(ctx, key, read)
+}
+
 func loadDashboardLedgerUsage(ctx context.Context, start, end int64, username string, userID *int) (map[dashboardLedgerKey]dashboardLedgerUsage, error) {
+	if userID == nil {
+		key := dashboardReportWindow{start, end, username, DB, LOG_DB}
+		if read, ok := ctx.Value(key).(func() (map[dashboardLedgerKey]dashboardLedgerUsage, error)); ok {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return read()
+		}
+	}
+	return readDashboardLedgerUsage(ctx, start, end, username, userID)
+}
+
+func readDashboardLedgerUsage(ctx context.Context, start, end int64, username string, userID *int) (map[dashboardLedgerKey]dashboardLedgerUsage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if userID == nil && username != "" {

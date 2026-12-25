@@ -167,9 +167,13 @@ func increaseQuotaData(quotaData *QuotaData) {
 }
 
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
+	return getQuotaDataByUsername(context.Background(), username, startTime, endTime)
+}
+
+func getQuotaDataByUsername(ctx context.Context, username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
 	var quotaDatas []*QuotaData
 	// 从quota_data表中查询数据
-	err = DB.Table("quota_data").
+	err = DB.WithContext(ctx).Table("quota_data").
 		Select("user_id, username, model_name, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
 		Where("username = ? and created_at >= ? and created_at <= ?", username, startTime, endTime).
 		Group("user_id, username, model_name, created_at").
@@ -177,13 +181,17 @@ func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (qu
 	if err != nil {
 		return nil, err
 	}
-	return attachLedgerQuotaRows(quotaDatas, startTime, endTime, username, nil, "user_model")
+	return attachLedgerQuotaRows(ctx, quotaDatas, startTime, endTime, username, nil, "user_model")
 }
 
 func GetQuotaDataByUserId(userId int, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
+	return GetQuotaDataByUserIdContext(context.Background(), userId, startTime, endTime)
+}
+
+func GetQuotaDataByUserIdContext(ctx context.Context, userId int, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
 	var quotaDatas []*QuotaData
 	// 从quota_data表中查询数据
-	err = DB.Table("quota_data").
+	err = DB.WithContext(ctx).Table("quota_data").
 		Select("user_id, username, model_name, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
 		Where("user_id = ? and created_at >= ? and created_at <= ?", userId, startTime, endTime).
 		Group("user_id, username, model_name, created_at").
@@ -191,12 +199,16 @@ func GetQuotaDataByUserId(userId int, startTime int64, endTime int64) (quotaData
 	if err != nil {
 		return nil, err
 	}
-	return attachLedgerQuotaRows(quotaDatas, startTime, endTime, "", &userId, "user_model")
+	return attachLedgerQuotaRows(ctx, quotaDatas, startTime, endTime, "", &userId, "user_model")
 }
 
 func GetQuotaDataGroupByUser(startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
+	return GetQuotaDataGroupByUserContext(context.Background(), startTime, endTime)
+}
+
+func GetQuotaDataGroupByUserContext(ctx context.Context, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
 	var quotaDatas []*QuotaData
-	err = DB.Table("quota_data").
+	err = DB.WithContext(ctx).Table("quota_data").
 		Select("user_id, username, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
 		Where("created_at >= ? and created_at <= ?", startTime, endTime).
 		Group("user_id, username, created_at").
@@ -204,22 +216,26 @@ func GetQuotaDataGroupByUser(startTime int64, endTime int64) (quotaData []*Quota
 	if err != nil {
 		return nil, err
 	}
-	return attachLedgerQuotaRows(quotaDatas, startTime, endTime, "", nil, "user")
+	return attachLedgerQuotaRows(ctx, quotaDatas, startTime, endTime, "", nil, "user")
 }
 
 func GetAllQuotaDates(startTime int64, endTime int64, username string) (quotaData []*QuotaData, err error) {
+	return GetAllQuotaDatesContext(context.Background(), startTime, endTime, username)
+}
+
+func GetAllQuotaDatesContext(ctx context.Context, startTime int64, endTime int64, username string) (quotaData []*QuotaData, err error) {
 	if username != "" {
-		return GetQuotaDataByUsername(username, startTime, endTime)
+		return getQuotaDataByUsername(ctx, username, startTime, endTime)
 	}
 	var quotaDatas []*QuotaData
 	// 从quota_data表中查询数据
 	// only select model_name, sum(count) as count, sum(quota) as quota, model_name, created_at from quota_data group by model_name, created_at;
 	//err = DB.Table("quota_data").Where("created_at >= ? and created_at <= ?", startTime, endTime).Find(&quotaDatas).Error
-	err = DB.Table("quota_data").Select("model_name, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens, created_at").Where("created_at >= ? and created_at <= ?", startTime, endTime).Group("model_name, created_at").Find(&quotaDatas).Error
+	err = DB.WithContext(ctx).Table("quota_data").Select("model_name, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens, created_at").Where("created_at >= ? and created_at <= ?", startTime, endTime).Group("model_name, created_at").Find(&quotaDatas).Error
 	if err != nil {
 		return nil, err
 	}
-	return attachLedgerQuotaRows(quotaDatas, startTime, endTime, "", nil, "model")
+	return attachLedgerQuotaRows(ctx, quotaDatas, startTime, endTime, "", nil, "model")
 }
 
 // SourceQuotaData uses the same consumed-request totals as the model dashboard.
@@ -234,9 +250,13 @@ type SourceQuotaData struct {
 }
 
 func GetSourceQuotaData(startTime int64, endTime int64, username string, userID int, role int, timeSeries bool) ([]SourceQuotaData, error) {
+	return GetSourceQuotaDataContext(context.Background(), startTime, endTime, username, userID, role, timeSeries)
+}
+
+func GetSourceQuotaDataContext(ctx context.Context, startTime int64, endTime int64, username string, userID int, role int, timeSeries bool) ([]SourceQuotaData, error) {
 	rows := make([]SourceQuotaData, 0)
 	selectColumns := "sum(count) as count, sum(token_used) as token_used, sum(quota) as quota"
-	query := DB.Table("quota_data").Where("created_at >= ? AND created_at <= ?", startTime, endTime)
+	query := DB.WithContext(ctx).Table("quota_data").Where("created_at >= ? AND created_at <= ?", startTime, endTime)
 	if timeSeries {
 		selectColumns += ", created_at"
 		query = query.Group("created_at").Order("created_at ASC")
@@ -266,7 +286,7 @@ func GetSourceQuotaData(startTime int64, endTime int64, username string, userID 
 		owner = &userID
 		username = ""
 	}
-	facts, err := loadDashboardLedgerUsage(context.Background(), startTime, endTime+1, username, owner)
+	facts, err := loadDashboardLedgerUsage(ctx, startTime, endTime+1, username, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -301,20 +321,20 @@ func GetSourceQuotaData(startTime int64, endTime int64, username string, userID 
 
 // Keep non-financial counters in the existing cache while authoritative fees
 // and their request denominator come from published consumption-log facts.
-func attachLedgerQuotaRows(rows []*QuotaData, start, end int64, username string, userID *int, mode string) ([]*QuotaData, error) {
+func attachLedgerQuotaRows(ctx context.Context, rows []*QuotaData, start, end int64, username string, userID *int, mode string) ([]*QuotaData, error) {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return rows, nil
 	}
 	if end == math.MaxInt64 {
 		return nil, ErrDashboardInvalid
 	}
-	facts, err := loadDashboardLedgerUsage(context.Background(), start, end+1, username, userID)
+	facts, err := loadDashboardLedgerUsage(ctx, start, end+1, username, userID)
 	if err != nil {
 		return nil, err
 	}
 	var names map[int]string
 	if mode == "user" || mode == "user_model" {
-		names, err = dashboardLedgerUserLabels(context.Background(), facts)
+		names, err = dashboardLedgerUserLabels(ctx, facts)
 		if err != nil {
 			return nil, err
 		}

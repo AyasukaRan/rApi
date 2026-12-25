@@ -864,6 +864,10 @@ func verifyTraceConversationFilters(t *testing.T) {
 	}{
 		{"&sort_by=turn_count&sort_order=asc&hide_greetings=true", []string{"filter-short", "filter-unknown", "c_filterpair", "c_filterroot"}},
 		{"&sort_by=turn_count&sort_order=desc", []string{"c_filterroot", "c_filterpair", "filter-unknown", "filter-short", "filter-hi", "c_greet"}},
+		{"&sort_by=turn_count&max_turns=1", []string{"filter-unknown", "filter-short", "filter-hi", "c_greet"}},
+		{"&sort_by=turn_count&min_turns=2&client_tool=Go+HTTP+Client", []string{"c_filterroot", "c_filterpair"}},
+		{"&sort_by=turn_count&sort_order=asc&model_name=model-c", []string{"c_greet", "filter-hi", "filter-short", "c_filterpair", "c_filterroot"}},
+		{"&sort_by=turn_count&model_name=absent", nil},
 		{"&sort_by=started_at&sort_order=asc&min_turns=2", []string{"c_filterpair", "c_filterroot"}},
 		{"&sort_by=updated_at&sort_order=asc&max_turns=2&hide_greetings=true", []string{"filter-unknown", "filter-short", "c_filterpair"}},
 		{"&client_tool=Go+HTTP+Client&model_name=model-c&min_turns=3&max_turns=3", []string{"c_filterroot"}},

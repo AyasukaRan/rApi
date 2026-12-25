@@ -884,7 +884,23 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 		q.From += 2000
 		check(93)
 		q.From = bucket * 1000
+		// A ledger correction between the count and finance reads must not
+		// mix revisions within one response or leak into another scope.
+		reportCtx := WithDashboardReportSnapshot(t.Context(), bucket, bucket+3599, "")
+		before, err := GetAllQuotaDatesContext(reportCtx, bucket, bucket+3599, "")
+		require.NoError(t, err)
+		require.Len(t, before, 1)
+		assert.Equal(t, 19, before[0].Quota)
 		require.NoError(t, db.Model(&Log{}).Where("id = ?", invoices[0].Id).Update("quota", 22).Error)
+		require.NoError(t, AttachQuotaFinance(reportCtx, before, bucket, bucket+3599, "", false))
+		require.NotNil(t, before[0].Finance)
+		assert.EqualValues(t, 2, before[0].Finance.UnrecordedCount)
+		_, err = GetQuotaDataByUserIdContext(reportCtx, 42, bucket, bucket+3599)
+		require.ErrorIs(t, err, errDashboardConsumedPending)
+		_, err = GetAllQuotaDatesContext(reportCtx, bucket, bucket+3599, "renamed")
+		require.ErrorIs(t, err, errDashboardConsumedPending)
+		_, err = GetAllQuotaDatesContext(reportCtx, bucket, bucket+120, "")
+		require.ErrorIs(t, err, errDashboardConsumedPending)
 		pending, err := QueryDashboardConsumedReports(t.Context(), q)
 		require.NoError(t, err)
 		for _, coverage := range pending.Coverage {
@@ -892,6 +908,10 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 		}
 		require.NoError(t, refreshDashboardFinanceHour(t.Context(), bucket))
 		check(115)
+		after, err := GetAllQuotaDatesContext(WithDashboardReportSnapshot(t.Context(), bucket, bucket+3599, ""), bucket, bucket+3599, "")
+		require.NoError(t, err)
+		require.Len(t, after, 1)
+		assert.Equal(t, 29, after[0].Quota)
 		q.Queries[0].Filters.Users = []string{"renamed"}
 		filtered, err := QueryDashboardConsumedReports(t.Context(), q)
 		require.NoError(t, err)

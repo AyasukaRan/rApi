@@ -36,9 +36,10 @@ func GetAllQuotaDates(c *gin.Context) {
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
 	username := c.Query("username")
-	dates, err := model.GetAllQuotaDates(startTimestamp, endTimestamp, username)
+	ctx := model.WithDashboardReportSnapshot(c.Request.Context(), startTimestamp, endTimestamp, username)
+	dates, err := model.GetAllQuotaDatesContext(ctx, startTimestamp, endTimestamp, username)
 	if err == nil && c.GetInt("role") >= common.RoleAdminUser {
-		err = model.AttachQuotaFinance(c.Request.Context(), dates, startTimestamp, endTimestamp, username, false)
+		err = model.AttachQuotaFinance(ctx, dates, startTimestamp, endTimestamp, username, false)
 	}
 	if err != nil {
 		common.ApiError(c, err)
@@ -55,9 +56,10 @@ func GetAllQuotaDates(c *gin.Context) {
 func GetQuotaDatesByUser(c *gin.Context) {
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	dates, err := model.GetQuotaDataGroupByUser(startTimestamp, endTimestamp)
+	ctx := model.WithDashboardReportSnapshot(c.Request.Context(), startTimestamp, endTimestamp, "")
+	dates, err := model.GetQuotaDataGroupByUserContext(ctx, startTimestamp, endTimestamp)
 	if err == nil && c.GetInt("role") >= common.RoleAdminUser {
-		err = model.AttachQuotaFinance(c.Request.Context(), dates, startTimestamp, endTimestamp, "", true)
+		err = model.AttachQuotaFinance(ctx, dates, startTimestamp, endTimestamp, "", true)
 	}
 	if err != nil {
 		common.ApiError(c, err)
@@ -79,7 +81,7 @@ func GetUserQuotaDates(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	dates, err := model.GetQuotaDataByUserId(userId, startTimestamp, endTimestamp)
+	dates, err := model.GetQuotaDataByUserIdContext(c.Request.Context(), userId, startTimestamp, endTimestamp)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -139,9 +141,10 @@ func GetAllFlowQuotaDates(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": flow.Data, "coverage": flow.Coverage})
 		return
 	}
-	dates, err := model.GetFlowQuotaData(startTimestamp, endTimestamp, username, 0, c.GetInt("role"))
+	ctx := model.WithDashboardReportSnapshot(c.Request.Context(), startTimestamp, endTimestamp, username)
+	dates, err := model.GetFlowQuotaDataContext(ctx, startTimestamp, endTimestamp, username, 0, c.GetInt("role"))
 	if err == nil && c.GetInt("role") >= common.RoleAdminUser {
-		err = model.AttachFlowFinance(c.Request.Context(), dates, startTimestamp, endTimestamp, username, c.GetInt("role"))
+		err = model.AttachFlowFinance(ctx, dates, startTimestamp, endTimestamp, username, c.GetInt("role"))
 	}
 	if err != nil {
 		common.ApiError(c, err)
@@ -169,7 +172,7 @@ func GetUserFlowQuotaDates(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	dates, err := model.GetFlowQuotaData(startTimestamp, endTimestamp, "", userId, common.RoleCommonUser)
+	dates, err := model.GetFlowQuotaDataContext(c.Request.Context(), startTimestamp, endTimestamp, "", userId, common.RoleCommonUser)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -191,9 +194,11 @@ func GetAllSourceQuotaDates(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rows, err := model.GetSourceQuotaData(startTimestamp, endTimestamp, c.Query("username"), c.GetInt("id"), c.GetInt("role"), timeSeries)
+	username := c.Query("username")
+	ctx := model.WithDashboardReportSnapshot(c.Request.Context(), startTimestamp, endTimestamp, username)
+	rows, err := model.GetSourceQuotaDataContext(ctx, startTimestamp, endTimestamp, username, c.GetInt("id"), c.GetInt("role"), timeSeries)
 	if err == nil && c.GetInt("role") >= common.RoleAdminUser {
-		err = model.AttachSourceFinance(c.Request.Context(), rows, startTimestamp, endTimestamp, c.Query("username"), timeSeries)
+		err = model.AttachSourceFinance(ctx, rows, startTimestamp, endTimestamp, username, timeSeries)
 	}
 	if err != nil {
 		common.ApiError(c, err)
@@ -215,7 +220,7 @@ func GetUserSourceQuotaDates(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rows, err := model.GetSourceQuotaData(startTimestamp, endTimestamp, "", c.GetInt("id"), common.RoleCommonUser, timeSeries)
+	rows, err := model.GetSourceQuotaDataContext(c.Request.Context(), startTimestamp, endTimestamp, "", c.GetInt("id"), common.RoleCommonUser, timeSeries)
 	if err != nil {
 		common.ApiError(c, err)
 		return

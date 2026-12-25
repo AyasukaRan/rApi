@@ -141,7 +141,7 @@ func StartChannelKeyDashboard(ctx context.Context) {
 	})
 }
 
-func warmChannelKeyHours(ctx context.Context, now time.Time, history bool) {
+func warmChannelKeyHours(ctx context.Context, now time.Time, history, startup bool) {
 	poll, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	ids, err := model.ListDeepSeekDashboardChannels(poll)
@@ -156,10 +156,21 @@ func warmChannelKeyHours(ctx context.Context, now time.Time, history bool) {
 		// The current calendar day always ends in a partial hour. Build its
 		// seconds up front so a moving end time does not invalidate the rest.
 		channelKeyDashboardHours(id, current, current+1)
-		// Revalidating the last two days continuously is only cheap with
-		// per-row change detection. Other engines refresh history on demand.
+		// Load the full cache at startup. Keep the recently closed hour hot
+		// for late imports and rotate through older hours in smaller groups.
+		// Interactive reads still request their entire range. Routing still
+		// verifies every prefix against live rows before applying weights.
 		if history && common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
-			channelKeyDashboardHours(id, current-47*3600, current)
+			if startup {
+				channelKeyDashboardHours(id, current-47*3600, current)
+				continue
+			}
+			channelKeyDashboardHours(id, current-3600, current)
+			for hour := current - 2*3600; hour >= current-47*3600; hour -= 3600 {
+				if hour/3600%8 == now.Unix()/60%8 {
+					channelKeyDashboardHours(id, hour, hour+3600)
+				}
+			}
 		}
 	}
 	if history {

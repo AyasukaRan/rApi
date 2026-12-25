@@ -614,6 +614,14 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 				require.NoError(t, model.LOG_DB.Create(&log).Error)
 			}
 			filter := model.LogFilter{StartTimestamp: now - 2*24*3600, EndTimestamp: now + 3600}
+			t.Run("abandoned list queries release their database work", func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				_, _, err := model.GetAllLogsContext(ctx, filter, 0, 2)
+				require.ErrorIs(t, err, context.Canceled)
+				_, _, err = model.GetUserLogsContext(ctx, 1, filter, 0, 2)
+				require.ErrorIs(t, err, context.Canceled)
+			})
 			page, total, err := model.GetUserLogs(1, filter, 0, 2)
 			require.NoError(t, err)
 			assert.EqualValues(t, 4, total)

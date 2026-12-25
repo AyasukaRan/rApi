@@ -35,15 +35,19 @@ func FillFlowTokenNames(ctx context.Context, rows []*FlowQuotaData) error {
 }
 
 func GetFlowQuotaData(startTime int64, endTime int64, username string, userID int, role int) ([]*FlowQuotaData, error) {
+	return GetFlowQuotaDataContext(context.Background(), startTime, endTime, username, userID, role)
+}
+
+func GetFlowQuotaDataContext(ctx context.Context, startTime int64, endTime int64, username string, userID int, role int) ([]*FlowQuotaData, error) {
 	var rows []*FlowQuotaData
 	var err error
 	switch {
 	case role >= common.RoleRootUser:
-		rows, err = getRootFlowQuotaData(startTime, endTime, username)
+		rows, err = getRootFlowQuotaData(ctx, startTime, endTime, username)
 	case role >= common.RoleAdminUser:
-		rows, err = getAdminFlowQuotaData(startTime, endTime, username)
+		rows, err = getAdminFlowQuotaData(ctx, startTime, endTime, username)
 	default:
-		rows, err = getSelfFlowQuotaData(startTime, endTime, userID)
+		rows, err = getSelfFlowQuotaData(ctx, startTime, endTime, userID)
 	}
 	if err != nil {
 		return nil, err
@@ -57,7 +61,7 @@ func GetFlowQuotaData(startTime int64, endTime int64, username string, userID in
 			owner = &userID
 			username = ""
 		}
-		facts, err := loadDashboardLedgerUsage(context.Background(), startTime, endTime+1, username, owner)
+		facts, err := loadDashboardLedgerUsage(ctx, startTime, endTime+1, username, owner)
 		if err != nil {
 			return nil, err
 		}
@@ -108,28 +112,28 @@ func GetFlowQuotaData(startTime int64, endTime int64, username string, userID in
 		})
 	}
 	if role < common.RoleAdminUser || role >= common.RoleRootUser {
-		if err := fillFlowTokenNames(DB, rows); err != nil {
+		if err := FillFlowTokenNames(ctx, rows); err != nil {
 			return nil, err
 		}
 	}
 	if role >= common.RoleAdminUser {
-		if err := fillFlowChannelNames(rows); err != nil {
+		if err := fillFlowChannelNames(ctx, rows); err != nil {
 			return nil, err
 		}
 	}
 	return rows, nil
 }
 
-func flowQuotaBaseQuery(startTime int64, endTime int64) *gorm.DB {
-	query := DB.Table("quota_data").
+func flowQuotaBaseQuery(ctx context.Context, startTime, endTime int64) *gorm.DB {
+	query := DB.WithContext(ctx).Table("quota_data").
 		Where("use_group <> ''").
 		Where("created_at >= ? and created_at <= ?", startTime, endTime)
 	return query
 }
 
-func getSelfFlowQuotaData(startTime int64, endTime int64, userID int) ([]*FlowQuotaData, error) {
+func getSelfFlowQuotaData(ctx context.Context, startTime, endTime int64, userID int) ([]*FlowQuotaData, error) {
 	rows := make([]*FlowQuotaData, 0)
-	err := flowQuotaBaseQuery(startTime, endTime).
+	err := flowQuotaBaseQuery(ctx, startTime, endTime).
 		Select("token_id, use_group, model_name, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used").
 		Where("user_id = ?", userID).
 		Group("token_id, use_group, model_name").
@@ -141,9 +145,9 @@ func getSelfFlowQuotaData(startTime int64, endTime int64, userID int) ([]*FlowQu
 	return rows, nil
 }
 
-func getAdminFlowQuotaData(startTime int64, endTime int64, username string) ([]*FlowQuotaData, error) {
+func getAdminFlowQuotaData(ctx context.Context, startTime, endTime int64, username string) ([]*FlowQuotaData, error) {
 	rows := make([]*FlowQuotaData, 0)
-	query := flowQuotaBaseQuery(startTime, endTime).
+	query := flowQuotaBaseQuery(ctx, startTime, endTime).
 		Select("user_id, username, use_group, model_name, channel_id, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used")
 	if username != "" {
 		query = query.Where("username = ?", username)
@@ -158,9 +162,9 @@ func getAdminFlowQuotaData(startTime int64, endTime int64, username string) ([]*
 	return rows, nil
 }
 
-func getRootFlowQuotaData(startTime int64, endTime int64, username string) ([]*FlowQuotaData, error) {
+func getRootFlowQuotaData(ctx context.Context, startTime, endTime int64, username string) ([]*FlowQuotaData, error) {
 	rows := make([]*FlowQuotaData, 0)
-	query := flowQuotaBaseQuery(startTime, endTime).
+	query := flowQuotaBaseQuery(ctx, startTime, endTime).
 		Select("user_id, username, node_name, token_id, use_group, model_name, channel_id, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used")
 	if username != "" {
 		query = query.Where("username = ?", username)
@@ -213,7 +217,7 @@ func fillFlowTokenNames(db *gorm.DB, rows []*FlowQuotaData) error {
 	return nil
 }
 
-func fillFlowChannelNames(rows []*FlowQuotaData) error {
+func fillFlowChannelNames(ctx context.Context, rows []*FlowQuotaData) error {
 	channelIDSet := make(map[int]struct{})
 	channelIDs := make([]int, 0)
 	for _, row := range rows {
@@ -242,7 +246,7 @@ func fillFlowChannelNames(rows []*FlowQuotaData) error {
 			Id   int    `gorm:"column:id"`
 			Name string `gorm:"column:name"`
 		}
-		if err := DB.Table("channels").Select("id, name").Where("id IN ?", channelIDs).Find(&channels).Error; err != nil {
+		if err := DB.WithContext(ctx).Table("channels").Select("id, name").Where("id IN ?", channelIDs).Find(&channels).Error; err != nil {
 			return err
 		}
 		for _, channel := range channels {

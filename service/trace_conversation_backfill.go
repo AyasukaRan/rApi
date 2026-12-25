@@ -26,7 +26,13 @@ func BackfillTraceConversationFilters(ctx context.Context) error {
 			BodyEncoding                                                                string
 			BodySize                                                                    int
 		}
-		err := model.ConversationTraceQuery(db).Where("conversation_client IS NULL AND trace_id > ?", last).
+		pending := model.ConversationTraceQuery(db).Where("conversation_client IS NULL AND trace_id > ?", last)
+		if db.Dialector.Name() == "postgres" {
+			// Use the same partial index as the "unknown client" filter.
+			// An explicit empty label has already been classified.
+			pending = pending.Where("COALESCE(conversation_client, '') = ''")
+		}
+		err := pending.
 			Select(`id, created_at, trace_id, request_id, seq, headers, conversation_key, conversation_title, truncated, body_encoding, body_size,
 				CASE WHEN COALESCE(body_encoding, '') = '' AND COALESCE(body_size, 0) <= 4096 THEN substr(body, 1, 4097) ELSE '' END AS inline_body`).
 			Order("trace_id").Limit(192).Scan(&batch).Error

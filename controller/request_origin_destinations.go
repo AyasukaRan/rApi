@@ -135,8 +135,13 @@ func (r *requestOriginDNSCache) lookup(ctx context.Context, host string) request
 
 func addRequestOriginDestinations(ctx context.Context, result *requestOriginSnapshot, rows []model.RequestOriginRow, geo requestOriginResolver, dns *requestOriginDNSCache) {
 	byHost := make(map[string]int)
+	normalized := make(map[string]string)
 	for _, row := range rows {
-		host := common.NormalizeRequestIngressHost(row.IngressHost)
+		host, known := normalized[row.IngressHost]
+		if !known {
+			host = common.NormalizeRequestIngressHost(row.IngressHost)
+			normalized[row.IngressHost] = host
+		}
 		if host == "" {
 			result.DestinationMissing++
 			continue
@@ -230,7 +235,7 @@ func addRequestOriginDestinations(ctx context.Context, result *requestOriginSnap
 	}
 	byRoute := make(map[[3]string]int)
 	for _, row := range rows {
-		host := common.NormalizeRequestIngressHost(row.IngressHost)
+		host := normalized[row.IngressHost]
 		index, exists := byHost[host]
 		origin := result.originLocations[row.Ip]
 		if !exists || origin == "" {

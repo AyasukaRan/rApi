@@ -475,10 +475,10 @@ func GetLogRetryAttempts(ctx context.Context, requestID string, start, end int64
 	if ownUserID != 0 {
 		formatUserLogs(rows, 0)
 	} else {
-		if err := resolveLogChannels(rows); err != nil {
+		if err := resolveLogChannels(ctx, rows); err != nil {
 			return nil, err
 		}
 		FormatLogList(rows, role, true)
 	}
-	return rows, resolveLogUsers(rows, ownUserID == 0 && role >= common.RoleAdminUser)
+	return rows, resolveLogUsers(ctx, rows, ownUserID == 0 && role >= common.RoleAdminUser)
 }

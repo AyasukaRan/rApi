@@ -341,7 +341,7 @@ func GetChangedLogs(ctx context.Context, filter LogFilter, ownUserID, role int, 
 	if ownUserID != 0 {
 		formatUserLogs(rows, 0)
 	} else {
-		if err := resolveLogChannels(rows); err != nil {
+		if err := resolveLogChannels(ctx, rows); err != nil {
 			return nil, 0, err
 		}
 		if clickhouse {
@@ -349,7 +349,7 @@ func GetChangedLogs(ctx context.Context, filter LogFilter, ownUserID, role int, 
 		}
 		FormatLogList(rows, role, compact)
 	}
-	return rows, total - len(rows), resolveLogUsers(rows, ownUserID == 0 && role >= common.RoleAdminUser)
+	return rows, total - len(rows), resolveLogUsers(ctx, rows, ownUserID == 0 && role >= common.RoleAdminUser)
 }
 
 // Late trace persistence can establish a client-retry relationship after its log was published.
@@ -428,9 +428,9 @@ func GetLogChangePage(ctx context.Context, filter LogFilter, ownUserID, role int
 		var rows []*Log
 		var total int64
 		if ownUserID != 0 {
-			rows, total, err = GetUserLogs(ownUserID, filter, 0, pageSize)
+			rows, total, err = GetUserLogsContext(ctx, ownUserID, filter, 0, pageSize)
 		} else {
-			rows, total, err = GetAllLogs(filter, 0, pageSize)
+			rows, total, err = GetAllLogsContext(ctx, filter, 0, pageSize)
 			if err == nil {
 				FormatLogList(rows, role, compact)
 			}

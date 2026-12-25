@@ -580,7 +580,7 @@ func channelKeyDashboardWorker(parent context.Context, warm bool) {
 		defer ticker.Stop()
 		ticks = ticker.C
 		now := time.Now()
-		warmChannelKeyHours(parent, now, true)
+		warmChannelKeyHours(parent, now, true, true)
 		nextHistory = now.Add(time.Minute)
 	}
 	for {
@@ -590,7 +590,7 @@ func channelKeyDashboardWorker(parent context.Context, warm bool) {
 			return
 		case now := <-ticks:
 			history := !now.Before(nextHistory)
-			warmChannelKeyHours(parent, now, history)
+			warmChannelKeyHours(parent, now, history, false)
 			if history {
 				nextHistory = now.Add(time.Minute)
 			}

@@ -352,7 +352,7 @@ func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
 		return nil, err
 	}
 	formatUserLogs(logs, 0)
-	return logs, resolveLogUsers(logs, false)
+	return logs, resolveLogUsers(context.Background(), logs, false)
 }
 
 func RecordLog(userId int, logType int, content *common.Message) {
@@ -983,14 +983,14 @@ func (l *Log) useCurrentUser(users map[int]logUserIdentity) {
 	}
 }
 
-func resolveLogUsers(logs []*Log, includeAdminNickname bool) error {
+func resolveLogUsers(ctx context.Context, logs []*Log, includeAdminNickname bool) error {
 	ids := types.NewSet[int]()
 	for _, log := range logs {
 		if log.UserId > 0 {
 			ids.Add(log.UserId)
 		}
 	}
-	users, err := currentLogUsers(context.Background(), ids.Items(), includeAdminNickname)
+	users, err := currentLogUsers(ctx, ids.Items(), includeAdminNickname)
 	if err != nil {
 		return err
 	}
@@ -1001,16 +1001,21 @@ func resolveLogUsers(logs []*Log, includeAdminNickname bool) error {
 }
 
 func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	filter, err = filter.withRetries(context.Background(), 0)
+	return GetAllLogsContext(context.Background(), filter, startIdx, num)
+}
+
+func GetAllLogsContext(ctx context.Context, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
+	filter, err = filter.withRetries(ctx, 0)
 	if err != nil {
 		return nil, 0, err
 	}
-	tx, err := filter.apply(LOG_DB)
+	db := LOG_DB.WithContext(ctx)
+	tx, err := filter.apply(db)
 	if err != nil {
 		return nil, 0, err
 	}
 	if (filter.allModelLogs() || filter.successfulModelLogs()) && !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		total, err = filter.countModelLogs(LOG_DB)
+		total, err = filter.countModelLogs(db)
 	} else {
 		err = tx.Model(&Log{}).Count(&total).Error
 	}
@@ -1029,17 +1034,17 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	if filter.Live {
 		keyLiveLogs(logs)
 	}
-	if err := resolveLogChannels(logs); err != nil {
+	if err := resolveLogChannels(ctx, logs); err != nil {
 		return nil, 0, err
 	}
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		assignDisplayLogIds(logs, startIdx)
 	}
-	return logs, total, resolveLogUsers(logs, true)
+	return logs, total, resolveLogUsers(ctx, logs, true)
 }
 
-func resolveLogChannels(logs []*Log) error {
-	if err := AttachSub2APIBills(context.Background(), logs); err != nil {
+func resolveLogChannels(ctx context.Context, logs []*Log) error {
+	if err := AttachSub2APIBills(ctx, logs); err != nil {
 		return err
 	}
 	channelIds := types.NewSet[int]()
@@ -1069,7 +1074,7 @@ func resolveLogChannels(logs []*Log) error {
 			}
 		} else {
 			// Bulk query channels from DB
-			if err := DB.Table("channels").Select("id, name").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
+			if err := DB.WithContext(ctx).Table("channels").Select("id, name").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
 				return err
 			}
 		}
@@ -1096,16 +1101,23 @@ func (f LogFilter) forUser(tx *gorm.DB, userID int) (*gorm.DB, error) {
 }
 
 func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	filter, err = filter.withRetries(context.Background(), userId)
+	return GetUserLogsContext(context.Background(), userId, filter, startIdx, num)
+}
+
+func GetUserLogsContext(ctx context.Context, userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
+	filter, err = filter.withRetries(ctx, userId)
 	if err != nil {
 		return nil, 0, err
 	}
-	tx, err := filter.forUser(LOG_DB, userId)
+	tx, err := filter.forUser(LOG_DB.WithContext(ctx), userId)
 	if err != nil {
 		return nil, 0, err
 	}
 	err = tx.Model(&Log{}).Limit(logSearchCountLimit).Count(&total).Error
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
 		common.SysError(common.LogText("failed to count user logs: %s", err.Error()))
 		return nil, 0, common.NewMessage("Failed to query logs")
 	}
@@ -1115,6 +1127,9 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 	}
 	err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
 		common.SysError(common.LogText("failed to search user logs: %s", err.Error()))
 		return nil, 0, common.NewMessage("Failed to query logs")
 	}
@@ -1124,7 +1139,7 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 		keyLiveLogs(logs)
 	}
 	formatUserLogs(logs, startIdx)
-	return logs, total, resolveLogUsers(logs, false)
+	return logs, total, resolveLogUsers(ctx, logs, false)
 }
 
 // StreamAllLogs calls fn with each log matching filter, newest first, as an

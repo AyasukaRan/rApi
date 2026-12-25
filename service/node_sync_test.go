@@ -924,6 +924,25 @@ func TestChannelMonitoringSnapshots(t *testing.T) {
 			require.Len(t, snapshot.Report.Keys, 1)
 			assert.EqualValues(t, 1, snapshot.Report.Keys[0].RequestCount)
 			assert.EqualValues(t, 100, snapshot.Report.Keys[0].InputTokens)
+			// Leave the console, then record a late correction. An idle tick
+			// shouldn't scan the month. Reopening must refresh it immediately.
+			require.NoError(t, db.Create(&model.Log{Type: model.LogTypeRefund, ChannelId: 2, CreatedAt: now, Quota: 3}).Error)
+			reports.Lock()
+			entry := reports.entries[monitoringWindow{db, db, 2, 720}]
+			entry.checked = time.Now().Add(-6 * time.Minute)
+			entry.viewed = entry.checked
+			reports.Unlock()
+			_, idle, _ := reports.request(2, 720, true)
+			require.Nil(t, idle)
+			previous, refresh, _ := reports.request(2, 720, false)
+			require.NotNil(t, refresh)
+			assert.EqualValues(t, 90, previous.Usage.RecordedUsedQuota)
+			<-refresh
+			refreshed, pending, _ := reports.request(2, 720, false)
+			require.Nil(t, pending)
+			require.NoError(t, refreshed.UsageErr)
+			require.NoError(t, refreshed.ReportErr)
+			assert.EqualValues(t, 87, refreshed.Usage.RecordedUsedQuota)
 			_, _, managed = reports.request(2, 23, false)
 			assert.False(t, managed)
 		})

@@ -678,6 +678,35 @@ func TestDashboardQueryDatabaseMatrix(t *testing.T) {
 				common.QuotaPerUnit, operation_setting.USDExchangeRate = oldQuotaUnit, oldRate
 				common.NodeName = oldNode
 			})
+			t.Run("variable choices merge recorded and observed labels", func(t *testing.T) {
+				require.NoError(t, db.Create(&model.QuotaData{Username: "choices", ModelName: "model-b", UseGroup: "group-a", NodeName: "node-a"}).Error)
+				require.NoError(t, db.Create(&[]model.DashboardObservation{
+					{OriginKey: "choice-1", Instance: "choices", ModelName: "model-a", UseGroup: "group-b", NodeName: "node-b"},
+					{OriginKey: "choice-2", Instance: "choices", ModelName: "model-b", UseGroup: "group-a", NodeName: "node-b"},
+					{OriginKey: "choice-3", Instance: "choices", ModelName: "model-a", NodeName: "node-a"},
+					{OriginKey: "choice-4", Instance: "choices"},
+				}).Error)
+				t.Cleanup(func() {
+					assert.NoError(t, db.Where("username = ?", "choices").Delete(&model.QuotaData{}).Error)
+					assert.NoError(t, db.Where("instance = ?", "choices").Delete(&model.DashboardObservation{}).Error)
+				})
+				for _, kind := range []string{"model", "group", "node"} {
+					expected := []model.DashboardVariableOption{
+						{Text: kind + "-a", Value: kind + "-a"},
+						{Text: kind + "-b", Value: kind + "-b"},
+					}
+					options, err := model.GetDashboardVariableOptions(t.Context(), kind+"s")
+					require.NoError(t, err)
+					assert.Equal(t, expected, options)
+					if dialect == "postgres" && kind != "node" {
+						column := map[string]string{"model": "model_name", "group": "use_group"}[kind]
+						require.NoError(t, db.Exec("CREATE INDEX idx_dashboard_observation_"+kind+"s ON dashboard_observations ("+column+") WHERE "+column+" <> ''").Error)
+						options, err = model.GetDashboardVariableOptions(t.Context(), kind+"s")
+						require.NoError(t, err)
+						assert.Equal(t, expected, options)
+					}
+				}
+			})
 			t.Run("consumption reports preserve accounting and ranking", func(t *testing.T) {
 				require.NoError(t, model.MigrateDashboardFinance())
 				require.NoError(t, model.MigrateSub2APIStorage(db))
@@ -1093,7 +1122,7 @@ func TestDashboardQueryDatabaseMatrix(t *testing.T) {
 					t.Cleanup(func() {
 						assert.NoError(t, db.Where("channel_id IN ?", []int{7011, 7012, 7013}).Delete(&model.Log{}).Error)
 						assert.NoError(t, db.Where("id IN ?", []int{7011, 7012, 7013}).Delete(&model.Channel{}).Error)
-						assert.NoError(t, db.Where("id IN ?", []int{8801, 8802}).Delete(&model.Token{}).Error)
+						assert.NoError(t, db.Unscoped().Where("id IN ?", []int{8801, 8802}).Delete(&model.Token{}).Error)
 					})
 					one, two, other := first.KeyIdentity("sk-flow-one"), first.KeyIdentity("sk-flow-two"), second.KeyIdentity(second.Key)
 					firstMeta := fmt.Sprintf(`{"root_info":{"node_name":"node-a"},"admin_info":{"official_usage_key_identity":%q}}`, one)

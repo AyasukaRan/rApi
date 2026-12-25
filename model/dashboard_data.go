@@ -582,6 +582,37 @@ func queryDashboardAggregateRows(ctx context.Context, query DashboardQuery, targ
 	return rows, nil
 }
 
+// The observation and trace tables repeat a small number of labels millions
+// of times. Seek to the next label on PostgreSQL, keeping the same predicates,
+// collation and limit as DISTINCT. Never run a recursive scan without its
+// index (including during a concurrent build or after a failed migration).
+// All identifiers are fixed by the model, never supplied by the caller's URL.
+func distinctIndexedLabels(query *gorm.DB, table, column, index string, limit int) ([]string, error) {
+	values := []string{}
+	db := query.Session(&gorm.Session{NewDB: true})
+	var ready bool
+	if db.Dialector.Name() == "postgres" {
+		err := db.Raw("SELECT EXISTS(SELECT 1 FROM pg_index WHERE indrelid = to_regclass(?) AND indexrelid = to_regclass(?) AND indisvalid AND indisready)",
+			db.NamingStrategy.TableName(table), index).Scan(&ready).Error
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !ready {
+		err := query.Distinct(column).Order(column).Limit(limit).Pluck(column, &values).Error
+		return values, err
+	}
+	seek := query.Select(column + " AS label").Order(column).Limit(1).Session(&gorm.Session{})
+	next := seek.Where(column + " > labels.label")
+	err := db.Raw(`WITH RECURSIVE labels(label, n) AS (
+		SELECT first_label.label, 1 FROM (?) AS first_label
+		UNION ALL
+		SELECT next_label.label, labels.n + 1 FROM labels
+		CROSS JOIN LATERAL (?) AS next_label WHERE labels.n < ?
+	) SELECT label FROM labels ORDER BY label`, seek, next, limit).Scan(&values).Error
+	return values, err
+}
+
 func GetDashboardVariableOptions(ctx context.Context, dimension string) ([]DashboardVariableOption, error) {
 	options := []DashboardVariableOption{}
 	var err error
@@ -602,22 +633,28 @@ func GetDashboardVariableOptions(ctx context.Context, dimension string) ([]Dashb
 			options = append(options, DashboardVariableOption{Text: fmt.Sprintf("#%d %s", row.Id, row.Name), Value: strconv.Itoa(row.Id)})
 		}
 	case "models", "groups", "nodes":
-		column := map[string]string{"models": "model_name", "groups": "use_group", "nodes": "node_name"}[dimension]
+		column, index := "node_name", "idx_dashboard_observation_node_ts"
+		switch dimension {
+		case "models":
+			column, index = "model_name", "idx_dashboard_observation_models"
+		case "groups":
+			column, index = "use_group", "idx_dashboard_observation_groups"
+		}
 		var values []string
 		err = DB.WithContext(ctx).Model(&QuotaData{}).Distinct(column).Where(column+" <> ?", "").Order(column).Limit(1000).Pluck(column, &values).Error
-		for _, value := range values {
-			options = append(options, DashboardVariableOption{Text: value, Value: value})
+		if err != nil {
+			return nil, err
 		}
-		if err == nil {
-			var observed []string
-			err = DB.WithContext(ctx).Model(&DashboardObservation{}).Distinct(column).Where(column+" <> ?", "").Order(column).Limit(1000).Pluck(column, &observed).Error
-			values = append(values, observed...)
-			slices.Sort(values)
-			values = slices.Compact(values)
-			options = options[:0]
-			for _, value := range values[:min(1000, len(values))] {
-				options = append(options, DashboardVariableOption{Text: value, Value: value})
-			}
+		query := DB.WithContext(ctx).Model(&DashboardObservation{}).Where(column+" <> ?", "")
+		observed, err := distinctIndexedLabels(query, "dashboard_observations", column, index, 1000)
+		if err != nil {
+			return nil, err
+		}
+		values = append(values, observed...)
+		slices.Sort(values)
+		values = slices.Compact(values)
+		for _, value := range values[:min(1000, len(values))] {
+			options = append(options, DashboardVariableOption{Text: value, Value: value})
 		}
 	default:
 		return nil, ErrDashboardInvalid

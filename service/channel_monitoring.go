@@ -29,6 +29,7 @@ type monitoringEntry struct {
 	published *ChannelMonitoringSnapshot
 	ready     chan struct{}
 	checked   time.Time
+	viewed    time.Time
 }
 
 type channelMonitoringReports struct {
@@ -71,15 +72,20 @@ func (r *channelMonitoringReports) request(id, hours int, warm bool) (*ChannelMo
 		entry = &monitoringEntry{}
 		r.entries[key] = entry
 	}
+	if !warm {
+		entry.viewed = time.Now()
+	}
 	interval := 45 * time.Second
-	if warm && hours > 24 {
-		interval = 2 * time.Minute
-	}
-	if warm && hours == 720 {
-		interval = 5 * time.Minute
-	}
 	if entry.published != nil && (entry.published.UsageErr != nil || entry.published.ReportErr != nil) {
 		interval = 30 * time.Second
+	}
+	// A visit always rechecks freshness. Keep a first snapshot for the
+	// console, but avoid repeatedly scanning weeks of logs for idle windows.
+	if warm && time.Since(entry.viewed) > 2*time.Minute {
+		interval = 5 * time.Minute
+		if hours > 24 {
+			interval = 10 * time.Minute
+		}
 	}
 	if entry.ready == nil && time.Since(entry.checked) >= interval {
 		entry.ready = make(chan struct{})

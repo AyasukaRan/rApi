@@ -149,38 +149,11 @@ type conversationSummary struct {
 	Greeting   int
 }
 
-// ListTraceConversationClients jumps from one distinct client to the next on
-// the optional PostgreSQL index. Without that index, do one portable DISTINCT
-// instead of issuing a full scan for each client name.
+// ListTraceConversationClients includes only recorded non-empty client labels.
 func ListTraceConversationClients(ctx context.Context) ([]string, error) {
-	db := LOG_DB.WithContext(ctx)
-	clients := []string{}
-	if db.Dialector.Name() == "postgres" {
-		table := db.NamingStrategy.TableName("request_traces")
-		var ready bool
-		if err := db.Raw("SELECT EXISTS(SELECT 1 FROM pg_index WHERE indrelid = to_regclass(?) AND indexrelid = to_regclass(?) AND indisvalid AND indisready)", table, "idx_trace_conversation_clients").Scan(&ready).Error; err != nil {
-			return nil, err
-		}
-		if ready {
-			var name strings.Builder
-			db.Dialector.QuoteTo(&name, table)
-			q := `WITH RECURSIVE clients(name, n) AS (
-			  (SELECT conversation_client, 1 FROM ` + name.String() + ` WHERE direction = ? AND conversation_client > '' ORDER BY conversation_client LIMIT 1)
-			  UNION ALL
-			  SELECT next_client.conversation_client, clients.n + 1 FROM clients
-			  CROSS JOIN LATERAL (
-			    SELECT conversation_client FROM ` + name.String() + `
-			    WHERE direction = ? AND conversation_client > '' AND conversation_client > clients.name
-			    ORDER BY conversation_client LIMIT 1
-			  ) AS next_client WHERE clients.n < 500
-			) SELECT name FROM clients ORDER BY name`
-			err := db.Raw(q, TraceDirectionClientRequest, TraceDirectionClientRequest).Scan(&clients).Error
-			return clients, err
-		}
-	}
-	err := db.Model(&RequestTrace{}).Where("direction = ? AND conversation_client > ''", TraceDirectionClientRequest).
-		Distinct("conversation_client").Order("conversation_client").Limit(500).Pluck("conversation_client", &clients).Error
-	return clients, err
+	query := LOG_DB.WithContext(ctx).Model(&RequestTrace{}).
+		Where("direction = ? AND conversation_client > ''", TraceDirectionClientRequest)
+	return distinctIndexedLabels(query, "request_traces", "conversation_client", "idx_trace_conversation_clients", 500)
 }
 
 func ListTraceConversations(ctx context.Context, cursor TraceConversationCursor, limit int, filters ...TraceConversationFilter) ([]TraceConversation, error) {
@@ -205,28 +178,40 @@ func ListTraceConversations(ctx context.Context, cursor TraceConversationCursor,
 		conditions = append(conditions, "COALESCE(conversation_client, '') = ''")
 	}
 	match := strings.Join(conditions, " AND ")
-	var rows []conversationSummary
-	// A standalone capture has one client request leg; ordinary time paging
-	// can use the chronological index without grouping the retention window.
-	if filter.MinTurns <= 1 {
-		single := ConversationTraceQuery(db).Where("created_at <= ? AND (conversation_key = trace_id OR conversation_key IS NULL OR conversation_key = '')", cursor.Snapshot)
-		if match != "" {
-			single = single.Where(match, args...)
-		}
-		if filter.HideGreetings {
-			single = single.Where("conversation_greeting IS NULL OR conversation_greeting = ?", false)
-		}
-		query := filter.page(single, cursor, true, limit)
-		if err := query.Select("trace_id AS conversation_id, trace_id AS first_trace, created_at AS started_at, created_at AS updated_at, 1 AS turn_count, conversation_user_id AS user_id").
-			Scan(&rows).Error; err != nil {
+	// For time ordering a page of standalone captures bounds the thread search.
+	// For rank ordering do the reverse: a complete page of longer threads
+	// outranks every standalone capture. Include the caller's lookahead row.
+	var singles []conversationSummary
+	var err error
+	if filter.MinTurns <= 1 && filter.SortBy != "turn_count" {
+		singles, err = filter.standaloneConversations(db, cursor, limit, match, args)
+		if err != nil {
 			return nil, err
 		}
 	}
-	threads, err := filter.conversationThreads(db, cursor, limit, rows, match, args)
+	threads, err := filter.conversationThreads(db, cursor, limit, singles, match, args)
 	if err != nil {
 		return nil, err
 	}
-	rows = append(rows, threads...)
+	if filter.MinTurns <= 1 && filter.SortBy == "turn_count" {
+		needSingles := cursor.ID == "" || cursor.Rank <= 1
+		if filter.SortOrder != "asc" {
+			longer := 0
+			for _, thread := range threads {
+				if thread.TurnCount > 1 {
+					longer++
+				}
+			}
+			needSingles = longer < limit
+		}
+		if needSingles {
+			singles, err = filter.standaloneConversations(db, cursor, limit, match, args)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	rows := append(singles, threads...)
 	slices.SortFunc(rows, func(a, b conversationSummary) int {
 		order := cmp.Or(cmp.Compare(filter.SortValue(a.TraceConversation), filter.SortValue(b.TraceConversation)), strings.Compare(a.ConversationID, b.ConversationID))
 		if filter.SortOrder == "asc" {
@@ -265,6 +250,21 @@ func ListTraceConversations(ctx context.Context, cursor TraceConversationCursor,
 		items = append(items, row.TraceConversation)
 	}
 	return items, nil
+}
+
+func (filter TraceConversationFilter) standaloneConversations(db *gorm.DB, cursor TraceConversationCursor, limit int, match string, args []any) ([]conversationSummary, error) {
+	single := ConversationTraceQuery(db).Where("created_at <= ? AND (conversation_key = trace_id OR conversation_key IS NULL OR conversation_key = '')", cursor.Snapshot)
+	if match != "" {
+		single = single.Where(match, args...)
+	}
+	if filter.HideGreetings {
+		single = single.Where("conversation_greeting IS NULL OR conversation_greeting = ?", false)
+	}
+	var rows []conversationSummary
+	err := filter.page(single, cursor, true, limit).
+		Select("trace_id AS conversation_id, trace_id AS first_trace, created_at AS started_at, created_at AS updated_at, 1 AS turn_count, conversation_user_id AS user_id").
+		Scan(&rows).Error
+	return rows, err
 }
 
 type conversationEdge struct {

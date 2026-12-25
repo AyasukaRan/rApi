@@ -114,7 +114,7 @@ func GetAllLogs(c *gin.Context) {
 		filter.Live = true
 		liveCursor = model.LiveLogCursor()
 	}
-	logs, total, err := model.GetAllLogs(filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	logs, total, err := model.GetAllLogsContext(c.Request.Context(), filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -203,7 +203,7 @@ func GetUserLogs(c *gin.Context) {
 		filter.Live = true
 		liveCursor = model.LiveLogCursor()
 	}
-	logs, total, err := model.GetUserLogs(c.GetInt("id"), filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	logs, total, err := model.GetUserLogsContext(c.Request.Context(), c.GetInt("id"), filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
