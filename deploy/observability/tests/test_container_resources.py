@@ -39,8 +39,15 @@ class ContainerResourceTests(unittest.TestCase):
         self.assertEqual([item['id'] for item in selected], [old['Id'], new['Id']])
         old['State']['Running'] = False
         self.assertEqual(collector.select_containers([old, new], [gateway])[0]['id'], new['Id'])
+        rotated = container('c', 'new-api-us2b-blue-v1.0.66-r25')
+        rotated['Config']['Labels'] = new['Config']['Labels'].copy()
+        self.assertEqual(collector.select_containers([rotated], [gateway])[0]['id'], rotated['Id'])
+        new['Name'] = '/new-api-us2b-green-v1.0.78-0f5e3641'
+        self.assertEqual({row['id'] for row in collector.select_containers([rotated, new, preview, foreign], [gateway])},
+                         {rotated['Id'], new['Id']})
+        rotated['Name'] += '-preview'
         with self.assertRaises(ValueError):
-            collector.select_containers([old, preview, foreign], [gateway])
+            collector.select_containers([old, preview, foreign, rotated], [gateway])
 
     def test_active_home_scope_after_management_la_and_split_retirement(self):
         root = Path(__file__).parents[1]

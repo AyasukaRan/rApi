@@ -3,7 +3,7 @@
   "services": [
     {
       "service": "gateway",
-      "name_pattern": "new-api-us2b-(app|(?:blue|green)-(?:[a-f0-9]{9}|v[0-9]+\\.[0-9]+\\.[0-9]+)-[a-f0-9]{8})",
+      "name_pattern": "new-api-us2b-(app|(?:blue|green)-(?:[a-f0-9]{9}-[a-f0-9]{8}|v[0-9]+\\.[0-9]+\\.[0-9]+-(?:[a-f0-9]{8}|r[0-9]+)))",
       "labels": {
         "io.new-api.deployment": "us2b"
       },
