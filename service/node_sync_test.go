@@ -1343,6 +1343,61 @@ func TestSatelliteSyncSendsCurrentInstanceHeartbeat(t *testing.T) {
 	require.NoError(t, common.Unmarshal(decoded, &request))
 	assert.Equal(t, SatelliteSyncModeConfig, request.Mode)
 	assert.Nil(t, request.Instance, "configuration exchanges no longer couple lane telemetry to their completion")
+
+	t.Run("heartbeat follows the shared uploader across handover", func(t *testing.T) {
+		t.Setenv("SATELLITE_TRACE_INBOX_ENABLED", "true")
+		t.Setenv("SATELLITE_TRACE_SPOOL_ENABLED", "true")
+		t.Setenv("SATELLITE_TRACE_SPOOL_DIR", t.TempDir())
+		held, err := model.TryRunSatelliteTraceUploader(func() {
+			ran, err := tryRunSatelliteTraceUploads(ctx)
+			require.NoError(t, err)
+			assert.False(t, ran)
+			assert.Empty(t, captured, "a waiting candidate cannot replace the serving node's heartbeat")
+		})
+		require.NoError(t, err)
+		require.True(t, held)
+
+		owner, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() {
+			_, err := tryRunSatelliteTraceUploads(owner)
+			done <- err
+		}()
+		var heartbeat capture
+		select {
+		case heartbeat = <-captured:
+		case <-ctx.Done():
+			stop()
+			<-done
+			t.Fatal("new owner did not publish a heartbeat after handover")
+		}
+		stop()
+		require.NoError(t, <-done)
+		decoded, err := DecodeSatelliteSyncBody(heartbeat.body, heartbeat.header.Get("Content-Encoding"))
+		require.NoError(t, err)
+		var report SatelliteSyncRequest
+		require.NoError(t, common.Unmarshal(decoded, &report))
+		require.Equal(t, SatelliteSyncModeHeartbeat, report.Mode)
+		require.NotNil(t, report.Instance)
+		require.NotNil(t, report.Instance.SatelliteSync)
+		assert.Empty(t, report.Instance.SatelliteSync.Traces.ErrorCode)
+
+		// A real lock error must remain visible even with no previous sender.
+		t.Setenv("SATELLITE_TRACE_SPOOL_DIR", "invalid-relative-directory")
+		ran, err := tryRunSatelliteTraceUploads(ctx)
+		require.Error(t, err)
+		assert.False(t, ran)
+		require.Len(t, captured, 1)
+		heartbeat = <-captured
+		decoded, err = DecodeSatelliteSyncBody(heartbeat.body, heartbeat.header.Get("Content-Encoding"))
+		require.NoError(t, err)
+		report = SatelliteSyncRequest{}
+		require.NoError(t, common.Unmarshal(decoded, &report))
+		require.Equal(t, SatelliteSyncModeHeartbeat, report.Mode)
+		require.NotNil(t, report.Instance)
+		require.NotNil(t, report.Instance.SatelliteSync)
+		assert.Equal(t, "sync_failed", report.Instance.SatelliteSync.Traces.ErrorCode)
+	})
 	var traceEventID int64
 	for _, mode := range []string{SatelliteSyncModeLogs, SatelliteSyncModeTraces, SatelliteSyncModeKeyUsage} {
 		kind := "log"

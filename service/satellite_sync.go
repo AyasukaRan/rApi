@@ -660,6 +660,11 @@ func runTraceUploads(ctx context.Context) {
 	reserved := make(map[int64]struct{})
 	var workers sync.WaitGroup
 	defer workers.Wait()
+	// Stop the reporter before releasing the uploader lease. A retiring sender
+	// must not publish a late snapshot after its successor takes over.
+	if satelliteHeartbeatFollowsUploader() {
+		workers.Go(func() { runSatelliteSyncWorker(ctx, SatelliteSyncModeHeartbeat) })
+	}
 	pending, packing, bytesInFlight, turn := 0, 0, 0, 0
 	encoders := 1
 	var backoff traceUploadBackoff
@@ -780,11 +785,25 @@ func runTraceUploads(ctx context.Context) {
 	}
 }
 
+// All-in-one deployments share an outbox, but transfer counters are local to
+// the process holding the spool lease. A competing heartbeat would publish
+// zero throughput and fence out the older sender even if rollout is aborted.
+// Split deployments have their own heartbeat lane and aggregate worker reports.
+func satelliteHeartbeatFollowsUploader() bool {
+	return common.AppComponent == common.ComponentAll &&
+		common.GetEnvOrDefaultBool("SATELLITE_TRACE_INBOX_ENABLED", false) &&
+		strings.TrimSpace(os.Getenv("SATELLITE_TRACE_SPOOL_DIR")) != "" &&
+		!strings.EqualFold(strings.TrimSpace(os.Getenv("SATELLITE_TRACE_SPOOL_ENABLED")), "false")
+}
+
 func StartSatelliteSync(ctx context.Context) {
 	if !common.IsSatellite() {
 		return
 	}
 	for _, mode := range []string{SatelliteSyncModeConfig, SatelliteSyncModeLogs, SatelliteSyncModeTraces, SatelliteSyncModeHeartbeat, SatelliteSyncModeKeyUsage} {
+		if mode == SatelliteSyncModeHeartbeat && satelliteHeartbeatFollowsUploader() {
+			continue
+		}
 		if mode == SatelliteSyncModeTraces {
 			if !common.ComponentEnabled(common.ComponentTrace) {
 				continue
@@ -884,10 +903,28 @@ func runSatelliteCleanupWorker(ctx context.Context) {
 	}
 }
 
+func tryRunSatelliteTraceUploads(ctx context.Context) (bool, error) {
+	ran, err := model.TryRunSatelliteTraceUploader(func() { runTraceUploads(ctx) })
+	if err == nil || ctx.Err() != nil {
+		return ran, err
+	}
+	// Lock contention returns (false, nil). An actual filesystem error can
+	// leave the only process without an uploader, so keep reporting failure.
+	recordSatelliteSyncProgress(SatelliteSyncModeTraces, false, time.Now(), 0, err)
+	if satelliteHeartbeatFollowsUploader() {
+		reportCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if _, reportErr := syncSatelliteMode(reportCtx, SatelliteSyncModeHeartbeat, true, nil); reportErr != nil {
+			common.SysError("satellite heartbeat synchronization failed: " + reportErr.Error())
+		}
+	}
+	return ran, err
+}
+
 func runSatelliteSyncWorker(ctx context.Context, mode string) {
 	if mode == SatelliteSyncModeTraces && common.GetEnvOrDefaultBool("SATELLITE_TRACE_INBOX_ENABLED", false) {
 		for ctx.Err() == nil {
-			ran, err := model.TryRunSatelliteTraceUploader(func() { runTraceUploads(ctx) })
+			ran, err := tryRunSatelliteTraceUploads(ctx)
 			if ran || ctx.Err() != nil {
 				return
 			}
