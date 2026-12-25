@@ -790,6 +790,20 @@ func (s *BillingSession) finishDurableRequest(payload model.RequestSettlementPay
 	}
 	if err != nil {
 		if journalErr != nil && !s.terminalStaged {
+			// The journal shard may have become available while SQL was
+			// blocked. Retry only the frozen intent, never the model call or
+			// a fresh calculation. Do not disturb an existing file owner.
+			if journalOwner == nil && !errors.Is(err, model.ErrRequestSettlementConflict) {
+				owner, retryErr := model.PublishRequestSettlementIntent(s.terminalIntent)
+				if owner != nil {
+					_ = owner.Close()
+				}
+				if retryErr == nil {
+					common.SysError(common.LogText("Financial intent SQL handoff remains pending: %s", s.relayInfo.RequestId))
+					return err
+				}
+				journalErr = errors.Join(journalErr, retryErr)
+			}
 			common.SysError(common.LogText("Terminal financial intent is not confirmed durable; reservation retained; operator reconciliation required: %s", s.relayInfo.RequestId))
 		}
 		return errors.Join(err, journalErr)

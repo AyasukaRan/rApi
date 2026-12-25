@@ -501,7 +501,7 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			model.LOG_DB = logDB
 			require.NoError(t, initErr)
 			t.Cleanup(func() { model.DB, model.LOG_DB = oldDB, oldLogDB; common.SetDatabaseTypes(oldMainType, oldLogType) })
-			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.UserSubscription{}))
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.UserSubscription{}, &model.SystemTask{}))
 			require.NoError(t, logDB.AutoMigrate(&model.Log{}))
 			versionQuery := "select version()"
 			if dialect.name == common.DatabaseTypeSQLite {
@@ -3582,13 +3582,18 @@ func runObservedTerminalAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 
 	// Keep the committed financial payload available until its marker has
 	// been read from SQL; normal delivery otherwise clears that payload.
-	var holdCleanup, failStage atomic.Bool
+	var holdCleanup, failStage, restoreJournal atomic.Bool
 	const callback = "test:observed-terminal-owner"
 	require.NoError(t, db.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
 		if tx.Statement.Table != "request_settlements" {
 			return
 		}
 		if failStage.Load() {
+			// The first publication failed before acquiring a file. Restore
+			// the test journal while SQL still refuses the terminal intent.
+			if restoreJournal.Swap(false) {
+				tx.AddError(model.InitRequestSettlementJournal())
+			}
 			tx.AddError(errors.New("observed terminal SQL unavailable"))
 			return
 		}
@@ -3644,12 +3649,18 @@ func runObservedTerminalAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		{name: "audio_outer_mismatch", audio: true, quota: 25},
 		{name: "logging_disabled", observed: true, quota: 20},
 		{name: "journal_recovery_without_diagnostics", observed: true, quota: 20},
+		{name: "journal_recovers_during_sql_outage", observed: true, quota: 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			holdCleanup.Store(true)
 			failStage.Store(false)
 			common.LogConsumeEnabled = tc.name != "logging_disabled"
-			t.Cleanup(func() { holdCleanup.Store(false); failStage.Store(false); common.LogConsumeEnabled = true })
+			t.Cleanup(func() {
+				holdCleanup.Store(false)
+				failStage.Store(false)
+				restoreJournal.Store(false)
+				common.LogConsumeEnabled = true
+			})
 			intentDir := t.TempDir()
 			t.Setenv("REQUEST_SETTLEMENT_INTENT_DIR", intentDir)
 			require.NoError(t, model.InitRequestSettlementJournal())
@@ -3769,6 +3780,10 @@ func runObservedTerminalAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 				usage.PromptTokens, usage.TotalTokens, usage.PromptTokensDetails.TextTokens = 15, 25, 15
 			case "journal_recovery_without_diagnostics":
 				failStage.Store(true)
+			case "journal_recovers_during_sql_outage":
+				require.NoError(t, os.Rename(intentDir, filepath.Join(t.TempDir(), "offline")))
+				restoreJournal.Store(true)
+				failStage.Store(true)
 			}
 			ctx.Writer.WriteHeader(http.StatusOK)
 			_, err := ctx.Writer.WriteString("completed upstream response")
@@ -3783,7 +3798,7 @@ func runObservedTerminalAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			assert.Equal(t, http.StatusOK, recorder.Code)
 			assert.Equal(t, "completed upstream response", recorder.Body.String())
 			var journalHash string
-			if tc.name == "journal_recovery_without_diagnostics" {
+			if failStage.Load() {
 				var reserved model.RequestSettlement
 				require.NoError(t, db.First(&reserved, "request_id = ?", id).Error)
 				assert.Equal(t, "reserved", reserved.State)
