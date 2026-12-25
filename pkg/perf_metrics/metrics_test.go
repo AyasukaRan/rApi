@@ -321,7 +321,17 @@ func TestNativeDashboardMonitoringBatchIsolation(t *testing.T) {
 	for i := range 26 {
 		query.Queries = append(query.Queries, model.DashboardTarget{RefID: fmt.Sprintf("p%d", i), Metric: "monitor_requests_rate", Instant: i == 25})
 	}
-	t.Run("failed range batch preserves other ranges and instant", func(t *testing.T) {
+	type batchCase struct {
+		name                  string
+		seconds               int64
+		slots, parallel, size int
+	}
+	checkBatch := func(t *testing.T, tc batchCase) {
+		original := prometheusDashboardQueries.httpSlots
+		prometheusDashboardQueries.httpSlots = make(chan struct{}, tc.slots)
+		t.Cleanup(func() { prometheusDashboardQueries.httpSlots = original })
+		window := query
+		window.From = (end - tc.seconds) * 1000
 		started := make(chan struct{}, len(query.Queries))
 		release := make(chan struct{})
 		var released sync.Once
@@ -330,7 +340,7 @@ func TestNativeDashboardMonitoringBatchIsolation(t *testing.T) {
 		var excessiveConcurrency atomic.Bool
 		usePrometheusQueryFixture(t, func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
-			if active.Add(1) > 2 {
+			if active.Add(1) > int32(tc.parallel) {
 				excessiveConcurrency.Store(true)
 			}
 			defer active.Add(-1)
@@ -347,7 +357,7 @@ func TestNativeDashboardMonitoringBatchIsolation(t *testing.T) {
 			expression := r.Form.Get("query")
 			instant := r.URL.Path == "/api/v1/query"
 			if !instant {
-				assert.LessOrEqual(t, strings.Count(expression, `"dashboard_ref",`), 8)
+				assert.LessOrEqual(t, strings.Count(expression, `"dashboard_ref",`), tc.size)
 			}
 			if strings.Contains(expression, `"dashboard_ref","q8"`) {
 				w.WriteHeader(http.StatusServiceUnavailable)
@@ -365,7 +375,17 @@ func TestNativeDashboardMonitoringBatchIsolation(t *testing.T) {
 				if instant {
 					row["value"] = []any{end - 1, value}
 				} else {
-					row["values"] = [][]any{{end - 900, value}, {end - 5, value}}
+					start, err := strconv.ParseInt(r.Form.Get("start"), 10, 64)
+					if !assert.NoError(t, err) {
+						return
+					}
+					step, err := strconv.ParseInt(r.Form.Get("step"), 10, 64)
+					if !assert.NoError(t, err) || !assert.Positive(t, step) {
+						return
+					}
+					first := start + (window.From/1000-start+step-1)/step*step
+					last := start + (end-1-start)/step*step
+					row["values"] = [][]any{{first, value}, {last, value}}
 				}
 				rows = append(rows, row)
 			}
@@ -384,10 +404,10 @@ func TestNativeDashboardMonitoringBatchIsolation(t *testing.T) {
 		}
 		finished := make(chan outcome, 1)
 		go func() {
-			result, err := QueryDashboardCompleteData(t.Context(), query)
+			result, err := QueryDashboardCompleteData(t.Context(), window)
 			finished <- outcome{result, err}
 		}()
-		for range 2 {
+		for range tc.parallel {
 			select {
 			case <-started:
 			case <-time.After(2 * time.Second):
@@ -402,8 +422,8 @@ func TestNativeDashboardMonitoringBatchIsolation(t *testing.T) {
 			t.Fatal("monitoring reads did not finish")
 		}
 		require.NoError(t, observed.err)
-		assert.EqualValues(t, 5, calls.Load(), "four bounded range batches and one instant batch")
-		assert.False(t, excessiveConcurrency.Load(), "all monitoring batches share two read slots")
+		assert.EqualValues(t, 1+(25+tc.size-1)/tc.size, calls.Load(), "one instant batch plus bounded range batches")
+		assert.False(t, excessiveConcurrency.Load(), "panels share the monitoring read budget")
 		require.Len(t, observed.result.Series, 26)
 		coverage := map[string]model.DashboardCoverage{}
 		for _, item := range observed.result.Coverage {
@@ -413,7 +433,7 @@ func TestNativeDashboardMonitoringBatchIsolation(t *testing.T) {
 			index, err := strconv.Atoi(strings.TrimPrefix(series.RefID, "p"))
 			require.NoError(t, err)
 			require.NotEmpty(t, series.Points)
-			if index >= 8 && index < 16 {
+			if index >= 8 && index < 8+tc.size {
 				assert.Nil(t, series.Points[0].Value)
 				assert.Equal(t, "monitoring_source_unavailable", coverage[series.RefID].Reason)
 				continue
@@ -422,7 +442,16 @@ func TestNativeDashboardMonitoringBatchIsolation(t *testing.T) {
 			assert.Equal(t, float64(index+1), *series.Points[0].Value)
 			assert.Equal(t, "ok", coverage[series.RefID].Status)
 		}
-	})
+	}
+	for _, tc := range []batchCase{
+		{"short window", 900, 4, 2, 8},
+		{"full day on small host", 86400, 2, 2, 2},
+		{"full day on larger host", 86400, 4, 4, 2},
+	} {
+		t.Run("failed range batch preserves other ranges and instant/"+tc.name, func(t *testing.T) {
+			checkBatch(t, tc)
+		})
+	}
 	t.Run("cancellation does not start queued batches", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -674,7 +703,10 @@ func useDashboardHistoryFixture(t *testing.T, now time.Time) func(time.Duration)
 }
 
 func TestNativeDashboardHistorySnapshots(t *testing.T) {
-	t.Run("progressive snapshots preserve their time and leave current queries available", func(t *testing.T) {
+	checkProgress := func(t *testing.T, slots int) {
+		original := prometheusDashboardQueries.httpSlots
+		prometheusDashboardQueries.httpSlots = make(chan struct{}, slots)
+		t.Cleanup(func() { prometheusDashboardQueries.httpSlots = original })
 		now := time.Now().Add(-2 * time.Minute).Truncate(time.Minute).Add(20 * time.Second)
 		advance := useDashboardHistoryFixture(t, now)
 		initial, refresh := make(chan struct{}), make(chan struct{})
@@ -734,14 +766,16 @@ func TestNativeDashboardHistorySnapshots(t *testing.T) {
 				assert.Equal(t, "monitoring_history_preparing", coverage.Reason)
 			}
 		}
-		select {
-		case <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatal("history read did not start")
+		for range slots / 2 {
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("history read did not start")
+			}
 		}
 		again, err := QueryDashboardCompleteData(t.Context(), query)
 		require.NoError(t, err)
-		assert.EqualValues(t, 1, historicalCalls.Load(), "identical pending queries do not enqueue duplicate reads")
+		assert.EqualValues(t, slots/2, historicalCalls.Load(), "independent reads share the history budget without duplicate work")
 		for _, series := range again.Series {
 			if series.RefID == "current" {
 				require.NotNil(t, series.Points[0].Value)
@@ -786,7 +820,12 @@ func TestNativeDashboardHistorySnapshots(t *testing.T) {
 		_, err = QueryDashboardCompleteData(t.Context(), query)
 		require.NoError(t, err)
 		assert.EqualValues(t, 4, historicalCalls.Load(), "completion has a cooldown instead of immediately chasing another minute")
-	})
+	}
+	for _, slots := range []int{2, 4} {
+		t.Run(fmt.Sprintf("progressive snapshots preserve their time and leave current queries available/%d slots", slots), func(t *testing.T) {
+			checkProgress(t, slots)
+		})
+	}
 	for _, tc := range []struct {
 		name           string
 		rolling        bool

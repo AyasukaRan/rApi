@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -177,10 +178,12 @@ var prometheusDashboardQueries = struct {
 	client    *http.Client
 	now       func() time.Time
 }{
-	cache:     make(map[string]*GlobalLiveDashboard),
-	slots:     make(chan struct{}, 2),
-	longSlot:  make(chan struct{}, 1),
-	httpSlots: make(chan struct{}, 2),
+	cache:    make(map[string]*GlobalLiveDashboard),
+	slots:    make(chan struct{}, 2),
+	longSlot: make(chan struct{}, 1),
+	// Share a hard ceiling across all viewers, including historical jobs.
+	// Keep the two-slot budget on small gateways.
+	httpSlots: make(chan struct{}, min(4, max(2, runtime.GOMAXPROCS(0)/2))),
 	now:       time.Now,
 	client:    &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 }
@@ -544,7 +547,7 @@ var dashboardHistory = struct {
 	sync.Mutex
 	entries map[[32]byte]*dashboardHistoryEntry
 	queue   [][32]byte
-	running bool
+	running int
 	worker  sync.WaitGroup
 	bytes   int
 	now     func() time.Time
@@ -552,9 +555,8 @@ var dashboardHistory = struct {
 
 var errDashboardHistoryPreparing = errors.New("monitoring history is being prepared")
 
-// Historical reads keep their exact whole-window expressions. One on-demand
-// worker warms bounded snapshots while current-value reads retain the other
-// global HTTP slot. There is no historical work in the relay/request path.
+// Historical reads keep their exact whole-window expressions. At most half
+// the global HTTP slots may warm snapshots, leaving room for current data.
 func queryDashboardHistory(ctx context.Context, base, expression string, query model.DashboardQuery, step int64, peakBatches int) ([]prometheusQuerySeries, [3]int64, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, [3]int64{}, false, err
@@ -613,8 +615,8 @@ func queryDashboardHistory(ctx context.Context, base, expression string, query m
 	if refresh && !entry.pending {
 		entry.request, entry.pending = request, true
 		dashboardHistory.queue = append(dashboardHistory.queue, key)
-		if !dashboardHistory.running {
-			dashboardHistory.running = true
+		if dashboardHistory.running < cap(prometheusDashboardQueries.httpSlots)/2 {
+			dashboardHistory.running++
 			dashboardHistory.worker.Go(runDashboardHistory)
 		}
 	}
@@ -642,7 +644,7 @@ func runDashboardHistory() {
 	for {
 		dashboardHistory.Lock()
 		if len(dashboardHistory.queue) == 0 {
-			dashboardHistory.running = false
+			dashboardHistory.running--
 			dashboardHistory.Unlock()
 			return
 		}
@@ -657,8 +659,7 @@ func runDashboardHistory() {
 		}
 		request := entry.request
 		dashboardHistory.Unlock()
-		// Only the single history worker gets a longer query budget. It
-		// leaves the other HTTP slot free and never holds the page open.
+		// Only background workers get a longer query budget.
 		timeout := 6 * time.Second
 		if request.to-request.from > (7 * 24 * time.Hour).Milliseconds() {
 			timeout = 15 * time.Second

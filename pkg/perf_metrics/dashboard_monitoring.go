@@ -408,6 +408,14 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, p
 	rangeBatch := 0
 	fineBatches := 0
 	historical := seconds > 24*3600 && query.CalendarDayTimezone == ""
+	parallel, batchSize := 2, 8
+	if historical {
+		batchSize = 2
+	} else if seconds >= 4*3600 {
+		// Long histogram expressions can exceed the per-read timeout when
+		// grouped together. Divide the work without changing the sample grid.
+		parallel, batchSize = cap(prometheusDashboardQueries.httpSlots), 2
+	}
 	for i, target := range query.Queries {
 		if target.Hide {
 			continue
@@ -452,14 +460,6 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, p
 			batch = len(reads)
 			reads = append(reads, dashboardMonitoringRead{history: true})
 		} else if !target.Instant {
-			batchSize := 8
-			if history {
-				batchSize = 2
-			} else if seconds >= 8*3600 {
-				// Day-long histograms cost more than a short window even
-				// on the same display grid. Keep the two query slots bounded.
-				batchSize = 4
-			}
 			if rangeBatch == 0 || len(reads[rangeBatch].expressions) >= batchSize {
 				rangeBatch = len(reads)
 				reads = append(reads, dashboardMonitoringRead{history: history})
@@ -491,7 +491,7 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, p
 		defer cancel()
 	}
 	var workers sync.WaitGroup
-	for range min(2, len(jobs)) {
+	for range min(parallel, len(jobs)) {
 		workers.Go(func() {
 			for batch := range jobs {
 				if err := readCtx.Err(); err != nil {
