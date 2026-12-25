@@ -434,6 +434,17 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	got, err := model.GetRequestTraceLegContext(ctx, trace.TraceId, 1)
 	require.NoError(t, err)
 	assert.Equal(t, a+b+a, got.Body)
+	// A delayed import can place one of a manifest's chunks back in SQL.
+	// Verify it there and read the other (repeated) digest from the archive.
+	reimported := sources[1]
+	reimported.Data = sources[0].Data
+	require.NoError(t, db.Create(&reimported).Error)
+	_, err = model.GetRequestTraceLegContext(ctx, trace.TraceId, 1)
+	require.ErrorContains(t, err, "chunk integrity check failed")
+	require.NoError(t, db.Model(&reimported).Update("data", sources[1].Data).Error)
+	mixed, err := model.GetRequestTraceLegContext(ctx, trace.TraceId, 1)
+	require.NoError(t, err)
+	assert.Equal(t, a+b+a, mixed.Body)
 	// A repeated late leg is staged and verified without touching previous references.
 	late := model.RequestTrace{TraceId: trace.TraceId, Seq: 3, CreatedAt: day + 86400 - 1, Body: "late arrival"}
 	require.NoError(t, db.Create(&late).Error)

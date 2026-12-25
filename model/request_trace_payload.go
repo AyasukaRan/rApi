@@ -316,8 +316,8 @@ func materializeRequestTraceBody(ctx context.Context, trace *RequestTrace) error
 	}
 	for start := 0; start < len(digests); start += requestTraceChunkBatch {
 		batch := digests[start:min(start+requestTraceChunkBatch, len(digests))]
-		var stored []RequestTracePayloadChunk
-		if err := LOG_DB.WithContext(ctx).Where("owner = ? AND bucket = ? AND digest IN ?", manifest.Owner, manifest.Bucket, batch).Find(&stored).Error; err != nil {
+		stored, err := loadTracePayloadChunks(ctx, manifest.Owner, manifest.Bucket, batch)
+		if err != nil {
 			return err
 		}
 		for _, chunk := range stored {
@@ -388,4 +388,23 @@ func materializeRequestTraceBody(ctx context.Context, trace *RequestTrace) error
 	}
 	trace.Body = body.String()
 	return nil
+}
+
+// PostgreSQL can turn a digest IN list into a filter over the owner's entire
+// hour, especially just after archived chunks have been retired. Probe the
+// complete unique key per digest in one round trip. Missing chunks still go
+// through the normal archive and whole-body integrity checks.
+func loadTracePayloadChunks(ctx context.Context, owner string, bucket int64, digests []string) ([]RequestTracePayloadChunk, error) {
+	var stored []RequestTracePayloadChunk
+	db := LOG_DB.WithContext(ctx)
+	query := db.Model(&RequestTracePayloadChunk{}).Where("owner = ? AND bucket = ?", owner, bucket)
+	if len(digests) < 2 || !common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+		err := query.Where("digest IN ?", digests).Find(&stored).Error
+		return stored, err
+	}
+	keys := clause.Expr{SQL: "ARRAY[?]::text[]", Vars: []any{digests}, WithoutParentheses: true}
+	hit := query.Where("digest = wanted.chunk_digest").Limit(1)
+	err := LOG_DB.WithContext(ctx).Raw(`SELECT hit.* FROM unnest(?) AS wanted(chunk_digest)
+		CROSS JOIN LATERAL (?) AS hit`, keys, hit).Scan(&stored).Error
+	return stored, err
 }
