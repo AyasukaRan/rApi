@@ -981,6 +981,11 @@ func TestSatelliteAccountLedgerAdmission(t *testing.T) {
 		for range 3 {
 			require.ErrorIs(t, <-waiters, context.Canceled)
 		}
+		// The two holders could be delayed by a different deployment.
+		// Virtual time advances without sleeping or hitting the real DB.
+		fallback, err := enterSatelliteAccount(t.Context(), 7)
+		require.NoError(t, err)
+		fallback()
 		a()
 		next, err := enterSatelliteAccount(t.Context(), 7)
 		require.NoError(t, err)

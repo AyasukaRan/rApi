@@ -254,10 +254,7 @@ func applyDailyQuotaOperation(tx *gorm.DB, nodeID string, op DailyQuotaOperation
 		}
 	}
 	budget := UserDailyQuota{UserID: op.UserID, Day: day}
-	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&budget).Error; err != nil {
-		return err
-	}
-	if err := lockForUpdate(tx).Where("user_id = ? AND day = ?", op.UserID, day).First(&budget).Error; err != nil {
+	if err := lockLedgerAggregate(tx, &budget, "user_id = ? AND day = ?", op.UserID, day); err != nil {
 		return err
 	}
 	oldUsed := previous.Amount
@@ -321,10 +318,7 @@ func applyDailyQuotaOperation(tx *gorm.DB, nodeID string, op DailyQuotaOperation
 // backfill. A request is added to this aggregate exactly once during upgrades.
 func updateDailyQuotaNodeUsage(tx *gorm.DB, nodeID string, userID int, day, usedDelta, reservedDelta int64) error {
 	row := DailyQuotaNodeUsage{NodeID: nodeID, UserID: userID, Day: day}
-	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
-		return err
-	}
-	if err := lockForUpdate(tx).Where("node_id = ? AND user_id = ? AND day = ?", nodeID, userID, day).First(&row).Error; err != nil {
+	if err := lockLedgerAggregate(tx, &row, "node_id = ? AND user_id = ? AND day = ?", nodeID, userID, day); err != nil {
 		return err
 	}
 	if usedDelta > 0 && row.Used > common.MaxWalletQuota-usedDelta || usedDelta < 0 && row.Used < -common.MaxWalletQuota-usedDelta || reservedDelta > 0 && row.Reserved > common.MaxWalletQuota-reservedDelta || row.Reserved+reservedDelta < 0 {

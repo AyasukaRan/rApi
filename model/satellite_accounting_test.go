@@ -132,14 +132,23 @@ func TestSatelliteAccountingDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, uploaded, unchanged)
 			// Losing the journal write rolls the balance back in the same transaction.
 			const hook = "satellite_accounting_reject_journal"
-			require.NoError(t, satellite.Callback().Create().Before("gorm:create").Register(hook, func(tx *gorm.DB) {
+			unavailable := errors.New("journal unavailable")
+			rejectJournal := func(tx *gorm.DB) {
 				if strings.HasSuffix(tx.Statement.Table, "satellite_accounting_states") {
-					tx.AddError(errors.New("journal unavailable"))
+					tx.AddError(unavailable)
 				}
-			}))
-			assert.Error(t, DecreaseUserQuota(1, 7, false))
+			}
+			// A locked, existing aggregate on PostgreSQL skips initialization.
+			// Fail the update too so this always interrupts a real journal write.
+			require.NoError(t, satellite.Callback().Create().Before("gorm:create").Register(hook, rejectJournal))
+			require.NoError(t, satellite.Callback().Update().Before("gorm:update").Register(hook, rejectJournal))
+			assert.ErrorIs(t, DecreaseUserQuota(1, 7, false), unavailable)
 			assert.Equal(t, 940, getUserQuotaFromDB(t, 1))
 			require.NoError(t, satellite.Callback().Create().Remove(hook))
+			require.NoError(t, satellite.Callback().Update().Remove(hook))
+			unchanged, err = GetSatelliteAccountingDeltas(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, uploaded, unchanged)
 			// An in-flight local reservation after upload must survive the returned anchor.
 			require.NoError(t, DecreaseUserQuota(1, 30, false))
 			require.NoError(t, DecreaseTokenQuota(1, "satellite-test-key", 30))

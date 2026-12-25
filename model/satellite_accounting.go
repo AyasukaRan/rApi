@@ -194,12 +194,26 @@ func validateSatelliteDelta(d SatelliteAccountingDelta) error {
 	return nil
 }
 
+// These aggregates normally exist by the second request. PostgreSQL can
+// lock the row directly without a conflicting insert on every mutation.
+// Keep insert-first initialization for absent rows (including concurrent
+// creators), and for engines where a missing-row lock can lock a gap.
+func lockLedgerAggregate(tx *gorm.DB, row any, predicate string, args ...any) error {
+	if common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		found := lockForUpdate(tx).Where(predicate, args...).Limit(1).Find(row)
+		if found.Error != nil || found.RowsAffected != 0 {
+			return found.Error
+		}
+	}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(row).Error; err != nil {
+		return err
+	}
+	return lockForUpdate(tx).Where(predicate, args...).First(row).Error
+}
+
 func satelliteAccountingState(tx *gorm.DB, node, entity string, id int, generation int64) (*SatelliteAccountingState, error) {
 	state := SatelliteAccountingState{NodeID: node, Entity: entity, EntityID: id, Generation: generation}
-	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&state).Error; err != nil {
-		return nil, err
-	}
-	err := lockForUpdate(tx).Where("node_id = ? AND entity = ? AND entity_id = ? AND generation = ?", node, entity, id, generation).First(&state).Error
+	err := lockLedgerAggregate(tx, &state, "node_id = ? AND entity = ? AND entity_id = ? AND generation = ?", node, entity, id, generation)
 	return &state, err
 }
 

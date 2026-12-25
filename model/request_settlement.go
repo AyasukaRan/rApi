@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/shopspring/decimal"
@@ -121,8 +122,9 @@ var ErrRequestTokenInsufficient = errors.New("request token quota insufficient")
 var requestSettlementStoreReady atomic.Bool
 
 // Satellite requests for the same account already serialize at the user's
-// SQL row. Allow one transaction and one successor to use connections; the
-// rest wait here before BEGIN, leaving the pool usable by unrelated work.
+// SQL row. Give one transaction and one successor a brief head start before
+// opening more connections. A busy process must not monopolize the caller's
+// entire deadline while another writer owns the row during a rolling release.
 // These slots are never held during model inference or cache projection.
 type satelliteAccount struct {
 	slots *semaphore.Weighted
@@ -149,9 +151,19 @@ func enterSatelliteAccount(ctx context.Context, userID int) (func(), error) {
 		}
 		satelliteAccountsMu.Unlock()
 	}
-	if err := account.slots.Acquire(ctx, 1); err != nil {
-		release()
-		return nil, err
+	if !account.slots.TryAcquire(1) {
+		wait, cancel := context.WithTimeout(ctx, 3*time.Millisecond)
+		err := account.slots.Acquire(wait, 1)
+		cancel()
+		if err != nil {
+			release()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// Only the local scheduling hint expired. Fall back to the
+			// original transaction with all balance and ownership checks.
+			return func() {}, nil
+		}
 	}
 	return func() {
 		account.slots.Release(1)
@@ -219,12 +231,19 @@ func ReserveRequestSettlement(ctx context.Context, spec RequestReservation) (*Re
 		if created.Error != nil {
 			return created.Error
 		}
-		// A conditional write fences SQLite too; row locks alone are unavailable there.
-		if err := tx.Model(&RequestSettlement{}).Where("request_id = ?", spec.RequestID).Update("request_id", spec.RequestID).Error; err != nil {
-			return err
-		}
-		if err := tx.First(&row, "request_id = ?", spec.RequestID).Error; err != nil {
-			return err
+		if created.RowsAffected == 1 && common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+			// Our own INSERT already owns this new identity until commit.
+			// Conflicts, including a lost commit acknowledgement, always
+			// take the fenced read below and check the durable owner.
+			row = initial
+		} else {
+			// A conditional write fences SQLite too; row locks alone are unavailable there.
+			if err := tx.Model(&RequestSettlement{}).Where("request_id = ?", spec.RequestID).Update("request_id", spec.RequestID).Error; err != nil {
+				return err
+			}
+			if err := tx.First(&row, "request_id = ?", spec.RequestID).Error; err != nil {
+				return err
+			}
 		}
 		if row.UserID != spec.UserID || row.TokenID != spec.TokenID || row.Funding != spec.Funding || row.ModelName != spec.ModelName || row.StartedAt != spec.StartedAt || row.Realtime != spec.Realtime || row.RealtimeOwnerConfirmed != spec.RealtimeOwnerConfirmed {
 			return ErrRequestSettlementConflict
