@@ -137,21 +137,35 @@ func ProcessStreamResponse(streamResponse dto.ChatCompletionsStreamResponse, res
 	return nil
 }
 
-func processTokenData(info *relaycommon.RelayInfo, data string, responseTextBuilder *strings.Builder, toolCount *int) error {
+type streamObservation struct {
+	text      strings.Builder
+	toolCount int
+	names     []string
+	seen      map[string]struct{}
+}
+
+// The finish reason and tool names are also observed for converted streams.
+// For chat, use that same decoded delta to reconstruct text for interrupted
+// requests. Legacy text completions still use their separate wire type.
+func (o *streamObservation) process(info *relaycommon.RelayInfo, data string) error {
+	var chunk dto.ChatCompletionsStreamResponse
+	err := common.UnmarshalJsonStr(data, &chunk)
+	if err == nil {
+		o.observeChoices(info, chunk.Choices)
+	}
 	switch info.RelayMode {
 	case relayconstant.RelayModeChatCompletions:
-		var streamResponse dto.ChatCompletionsStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
+		if err != nil {
 			return err
 		}
-		info.ObserveResponseModel(streamResponse.Model)
-		return ProcessStreamResponse(streamResponse, responseTextBuilder, toolCount)
+		info.ObserveResponseModel(chunk.Model)
+		return ProcessStreamResponse(chunk, &o.text, &o.toolCount)
 	case relayconstant.RelayModeCompletions:
-		var streamResponse dto.CompletionsStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
+		var completion dto.CompletionsStreamResponse
+		if err := common.UnmarshalJsonStr(data, &completion); err != nil {
 			return err
 		}
-		processCompletionsStreamResponse(streamResponse, responseTextBuilder)
+		processCompletionsStreamResponse(completion, &o.text)
 	}
 	return nil
 }

@@ -262,8 +262,8 @@ func TestDeepSeekStreamCancellationUsage(t *testing.T) {
 
 func TestObserveStreamChoicesDedupesFunctionCallNames(t *testing.T) {
 	info := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
-	seen := make(map[string]struct{})
-	var names []string
+	info.RelayMode = relayconstant.RelayModeChatCompletions
+	var observed streamObservation
 
 	chunks := []string{
 		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"get_weather","arguments":""}}]}}]}`,
@@ -273,19 +273,21 @@ func TestObserveStreamChoicesDedupesFunctionCallNames(t *testing.T) {
 		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{}"}}]}}]}`,
 	}
 	for _, chunk := range chunks {
-		observeStreamChoices(info, chunk, seen, &names)
+		require.NoError(t, observed.process(info, chunk))
 	}
 
-	require.Len(t, names, 2)
-	assert.Equal(t, []string{"get_weather", "get_time"}, names)
+	assert.Equal(t, "get_weather{\"q\":\"x\"}get_time{}", observed.text.String())
+	assert.Equal(t, 1, observed.toolCount)
+	require.Len(t, observed.names, 2)
+	assert.Equal(t, []string{"get_weather", "get_time"}, observed.names)
 	assert.Empty(t, info.StreamStatus.ResponseOutcome(), "tool call deltas carry no finish reason")
 
-	observeStreamChoices(info, `{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`, seen, &names)
+	require.NoError(t, observed.process(info, `{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`))
 	assert.Equal(t, "completed", info.StreamStatus.ResponseOutcome())
 	assert.False(t, info.PerformanceBusinessRejection)
 
 	filtered := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
-	observeStreamChoices(filtered, `{"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}`, map[string]struct{}{}, &names)
+	require.NoError(t, observed.process(filtered, `{"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}`))
 	assert.True(t, filtered.PerformanceBusinessRejection)
 }
 

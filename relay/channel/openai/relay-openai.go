@@ -119,14 +119,11 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var createAt int64 = 0
 	var systemFingerprint string
 	var containStreamUsage bool
-	var responseTextBuilder strings.Builder
-	var toolCount int
+	var observed streamObservation
 	var usage = &dto.Usage{}
 	var lastStreamData string
 	var lastStreamDataSent bool
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
-	seenStreamToolCalls := make(map[string]struct{})
-	var streamFunctionCallNames []string
 	var upstreamFailure *types.NewAPIError
 	var vendorUsage *dto.Usage
 	var vendorUsageVerified, failureUsageVerified bool
@@ -173,8 +170,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 					}
 				}
 			}
-			observeStreamChoices(info, decodedData, seenStreamToolCalls, &streamFunctionCallNames)
-			if err := processTokenData(info, decodedData, &responseTextBuilder, &toolCount); err != nil {
+			if err := observed.process(info, decodedData); err != nil {
 				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
 				sr.Error(err)
 			}
@@ -254,7 +250,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	if info.ChannelType == constant.ChannelTypeDeepSeek && info.RelayFormat == types.RelayFormatOpenAI {
 		// A usage-only probe may have a real [DONE] but no choices.
 		if !containStreamUsage || info.StreamStatus.EndReason != relaycommon.StreamEndReasonDone {
-			interruption = deepSeekStreamInterruption(c, info, containStreamUsage || responseTextBuilder.Len() > 0 || toolCount > 0)
+			interruption = deepSeekStreamInterruption(c, info, containStreamUsage || observed.text.Len() > 0 || observed.toolCount > 0)
 		}
 		if interruption != nil && !types.IsSkipRetryError(interruption) {
 			return nil, interruption
@@ -271,24 +267,24 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		info.StreamStatus.MarkCancelled()
 	}
 	if !containStreamUsage {
-		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+		usage = service.ResponseText2Usage(c, observed.text.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		if info.ChannelType == constant.ChannelTypeDeepSeek && canceled {
 			// Without a terminal bill, charge only output already received;
 			// neither cache eligibility nor input processing can be confirmed.
 			usage.PromptTokens = 0
-			if count, err := tokenkit.CountDeepSeek(responseTextBuilder.String()); err == nil {
+			if count, err := tokenkit.CountDeepSeek(observed.text.String()); err == nil {
 				usage.CompletionTokens = count
 			}
 			usage.TotalTokens = usage.CompletionTokens
 			c.Set("usage_estimate_scope", "received_output")
 		} else {
-			usage.CompletionTokens += toolCount * 7
+			usage.CompletionTokens += observed.toolCount * 7
 		}
 	}
 
 	applyUsagePostProcessing(info, usage, common.StringToByteSlice(usageFrame))
 
-	for _, name := range streamFunctionCallNames {
+	for _, name := range observed.names {
 		info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
 	}
 
@@ -321,14 +317,8 @@ func deepSeekStreamInterruption(c *gin.Context, info *relaycommon.RelayInfo, bil
 	return err
 }
 
-// observeStreamChoices collects billable function call names and records the
-// finish reason facts used by health sampling from one parsed chunk.
-func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[string]struct{}, names *[]string) {
-	var streamResponse dto.ChatCompletionsStreamResponse
-	if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
-		return
-	}
-	for _, choice := range streamResponse.Choices {
+func (o *streamObservation) observeChoices(info *relaycommon.RelayInfo, choices []dto.ChatCompletionsStreamResponseChoice) {
+	for _, choice := range choices {
 		if choice.FinishReason != nil && *choice.FinishReason != "" {
 			if *choice.FinishReason == constant.FinishReasonContentFilter {
 				info.PerformanceBusinessRejection = true
@@ -340,6 +330,9 @@ func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[str
 			if name == "" {
 				continue
 			}
+			if o.seen == nil {
+				o.seen = make(map[string]struct{})
+			}
 			toolIdx := i
 			if tc.Index != nil {
 				toolIdx = *tc.Index
@@ -349,26 +342,26 @@ func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[str
 			callID := strings.TrimSpace(tc.ID)
 			if callID != "" {
 				idKey := fmt.Sprintf("id\x00%d\x00%s", choice.Index, callID)
-				if _, ok := seen[idKey]; ok {
+				if _, ok := o.seen[idKey]; ok {
 					continue
 				}
-				seen[idKey] = struct{}{}
-				seen[activeKey] = struct{}{}
-				if _, delayedID := seen[fallbackKey]; delayedID {
-					delete(seen, fallbackKey)
+				o.seen[idKey] = struct{}{}
+				o.seen[activeKey] = struct{}{}
+				if _, delayedID := o.seen[fallbackKey]; delayedID {
+					delete(o.seen, fallbackKey)
 					continue
 				}
 			} else {
-				if _, ok := seen[fallbackKey]; ok {
+				if _, ok := o.seen[fallbackKey]; ok {
 					continue
 				}
-				if _, ok := seen[activeKey]; ok {
+				if _, ok := o.seen[activeKey]; ok {
 					continue
 				}
-				seen[fallbackKey] = struct{}{}
-				seen[activeKey] = struct{}{}
+				o.seen[fallbackKey] = struct{}{}
+				o.seen[activeKey] = struct{}{}
 			}
-			*names = append(*names, name)
+			o.names = append(o.names, name)
 		}
 	}
 }

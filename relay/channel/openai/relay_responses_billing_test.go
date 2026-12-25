@@ -78,17 +78,21 @@ type responsesLifecycleWriter struct {
 	cancel            context.CancelFunc
 	cancelBeforeFlush bool
 	waitForCleanup    bool
-	failWrite         int
+	failAfter         *int
 	writeErr          error
 	flushErr          error
-	writes            int
 	needle            string
 }
 
 func (w *responsesLifecycleWriter) Write(p []byte) (int, error) {
-	w.writes++
-	if w.writes == w.failWrite {
-		return 0, w.writeErr
+	// Fail at a byte boundary, even when a frame is sent in one Write.
+	if w.failAfter != nil && w.Body.Len()+len(p) > *w.failAfter {
+		remaining := max(0, *w.failAfter-w.Body.Len())
+		if remaining == 0 {
+			return 0, w.writeErr
+		}
+		n, _ := w.ResponseRecorder.Write(p[:remaining])
+		return n, w.writeErr
 	}
 	n, err := w.ResponseRecorder.Write(p)
 	if w.cancelBeforeFlush && strings.Contains(w.Body.String(), w.needle) {
@@ -136,7 +140,7 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 		eof               bool
 		scannerError      bool
 		priorError        bool
-		failWrite         int
+		failAt            string
 		failFlush         bool
 		wantEnd           relaycommon.StreamEndReason
 		wantError         bool
@@ -148,9 +152,9 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 		{name: "midstream disconnect", event: "response.output_text.delta", cancel: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
 		{name: "midstream disconnect followed by cleanup EOF", event: "response.output_text.delta", cancel: true, closeEOF: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
 		{name: "cancellation before flush", event: "response.completed", responseStatus: "completed", cancel: true, cancelBeforeFlush: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
-		{name: "event write failure", event: "response.completed", responseStatus: "completed", failWrite: 1, wantEnd: relaycommon.StreamEndReasonHandlerStop, wantError: true},
-		{name: "data write failure", event: "response.completed", responseStatus: "completed", failWrite: 2, wantEnd: relaycommon.StreamEndReasonHandlerStop, wantError: true},
-		{name: "delimiter write failure", event: "response.completed", responseStatus: "completed", failWrite: 3, wantEnd: relaycommon.StreamEndReasonHandlerStop, wantError: true},
+		{name: "event write failure", event: "response.completed", responseStatus: "completed", failAt: "event", wantEnd: relaycommon.StreamEndReasonHandlerStop, wantError: true},
+		{name: "data write failure", event: "response.completed", responseStatus: "completed", failAt: "data", wantEnd: relaycommon.StreamEndReasonHandlerStop, wantError: true},
+		{name: "delimiter write failure", event: "response.completed", responseStatus: "completed", failAt: "delimiter", wantEnd: relaycommon.StreamEndReasonHandlerStop, wantError: true},
 		{name: "flush failure", event: "response.completed", responseStatus: "completed", failFlush: true, wantEnd: relaycommon.StreamEndReasonHandlerStop, wantError: true},
 		{name: "protocol error before completion", event: "response.completed", responseStatus: "completed", priorError: true, cancel: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
 		{name: "upstream read failure before handler returns", event: "response.completed", responseStatus: "completed", scannerError: true, wantEnd: relaycommon.StreamEndReasonScannerErr, wantError: true},
@@ -179,7 +183,15 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 			writer := &responsesLifecycleWriter{
 				ResponseRecorder: httptest.NewRecorder(), body: body, needle: payload + "\n\n",
 				cancelBeforeFlush: tc.cancelBeforeFlush, waitForCleanup: tc.cancel || tc.scannerError,
-				failWrite: tc.failWrite, writeErr: errors.New("downstream write failed"),
+				writeErr: errors.New("downstream write failed"),
+			}
+			header := "event: " + tc.event + "\n"
+			wire := header + "data: " + payload + "\n\n"
+			if tc.failAt != "" {
+				offsets := map[string]int{"event": 0, "data": len(header), "delimiter": len(wire) - 2}
+				limit, ok := offsets[tc.failAt]
+				require.True(t, ok)
+				writer.failAfter = &limit
 			}
 			if tc.cancel {
 				writer.cancel = cancel
@@ -217,10 +229,11 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 				require.Contains(t, info.ResponsesUsageInfo.BuiltInTools, dto.BuildInToolImageGeneration)
 				assert.Equal(t, 1, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolImageGeneration].CallCount)
 			}
-			if tc.failWrite == 0 {
+			if tc.failAt == "" {
 				assert.Contains(t, writer.Body.String(), payload+"\n\n")
 			} else {
 				assert.ErrorIs(t, info.StreamStatus.EndError, writer.writeErr)
+				assert.Equal(t, wire[:*writer.failAfter], writer.Body.String())
 			}
 			if tc.failFlush {
 				assert.ErrorIs(t, info.StreamStatus.EndError, writer.flushErr)
