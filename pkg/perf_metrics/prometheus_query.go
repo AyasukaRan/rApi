@@ -330,7 +330,7 @@ func prometheusDashboardExpression(seconds int64, modelFilter string, totalRows,
 	}
 	if totalRows {
 		expressions = append(expressions,
-			fmt.Sprintf(`label_replace((max by (node)(up{%s})),"stat","up","__name__",".*")`, monitoredTargets),
+			fmt.Sprintf(`label_replace((max by (node)%s),"stat","up","__name__",".*")`, dashboardCollectorUp(monitoredTargets)),
 			fmt.Sprintf(`label_replace((sum(new_api_requests_active{%s})),"stat","active","__name__",".*")`, monitoredTargets))
 	}
 	return strings.Join(expressions, " or ")
@@ -403,6 +403,125 @@ func queryPrometheusWithTimeout(ctx context.Context, base, expression string, st
 	return result.Data.Result, nil
 }
 
+// Normal range decoding owns these strings and raw samples. Include the
+// slice, map and allocator overhead as well as the actual wire bytes.
+func dashboardSeriesBytes(series []prometheusQuerySeries) int {
+	retained := 0
+	for _, row := range series {
+		retained += 256 + (len(row.Values)+1)*256
+		for name, value := range row.Metric {
+			retained += 128 + len(name) + len(value)
+		}
+		for _, raw := range row.Value {
+			retained += len(raw)
+		}
+		for _, point := range row.Values {
+			for _, raw := range point {
+				retained += len(raw)
+			}
+		}
+	}
+	return retained
+}
+
+type dashboardRangeKey struct {
+	base, expression  string
+	start, last, step int64
+	endOverride       int64
+}
+
+type dashboardRangeEntry struct {
+	series  []prometheusQuerySeries
+	expires time.Time
+	bytes   int
+}
+
+var dashboardRanges = struct {
+	sync.Mutex
+	entries map[dashboardRangeKey]dashboardRangeEntry
+	bytes   int
+	now     func() time.Time
+}{entries: make(map[dashboardRangeKey]dashboardRangeEntry), now: time.Now}
+
+// Only normal range reads can share immutable raw samples. Each caller still
+// applies its own exact clipping, point budget, labels and coverage.
+func queryDashboardRange(ctx context.Context, base, expression string, start, end, step int64) ([]prometheusQuerySeries, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if step <= 0 || end < start {
+		return nil, model.ErrDashboardInvalid
+	}
+	last := end - (end-start)%step
+	key := dashboardRangeKey{base: base, expression: expression, start: start, last: last, step: step}
+	if strings.Contains(expression, "@ end()") {
+		// The billing rate reads the exchange rate at the requested end,
+		// even when that second is between two range evaluation points.
+		key.endOverride = end
+	}
+	dashboardRanges.Lock()
+	now := dashboardRanges.now()
+	entry, ok := dashboardRanges.entries[key]
+	dashboardRanges.Unlock()
+	if now.Sub(time.Unix(last, 0)) < 10*time.Second {
+		// Let two scrape periods settle before retaining the newest point.
+		return queryPrometheus(ctx, base, expression, start, end, step, 0)
+	}
+	if ok && now.Before(entry.expires) {
+		return entry.series, nil
+	}
+	series, err := queryPrometheus(ctx, base, expression, start, end, step, 0)
+	if err != nil || ctx.Err() != nil || len(series) == 0 || len(series) > 2048 {
+		return series, err
+	}
+	const maxBytes = 16 << 20
+	retained := dashboardSeriesBytes(series) + len(base) + len(expression) + 128
+	if retained > maxBytes {
+		return series, nil
+	}
+	hasSamples := false
+	for _, row := range series {
+		if row.Metric["dashboard_ref"] == "" || row.Metric["cache_hit_coverage"] != "" {
+			continue
+		}
+		for _, pair := range row.Values {
+			if ts, _, valid := prometheusSample(pair, true); valid && ts >= start && ts <= last && (ts-start)%step == 0 {
+				hasSamples = true
+				break
+			}
+		}
+		if hasSamples {
+			break
+		}
+	}
+	if !hasSamples || ctx.Err() != nil {
+		return series, nil
+	}
+	dashboardRanges.Lock()
+	defer dashboardRanges.Unlock()
+	now = dashboardRanges.now()
+	for k, v := range dashboardRanges.entries {
+		if !now.Before(v.expires) || k == key {
+			delete(dashboardRanges.entries, k)
+			dashboardRanges.bytes -= v.bytes
+		}
+	}
+	for len(dashboardRanges.entries) >= 32 || dashboardRanges.bytes+retained > maxBytes {
+		var oldest dashboardRangeKey
+		var expires time.Time
+		for k, v := range dashboardRanges.entries {
+			if expires.IsZero() || v.expires.Before(expires) {
+				oldest, expires = k, v.expires
+			}
+		}
+		dashboardRanges.bytes -= dashboardRanges.entries[oldest].bytes
+		delete(dashboardRanges.entries, oldest)
+	}
+	dashboardRanges.entries[key] = dashboardRangeEntry{series: series, bytes: retained, expires: now.Add(20 * time.Second)}
+	dashboardRanges.bytes += retained
+	return series, nil
+}
+
 type dashboardHistoryRequest struct {
 	base, expression string
 	from, to, step   int64
@@ -434,9 +553,9 @@ var errDashboardHistoryPreparing = errors.New("monitoring history is being prepa
 // Historical reads keep their exact whole-window expressions. One on-demand
 // worker warms bounded snapshots while current-value reads retain the other
 // global HTTP slot. There is no historical work in the relay/request path.
-func queryDashboardHistory(ctx context.Context, base, expression string, query model.DashboardQuery, step int64) ([]prometheusQuerySeries, [3]int64, error) {
+func queryDashboardHistory(ctx context.Context, base, expression string, query model.DashboardQuery, step int64) ([]prometheusQuerySeries, [3]int64, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, [3]int64{}, err
+		return nil, [3]int64{}, false, err
 	}
 	dashboardHistory.Lock()
 	defer dashboardHistory.Unlock()
@@ -461,7 +580,7 @@ func queryDashboardHistory(ctx context.Context, base, expression string, query m
 				}
 			}
 			if oldestEntry == nil {
-				return nil, [3]int64{}, model.ErrDashboardQueryLimit
+				return nil, [3]int64{}, false, model.ErrDashboardQueryLimit
 			}
 			dashboardHistory.bytes -= oldestEntry.bytes
 			delete(dashboardHistory.entries, oldest)
@@ -487,13 +606,19 @@ func queryDashboardHistory(ctx context.Context, base, expression string, query m
 			dashboardHistory.worker.Go(runDashboardHistory)
 		}
 	}
-	if entry.snapshot[2] > 0 && entry.err == nil && query.To >= entry.snapshot[1] && (!request.rolling || query.To-entry.snapshot[1] <= 120000) {
-		return entry.series, entry.snapshot, nil
+	// Keep the last successful snapshot through a transient refresh failure.
+	// The original time, never a failed attempt's checked time, limits reuse.
+	withinWindow := now.UnixMilli()-entry.snapshot[2] <= (11 * time.Minute).Milliseconds()
+	if request.rolling {
+		withinWindow = query.To-entry.snapshot[1] <= (2 * time.Minute).Milliseconds()
+	}
+	if entry.snapshot[2] > 0 && query.To >= entry.snapshot[1] && withinWindow && (entry.err == nil || len(entry.series) > 0) {
+		return entry.series, entry.snapshot, entry.err != nil, nil
 	}
 	if entry.pending || entry.err == nil {
-		return nil, [3]int64{}, errDashboardHistoryPreparing
+		return nil, [3]int64{}, false, errDashboardHistoryPreparing
 	}
-	return nil, [3]int64{}, entry.err
+	return nil, [3]int64{}, false, entry.err
 }
 
 func runDashboardHistory() {
@@ -526,30 +651,13 @@ func runDashboardHistory() {
 		cancel()
 		retained := 0
 		if err == nil {
-			for _, row := range series {
-				// Conservatively include slice/map/allocator overhead, not only
-				// wire bytes. Ordinary decoding owns its strings and raw values.
-				retained += 256 + (len(row.Values)+1)*256
-				for name, value := range row.Metric {
-					retained += 128 + len(name) + len(value)
-				}
-				for _, raw := range row.Value {
-					retained += len(raw)
-				}
-				for _, point := range row.Values {
-					for _, raw := range point {
-						retained += len(raw)
-					}
-				}
-			}
+			retained = dashboardSeriesBytes(series)
 			if retained > 4<<20 || len(series) > 2048 {
 				err = model.ErrDashboardQueryLimit
 			}
 		}
 		dashboardHistory.Lock()
-		dashboardHistory.bytes -= entry.bytes
-		entry.bytes = 0
-		for err == nil && dashboardHistory.bytes+retained > 16<<20 {
+		for err == nil && dashboardHistory.bytes-entry.bytes+retained > 16<<20 {
 			var oldest [32]byte
 			var oldestEntry *dashboardHistoryEntry
 			for candidate, value := range dashboardHistory.entries {
@@ -565,8 +673,8 @@ func runDashboardHistory() {
 			delete(dashboardHistory.entries, oldest)
 		}
 		entry.checked, entry.pending, entry.err = dashboardHistory.now(), false, err
-		entry.series, entry.snapshot = nil, [3]int64{}
 		if err == nil {
+			dashboardHistory.bytes -= entry.bytes
 			entry.series, entry.bytes = series, retained
 			entry.snapshot = [3]int64{request.from, request.to, entry.checked.UnixMilli()}
 			dashboardHistory.bytes += retained

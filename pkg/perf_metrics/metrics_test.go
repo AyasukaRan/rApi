@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -524,6 +525,133 @@ func TestNativeDashboardMonitoringScopesAndMissingData(t *testing.T) {
 	})
 }
 
+func TestDashboardMonitoringRangeReuse(t *testing.T) {
+	now := time.Now().Add(-time.Hour).Truncate(time.Minute).Add(30 * time.Second)
+	dashboardRanges.Lock()
+	oldEntries, oldBytes, oldClock := dashboardRanges.entries, dashboardRanges.bytes, dashboardRanges.now
+	dashboardRanges.entries, dashboardRanges.bytes = make(map[dashboardRangeKey]dashboardRangeEntry), 0
+	dashboardRanges.now = func() time.Time { return now }
+	dashboardRanges.Unlock()
+	t.Cleanup(func() {
+		dashboardRanges.Lock()
+		dashboardRanges.entries, dashboardRanges.bytes, dashboardRanges.now = oldEntries, oldBytes, oldClock
+		dashboardRanges.Unlock()
+	})
+	var ranges, instant, fine atomic.Int32
+	server := usePrometheusQueryFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if !assert.NoError(t, r.ParseForm()) {
+			return
+		}
+		expr := r.Form.Get("query")
+		if r.URL.Path == "/api/v1/query" {
+			if strings.Contains(expr, ":5s]") {
+				fine.Add(1)
+				_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"matrix","result":[]}}`)
+			} else {
+				instant.Add(1)
+				_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+			}
+			return
+		}
+		n := ranges.Add(1)
+		switch expr {
+		case "failure":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		case "empty":
+			_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"matrix","result":[]}}`)
+			return
+		}
+		last, _ := strconv.ParseInt(r.Form.Get("end"), 10, 64)
+		start, _ := strconv.ParseInt(r.Form.Get("start"), 10, 64)
+		step, _ := strconv.ParseInt(r.Form.Get("step"), 10, 64)
+		last -= (last - start) % step
+		value := strconv.Itoa(int(n))
+		if expr == "missing" {
+			value = "NaN"
+		}
+		_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"dashboard_ref":"q0"},"values":[[%d,"%s"]]}]}}`, last, value)
+	})
+	query := model.DashboardQuery{From: now.Add(-4 * time.Hour).UnixMilli(), To: now.UnixMilli(), IntervalMS: 60000, Queries: []model.DashboardTarget{
+		{RefID: "rate", Metric: "monitor_requests_rate"}, {RefID: "fine", Metric: "monitor_active_requests"}, {RefID: "instant", Metric: "monitor_active_requests", Instant: true},
+	}}
+	first, err := QueryDashboardCompleteData(t.Context(), query)
+	require.NoError(t, err)
+	require.NotEmpty(t, first.Series)
+	query.From += 5000
+	query.To += 5000
+	query.Queries[0].RefID = "new_rate"
+	reused, err := QueryDashboardCompleteData(t.Context(), query)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, ranges.Load(), "one settled range grid serves two rolling windows")
+	assert.EqualValues(t, 2, instant.Load(), "instant cards must be live")
+	assert.EqualValues(t, 2, fine.Load(), "five-second peaks must be live")
+	require.NotEmpty(t, reused.Series)
+	assert.Equal(t, "new_rate", reused.Series[0].RefID)
+	assert.Equal(t, first.Series[0].Points, reused.Series[0].Points)
+	query.From++
+	for range 2 {
+		_, err = QueryDashboardCompleteData(t.Context(), query)
+		require.NoError(t, err)
+	}
+	assert.EqualValues(t, 3, ranges.Load(), "shorter windows bypass reuse")
+
+	start := now.Add(-6 * time.Hour).Truncate(time.Minute).Unix()
+	end := now.Truncate(time.Minute).Unix() + 5
+	read := func(base, expr string, from, to, step int64) {
+		t.Helper()
+		_, err := queryDashboardRange(t.Context(), base, expr, from, to, step)
+		if expr == "failure" {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+		}
+	}
+	read(server.URL, "by-node", start, end, 60)
+	read(server.URL, "by-node", start, end+2, 60)
+	assert.EqualValues(t, 4, ranges.Load())
+	read(server.URL, "by-model", start, end, 60)
+	read(server.URL+"/other", "by-node", start, end, 60)
+	read(server.URL, "by-node", start+60, end, 60)
+	read(server.URL, "by-node", start, end-60, 60)
+	read(server.URL, "by-node", start, end, 30)
+	read(server.URL, "billing @ end()", start, end, 60)
+	read(server.URL, "billing @ end()", start, end+2, 60)
+	assert.EqualValues(t, 11, ranges.Load(), "endpoint, expression, boundaries, step and explicit end are isolated")
+	for range 2 {
+		read(server.URL, "failure", start, end, 60)
+		read(server.URL, "empty", start, end, 60)
+		read(server.URL, "missing", start, end, 60)
+		read(server.URL, "fresh", start, now.Unix(), 5)
+	}
+	assert.EqualValues(t, 19, ranges.Load(), "errors, empty data and fresh evaluations are not memoized")
+	now = now.Add(20 * time.Second)
+	read(server.URL, "by-node", start, end, 60)
+	assert.EqualValues(t, 20, ranges.Load(), "the grid expires even when its end is unchanged")
+	// Simulate one full retained entry without allocating a large response.
+	dashboardRanges.Lock()
+	for key, entry := range dashboardRanges.entries {
+		entry.bytes = 16 << 20
+		dashboardRanges.entries[key] = entry
+		dashboardRanges.bytes = entry.bytes
+	}
+	dashboardRanges.Unlock()
+	read(server.URL, "different", start, end, 60)
+	read(server.URL, "by-node", start, end, 60)
+	assert.EqualValues(t, 22, ranges.Load(), "a full cache evicts its old grid before keeping a new one")
+	// Fill a complete generation under distinct filters. A new window must
+	// displace the oldest one while the latest window remains available.
+	for i := range 32 {
+		now = now.Add(time.Millisecond)
+		read(server.URL, fmt.Sprintf("model-%d", i), start, end, 60)
+	}
+	calls := ranges.Load()
+	read(server.URL, "model-31", start, end, 60)
+	assert.Equal(t, calls, ranges.Load())
+	read(server.URL, "by-node", start, end, 60)
+	assert.Equal(t, calls+1, ranges.Load())
+}
+
 func useDashboardHistoryFixture(t *testing.T, now time.Time) func(time.Duration) {
 	t.Helper()
 	dashboardHistory.worker.Wait()
@@ -659,6 +787,66 @@ func TestNativeDashboardHistorySnapshots(t *testing.T) {
 		require.NoError(t, err)
 		assert.EqualValues(t, 4, historicalCalls.Load(), "completion has a cooldown instead of immediately chasing another minute")
 	})
+	for _, tc := range []struct {
+		name           string
+		rolling        bool
+		refresh, limit time.Duration
+	}{
+		{"rolling", true, time.Minute, 2 * time.Minute},
+		{"fixed", false, 10 * time.Minute, 11 * time.Minute},
+	} {
+		t.Run(tc.name+" failed refresh preserves qualified snapshot", func(t *testing.T) {
+			now := time.Now().Add(-time.Hour).Truncate(time.Minute)
+			advance := useDashboardHistoryFixture(t, now)
+			var fail atomic.Bool
+			usePrometheusQueryFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if fail.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"dashboard_ref":"q0"},"value":[1,"7.25"]}]}}`)
+			})
+			query := model.DashboardQuery{From: now.Add(-7 * 24 * time.Hour).UnixMilli(), To: now.UnixMilli(), IntervalMS: 5000, Rolling: &tc.rolling,
+				Queries: []model.DashboardTarget{{RefID: "p95", Metric: "monitor_latency_p95_ms", Instant: true}}}
+			read := func(delta time.Duration) *model.DashboardQueryResult {
+				t.Helper()
+				advance(delta)
+				if tc.rolling {
+					query.From += delta.Milliseconds()
+					query.To += delta.Milliseconds()
+				}
+				result, err := QueryDashboardCompleteData(t.Context(), query)
+				dashboardHistory.worker.Wait()
+				require.NoError(t, err)
+				require.Len(t, result.Coverage, 1)
+				require.Len(t, result.Series, 1)
+				require.Len(t, result.Series[0].Points, 1)
+				return result
+			}
+			assert.Equal(t, "monitoring_history_preparing", read(0).Coverage[0].Reason)
+			initial := read(0)
+			require.Equal(t, "ok", initial.Coverage[0].Status)
+			fail.Store(true)
+			read(tc.refresh)
+			for _, delta := range []time.Duration{0, tc.limit - tc.refresh} {
+				stale := read(delta)
+				assert.Equal(t, "partial", stale.Coverage[0].Status)
+				assert.Equal(t, "monitoring_history_snapshot", stale.Coverage[0].Reason)
+				assert.Equal(t, initial.Coverage[0].SnapshotFrom, stale.Coverage[0].SnapshotFrom)
+				assert.Equal(t, initial.Coverage[0].SnapshotTo, stale.Coverage[0].SnapshotTo)
+				assert.Equal(t, initial.Coverage[0].SnapshotComputedAt, stale.Coverage[0].SnapshotComputedAt)
+				assert.Equal(t, initial.Series, stale.Series, "failed retries cannot move measurements to the new end")
+			}
+			expired := read(time.Millisecond)
+			assert.Equal(t, "monitoring_source_unavailable", expired.Coverage[0].Reason)
+			assert.Nil(t, expired.Series[0].Points[0].Value)
+			fail.Store(false)
+			read(16 * time.Second)
+			recovered := read(0)
+			assert.Equal(t, "ok", recovered.Coverage[0].Status)
+			assert.Greater(t, recovered.Coverage[0].SnapshotComputedAt, initial.Coverage[0].SnapshotComputedAt)
+		})
+	}
 	t.Run("fixed windows retries cancellation and byte-pressure eviction", func(t *testing.T) {
 		now := time.Now().Truncate(time.Second)
 		advance := useDashboardHistoryFixture(t, now)
@@ -675,31 +863,32 @@ func TestNativeDashboardHistorySnapshots(t *testing.T) {
 			_, _ = io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"0"]}]}}`)
 		})
 		query := model.DashboardQuery{From: now.Add(-7*24*time.Hour - 20*time.Second).UnixMilli(), To: now.Add(-20 * time.Second).UnixMilli()}
-		_, _, err := queryDashboardHistory(t.Context(), server.URL, "success", query, 0)
+		_, _, _, err := queryDashboardHistory(t.Context(), server.URL, "success", query, 0)
 		require.ErrorIs(t, err, errDashboardHistoryPreparing)
 		dashboardHistory.worker.Wait()
-		series, snapshot, err := queryDashboardHistory(t.Context(), server.URL, "success", query, 0)
+		series, snapshot, stale, err := queryDashboardHistory(t.Context(), server.URL, "success", query, 0)
 		require.NoError(t, err)
+		assert.False(t, stale)
 		require.Len(t, series, 1)
 		assert.Equal(t, [3]int64{query.From, query.To, now.UnixMilli()}, snapshot)
 		assert.EqualValues(t, 1, calls.Load())
 		advance(time.Minute)
-		_, laterSnapshot, err := queryDashboardHistory(t.Context(), server.URL, "success", query, 0)
+		_, laterSnapshot, _, err := queryDashboardHistory(t.Context(), server.URL, "success", query, 0)
 		require.NoError(t, err)
 		assert.Equal(t, snapshot, laterSnapshot, "an absolute end close to now stays exact across minute boundaries")
 		assert.EqualValues(t, 1, calls.Load())
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
-		_, _, err = queryDashboardHistory(canceled, server.URL, "never_started", query, 0)
+		_, _, _, err = queryDashboardHistory(canceled, server.URL, "never_started", query, 0)
 		require.ErrorIs(t, err, context.Canceled)
-		_, _, err = queryDashboardHistory(t.Context(), server.URL, "failure", query, 0)
+		_, _, _, err = queryDashboardHistory(t.Context(), server.URL, "failure", query, 0)
 		require.ErrorIs(t, err, errDashboardHistoryPreparing)
 		dashboardHistory.worker.Wait()
-		_, _, err = queryDashboardHistory(t.Context(), server.URL, "failure", query, 0)
+		_, _, _, err = queryDashboardHistory(t.Context(), server.URL, "failure", query, 0)
 		require.ErrorIs(t, err, ErrGlobalMonitoringUnavailable)
 		assert.EqualValues(t, 2, calls.Load(), "failure cooldown prevents repeated network work")
 		advance(16 * time.Second)
-		_, _, _ = queryDashboardHistory(t.Context(), server.URL, "failure", query, 0)
+		_, _, _, _ = queryDashboardHistory(t.Context(), server.URL, "failure", query, 0)
 		dashboardHistory.worker.Wait()
 		assert.EqualValues(t, 3, calls.Load())
 		// Model a full retained cache without allocating megabytes of fixtures.
@@ -711,9 +900,9 @@ func TestNativeDashboardHistorySnapshots(t *testing.T) {
 			}
 		}
 		dashboardHistory.Unlock()
-		_, _, _ = queryDashboardHistory(t.Context(), server.URL, "new_scope", query, 0)
+		_, _, _, _ = queryDashboardHistory(t.Context(), server.URL, "new_scope", query, 0)
 		dashboardHistory.worker.Wait()
-		_, _, err = queryDashboardHistory(t.Context(), server.URL, "new_scope", query, 0)
+		_, _, _, err = queryDashboardHistory(t.Context(), server.URL, "new_scope", query, 0)
 		require.NoError(t, err, "byte pressure evicts old ready entries before the item-count cap")
 	})
 }
@@ -734,6 +923,8 @@ func TestNativeDashboardContainerResources(t *testing.T) {
 		assert.Contains(t, expression, `node=~"home|us2"`)
 		assert.Contains(t, expression, "new_api_container_cpu_ready")
 		assert.Contains(t, expression, "new_api_container_collection_timestamp_seconds")
+		assert.Contains(t, expression, "last_over_time(new_api_local_scrape_up{", "satellites report the scrape result from their own collectors")
+		assert.Contains(t, expression, "or on(node) up{", "direct-only nodes remain visible without overriding a failed local scrape")
 		assert.Contains(t, expression, " == 2)", "All uses configured node count even if a collector disappears")
 		assert.NotContains(t, expression, "rate(", "CPU gauge already represents real cgroup sample deltas")
 		assert.NotContains(t, expression, "process_resident_memory_bytes")
@@ -771,6 +962,7 @@ func TestNativeDashboardContainerResources(t *testing.T) {
 func TestNativeDashboardMonitoringDenseModelBudget(t *testing.T) {
 	end := time.Now().Add(-time.Minute).Unix() / 5 * 5
 	start := end - 900
+	var allFragmented atomic.Bool
 	usePrometheusQueryFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		values := [][]any{}
 		for ts := start; ts < end; ts += 5 {
@@ -788,16 +980,29 @@ func TestNativeDashboardMonitoringDenseModelBudget(t *testing.T) {
 		for i := range 200 {
 			rows = append(rows, map[string]any{"metric": map[string]string{"dashboard_ref": "q0", "model": fmt.Sprintf("model-%d", i)}, "values": values})
 		}
+		// Alternating samples and gaps cannot fit this row's equal share.
+		// The other models have long, flat segments that leave room for it.
+		fragmented := slices.Clone(values[:4])
+		for i := 5; i < len(values); i += 2 {
+			fragmented = append(fragmented, values[i])
+		}
+		rows[0]["values"] = fragmented
+		if allFragmented.Load() {
+			for _, row := range rows {
+				row["values"] = fragmented
+			}
+		}
 		rows = append(rows, map[string]any{"metric": map[string]string{"dashboard_ref": "q1", "node": "home", "slot": "main"}, "values": [][]any{{start, "1"}, {start + 5, "0"}, {start + 10, "NaN"}, {start + 15, "1"}}})
 		body, err := common.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": rows}})
 		if assert.NoError(t, err) {
 			_, _ = w.Write(body)
 		}
 	})
-	result, err := QueryDashboardCompleteData(t.Context(), model.DashboardQuery{From: start * 1000, To: end * 1000, IntervalMS: 5000, Queries: []model.DashboardTarget{
+	query := model.DashboardQuery{From: start * 1000, To: end * 1000, IntervalMS: 5000, Queries: []model.DashboardTarget{
 		{RefID: "A", Metric: "monitor_requests_rate", GroupBy: "model"},
 		{RefID: "up", Metric: "monitor_collector_up", GroupBy: "node"},
-	}})
+	}}
+	result, err := QueryDashboardCompleteData(t.Context(), query)
 	require.NoError(t, err)
 	require.Len(t, result.Series, 201, "budgeting retains every model and collector")
 	points := 0
@@ -823,9 +1028,95 @@ func TestNativeDashboardMonitoringDenseModelBudget(t *testing.T) {
 		assert.True(t, peak, "an off-stride peak retains its measured timestamp and value")
 		assert.True(t, trough, "an off-stride zero remains a real valley")
 		assert.True(t, gap, "missing measurements still break the line between extrema")
+		if series.Labels["model"] == "model-0" {
+			require.Len(t, series.Points, 180)
+			assert.Nil(t, series.Points[4].Value)
+			assert.NotNil(t, series.Points[5].Value)
+		}
 	}
 	assert.LessOrEqual(t, points, 35000)
 	assert.Greater(t, result.Coverage[0].EffectiveIntervalMS, int64(5000))
+
+	allFragmented.Store(true)
+	partial, err := QueryDashboardCompleteData(t.Context(), query)
+	require.NoError(t, err)
+	require.Len(t, partial.Coverage, 2)
+	assert.Equal(t, "partial", partial.Coverage[0].Status)
+	assert.Equal(t, "monitoring_partial_range", partial.Coverage[0].Reason)
+	assert.NotEqual(t, "unavailable", partial.Coverage[1].Status)
+	points, models := 0, 0
+	for _, series := range partial.Series {
+		points += len(series.Points)
+		if series.RefID == "A" {
+			models++
+			require.Len(t, series.Points, 180)
+			assert.Nil(t, series.Points[4].Value)
+		}
+	}
+	assert.Positive(t, models)
+	assert.Less(t, models, 200)
+	assert.LessOrEqual(t, points, 35000)
+}
+
+func TestDashboardFinalMonitoringPreservesCompletedBatches(t *testing.T) {
+	// Four 9,000-point grids must be fitted on the final render, even when
+	// each progressive batch on its own could be displayed in full.
+	query := model.DashboardQuery{From: 1_000_000, To: 46_000_000, IntervalMS: 5_000}
+	pending := map[string]dashboardMonitoringTarget{}
+	for i, ref := range []string{"rate", "latency", "late", "empty"} {
+		key := fmt.Sprintf("q%d", i)
+		target := model.DashboardTarget{RefID: ref, GroupBy: "node", Metric: "monitor_requests_rate"}
+		if ref == "latency" {
+			target.Metric = "monitor_latency_mean_ms"
+		}
+		pending[key] = dashboardMonitoringTarget{
+			target: target, batch: i + 1,
+			coverage: model.DashboardCoverage{RefID: ref, Metric: target.Metric, Source: "prometheus", Status: "ok", Reason: "prometheus_sampled"},
+		}
+	}
+	values := [][]common.RawMessage{
+		{[]byte("1000"), []byte(`"1"`)},
+		{[]byte("1005"), []byte(`"999"`)},
+		{[]byte("1010"), []byte(`"NaN"`)},
+		{[]byte("1015"), []byte(`"0"`)},
+		{[]byte("45995"), []byte(`"2"`)},
+	}
+	reads := []dashboardMonitoringRead{
+		{instant: true},
+		{series: []prometheusQuerySeries{
+			{Metric: map[string]string{"dashboard_ref": "q0", "node": "home"}, Values: values},
+			{Metric: map[string]string{"dashboard_ref": "q0", "node": "peer"}, Values: values},
+		}},
+		{series: []prometheusQuerySeries{
+			{Metric: map[string]string{"dashboard_ref": "q1", "node": "home"}, Values: values},
+			{Metric: map[string]string{"dashboard_ref": "q1", "node": "peer"}, Values: values},
+		}},
+		{err: context.DeadlineExceeded},
+		{series: []prometheusQuerySeries{{Metric: map[string]string{"dashboard_ref": "q3"}, Values: values[2:3]}}},
+	}
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	result := renderDashboardMonitoring(expired, query, 5, pending, reads)
+	require.Len(t, result.Coverage, 4)
+	assert.Equal(t, "prometheus_sampled", result.Coverage[0].Reason)
+	assert.Equal(t, "prometheus_sampled", result.Coverage[1].Reason)
+	assert.Equal(t, "monitoring_source_unavailable", result.Coverage[2].Reason)
+	assert.Equal(t, "monitoring_no_samples", result.Coverage[3].Reason)
+	require.Len(t, result.Series, 6)
+	for _, series := range result.Series {
+		if series.RefID == "late" || series.RefID == "empty" {
+			require.Len(t, series.Points, 1)
+			assert.Nil(t, series.Points[0].Value)
+			continue
+		}
+		require.GreaterOrEqual(t, len(series.Points), 5)
+		require.NotNil(t, series.Points[1].Value)
+		assert.Equal(t, 999.0, *series.Points[1].Value)
+		assert.Nil(t, series.Points[2].Value)
+		require.NotNil(t, series.Points[3].Value)
+		assert.Zero(t, *series.Points[3].Value)
+		assert.EqualValues(t, 45_995_000, series.Points[len(series.Points)-1].Ts)
+	}
 }
 
 func TestNativeDashboardConcurrencyPeakEnvelope(t *testing.T) {

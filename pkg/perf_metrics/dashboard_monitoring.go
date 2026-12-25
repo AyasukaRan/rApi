@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -101,7 +102,12 @@ func dashboardMonitoringSelector(filters model.DashboardFilters, host bool) stri
 	if host {
 		selector = `job="new_api_node_network",node!=""`
 	}
-	for label, values := range map[string][]string{"node": filters.Nodes, "model": filters.Models} {
+	// Keep equivalent selectors byte-identical across dashboard refreshes.
+	for _, selectorFilter := range []struct {
+		label  string
+		values []string
+	}{{"node", filters.Nodes}, {"model", filters.Models}} {
+		label, values := selectorFilter.label, selectorFilter.values
 		if len(values) == 0 || (host && label != "node") {
 			continue
 		}
@@ -119,6 +125,13 @@ func dashboardMonitoringSelector(filters model.DashboardFilters, host bool) stri
 		selector += ",channel=~" + strconv.Quote(strings.Join(values, "|"))
 	}
 	return selector
+}
+
+// Remote writers rename their scrape result to avoid colliding with the
+// central scraper. Prefer the fresh local result (including a real zero)
+// over a superseded remote slot. Older ranges still use direct scrapes.
+func dashboardCollectorUp(selector string) string {
+	return "(last_over_time(new_api_local_scrape_up{" + selector + "}[30s]) or on(node) up{" + selector + "})"
 }
 
 // A whole-window statistic is computed at the source, never by averaging chart
@@ -175,7 +188,7 @@ func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWin
 		// Re-scraping its textfile must not manufacture an initial zero rate.
 		values := "(new_api_" + metric + "{" + selector + "} >= 0) and on(node,container_id) (new_api_container_present{" + selector + "} == 1)"
 		expected := "max by (node)(new_api_container_expected_count{" + selector + "})"
-		complete := "(max by (node)(up{" + selector + "}) == 1) and (max by (node)(new_api_container_collection_success{" + selector + "}) == 1)"
+		complete := "(max by (node)" + dashboardCollectorUp(selector) + " == 1) and (max by (node)(new_api_container_collection_success{" + selector + "}) == 1)"
 		age := "(time()-max by (node)(new_api_container_collection_timestamp_seconds{" + selector + "}))"
 		complete += " and (" + age + " >= 0) and (" + age + " <= 30) and (" + expected + " > 0)"
 		complete += " and (max by (node)(new_api_container_observed_count{" + selector + "}) == " + expected + ")"
@@ -199,7 +212,7 @@ func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWin
 		return sum + "(new_api_requests_active{" + selector + "})", "short"
 	}
 	if metric == "collector_up" {
-		return strings.Replace(sum, "sum", "max", 1) + "(up{" + selector + "})", "short"
+		return strings.Replace(sum, "sum", "max", 1) + dashboardCollectorUp(selector), "short"
 	}
 	if metric == "process_resident_memory_bytes" || metric == "process_heap_bytes" {
 		name := "process_resident_memory_bytes"
@@ -297,10 +310,10 @@ func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWin
 		if !strings.HasSuffix(metric, "_per_second") {
 			return increase(name, ""), "bytes"
 		}
-		up := "max(up{" + selector + "})"
+		up := "max" + dashboardCollectorUp(selector)
 		collector := "max(node_scrape_collector_success{" + selector + `,collector="netdev"})`
 		if group != "" {
-			up = "max by (" + group + ")(up{" + selector + "})"
+			up = "max by (" + group + ")" + dashboardCollectorUp(selector)
 			collector = "max by (" + group + ")(node_scrape_collector_success{" + selector + `,collector="netdev"})`
 		}
 		return rate(name, "") + " and (" + up + " == 1) and (" + collector + " == 1)", "Bps"
@@ -363,11 +376,16 @@ type dashboardMonitoringRead struct {
 	instant     bool
 	fine        bool
 	history     bool
+	stale       bool
 	snapshot    [3]int64
 	expressions []string
 	series      []prometheusQuerySeries
 	err         error
 }
+
+// Reserve part of the shared dashboard deadline for converting and fitting
+// completed series. No further network work is allowed to use this reserve.
+const dashboardRenderReserve = 250 * time.Millisecond
 
 func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, progress ...func(*model.DashboardQueryResult)) *model.DashboardQueryResult {
 	result := &model.DashboardQueryResult{From: query.From, To: query.To, Series: []model.DashboardSeries{}, Coverage: []model.DashboardCoverage{}}
@@ -429,6 +447,10 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, p
 			batchSize := 8
 			if history {
 				batchSize = 2
+			} else if seconds >= 8*3600 {
+				// Day-long histograms cost more than a short window even
+				// on the same display grid. Keep the two query slots bounded.
+				batchSize = 4
 			}
 			if rangeBatch == 0 || len(reads[rangeBatch].expressions) >= batchSize {
 				rangeBatch = len(reads)
@@ -458,11 +480,18 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, p
 	close(jobs)
 	jobCount := len(jobs)
 	completed := make(chan int, jobCount)
+	readCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		reserve := min(dashboardRenderReserve, max(0, time.Until(deadline)/10))
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithDeadline(ctx, deadline.Add(-reserve))
+		defer cancel()
+	}
 	var workers sync.WaitGroup
 	for range min(2, len(jobs)) {
 		workers.Go(func() {
 			for batch := range jobs {
-				if err := ctx.Err(); err != nil {
+				if err := readCtx.Err(); err != nil {
 					reads[batch].err = err
 					completed <- batch
 					continue
@@ -477,9 +506,11 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, p
 				}
 				expression := strings.Join(reads[batch].expressions, " or ")
 				if reads[batch].history {
-					reads[batch].series, reads[batch].snapshot, reads[batch].err = queryDashboardHistory(ctx, base, expression, query, interval)
+					reads[batch].series, reads[batch].snapshot, reads[batch].stale, reads[batch].err = queryDashboardHistory(readCtx, base, expression, query, interval)
+				} else if interval > 0 && query.To-query.From >= (4*time.Hour).Milliseconds() {
+					reads[batch].series, reads[batch].err = queryDashboardRange(readCtx, base, expression, start, (query.To-1)/1000, interval)
 				} else {
-					reads[batch].series, reads[batch].err = queryPrometheus(ctx, base, expression, start, (query.To-1)/1000, interval, pointLimit)
+					reads[batch].series, reads[batch].err = queryPrometheus(readCtx, base, expression, start, (query.To-1)/1000, interval, pointLimit)
 				}
 				if !reads[batch].fine || reads[batch].err != nil {
 					completed <- batch
@@ -536,7 +567,7 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, p
 	}
 	for range jobCount {
 		batch := <-completed
-		if len(progress) == 0 || ctx.Err() != nil {
+		if len(progress) == 0 || readCtx.Err() != nil {
 			continue
 		}
 		finished := make([]dashboardMonitoringRead, len(reads))
@@ -559,14 +590,33 @@ func queryDashboardMonitoring(ctx context.Context, query model.DashboardQuery, p
 // Every partial publication and the final snapshot share the same conversion.
 // The original complete query fixes sampling windows before any work is started.
 func renderDashboardMonitoring(ctx context.Context, query model.DashboardQuery, step int64, pending map[string]dashboardMonitoringTarget, reads []dashboardMonitoringRead) *model.DashboardQueryResult {
+	// A late decode or delayed worker can still exhaust the read deadline.
+	// Give measurements already in memory one bounded pass, never new I/O.
+	// Explicit cancellation (for example, closing the dashboard) still wins.
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < dashboardRenderReserve && ctx.Err() != context.Canceled {
+		parent := ctx
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(parent), dashboardRenderReserve)
+		defer cancel()
+		stop := context.AfterFunc(parent, func() {
+			if parent.Err() == context.Canceled {
+				cancel()
+			}
+		})
+		defer stop()
+	}
 	result := &model.DashboardQueryResult{From: query.From, To: query.To, Series: []model.DashboardSeries{}, Coverage: []model.DashboardCoverage{}}
 	seconds := (query.To - query.From + 999) / 1000
 	// Dense selections retain each display bucket's extrema and missing-data
 	// breaks. This does not change any rate, mean, or percentile calculation.
-	rangeSeries := 0
+	rangeSeries, instantSeries := 0, 0
 	fineSeries, finePoints := 0, 0
 	for batch, read := range reads {
+		if read.err != nil {
+			continue
+		}
 		if read.instant {
+			instantSeries += len(read.series)
 			continue
 		}
 		for _, row := range read.series {
@@ -592,21 +642,54 @@ func renderDashboardMonitoring(ctx context.Context, query model.DashboardQuery, 
 		rangeSeries, finePoints = 0, 0
 	}
 	maxSamples := seconds/step + 2
-	pointBudget := max(1, 35_000-finePoints-len(reads[0].series)-len(pending))
-	seriesBudget := max(1, pointBudget/max(1, rangeSeries))
+	pointBudget := max(1, 35_000-finePoints-instantSeries-len(pending))
+	seriesBudget := min(10_000, max(1, pointBudget/max(1, rangeSeries)))
 	displayStep := step * max(int64(1), (maxSamples+int64(seriesBudget)-1)/int64(seriesBudget))
-	found := map[string]bool{}
 	limited := map[string]bool{}
 	incompleteCacheHit := map[string]bool{}
 	observed := map[string][2]int64{}
+	// An intermittent series may require more than its equal share just to
+	// preserve the gaps. Hold at most one display budget of such candidates.
+	type fragmentedSeries struct {
+		key    string
+		series model.DashboardSeries
+	}
+	var fragmented []fragmentedSeries
+	fragmentedPoints := 0
+	appendSeries := func(key string, series model.DashboardSeries) {
+		first, last := 0, len(series.Points)-1
+		for first <= last && series.Points[first].Value == nil {
+			first++
+		}
+		if first > last {
+			return
+		}
+		for series.Points[last].Value == nil {
+			last--
+		}
+		bounds, exists := observed[key]
+		if !exists || series.Points[first].Ts < bounds[0] {
+			bounds[0] = series.Points[first].Ts
+		}
+		bounds[1] = max(bounds[1], series.Points[last].Ts)
+		observed[key] = bounds
+		result.Series = append(result.Series, series)
+	}
+	start := ((query.From + step*1000 - 1) / (step * 1000)) * step
+	gridCount := max(int64(0), (query.To-start*1000+step*1000-1)/(step*1000))
 	for batch, read := range reads {
 		if read.err != nil {
 			continue
 		}
+	rows:
 		for _, row := range read.series {
 			key := row.Metric["dashboard_ref"]
 			item, ok := pending[key]
 			if !ok || item.batch != batch {
+				continue
+			}
+			if ctx.Err() != nil {
+				limited[key] = true
 				continue
 			}
 			if isRequestCacheHitMetric(item.target.Metric) && row.Metric["cache_hit_coverage"] == "partial" {
@@ -636,34 +719,24 @@ func renderDashboardMonitoring(ctx context.Context, query model.DashboardQuery, 
 			}
 			if read.fine {
 				series.Points = row.Points
-				for _, point := range series.Points {
-					if point.Value == nil {
-						continue
-					}
-					found[key] = true
-					bounds := observed[key]
-					if bounds[0] == 0 || point.Ts < bounds[0] {
-						bounds[0] = point.Ts
-					}
-					bounds[1] = max(bounds[1], point.Ts)
-					observed[key] = bounds
-				}
-				if found[key] {
-					result.Series = append(result.Series, series)
-				}
+				appendSeries(key, series)
 				continue
 			}
 			values := row.Values
 			if read.instant {
 				values = [][]common.RawMessage{row.Value}
-			}
-			start := ((query.From + step*1000 - 1) / (step * 1000)) * step
-			if !read.instant {
-				for ts := start; ts*1000 < query.To; ts += step {
-					series.Points = append(series.Points, model.DashboardPoint{Ts: max(query.From, ts*1000)})
+			} else {
+				series.Points = make([]model.DashboardPoint, gridCount)
+				for i := range series.Points {
+					series.Points[i].Ts = (start + int64(i)*step) * 1000
 				}
 			}
-			for _, pair := range values {
+			found := false
+			for i, pair := range values {
+				if i%4096 == 0 && ctx.Err() != nil {
+					limited[key] = true
+					continue rows
+				}
 				ts, value, ok := prometheusSample(pair, item.target.Metric == "monitor_billed_cny" || item.target.Metric == "monitor_billing_cny_per_minute")
 				if !ok {
 					continue
@@ -687,40 +760,43 @@ func renderDashboardMonitoring(ctx context.Context, query model.DashboardQuery, 
 					}
 					series.Points[index].Value = &value
 				}
-				found[key] = true
-				bounds := observed[key]
-				if bounds[0] == 0 || at < bounds[0] {
-					bounds[0] = at
-				}
-				bounds[1] = max(bounds[1], at)
-				observed[key] = bounds
+				found = true
 			}
-			if len(series.Points) > 0 && found[key] {
-				if !read.instant && len(series.Points) > seriesBudget {
-					var err error
-					if item.target.Metric == "monitor_success_rate" {
-						series.Points, err = dashboardSuccessRateShape(ctx, series.Points, seriesBudget)
+			if !found {
+				continue
+			}
+			if !read.instant && len(series.Points) > seriesBudget {
+				shape := dashboardMonitoringShape
+				if item.target.Metric == "monitor_success_rate" {
+					shape = dashboardSuccessRateShape
+				}
+				points, err := shape(ctx, series.Points, seriesBudget)
+				if err != nil {
+					if errors.Is(err, model.ErrDashboardQueryLimit) && len(series.Points) <= 10_000 && fragmentedPoints+len(series.Points) <= pointBudget {
+						fragmented = append(fragmented, fragmentedSeries{key, series})
+						fragmentedPoints += len(series.Points)
 					} else {
-						series.Points, err = dashboardMonitoringShape(ctx, series.Points, seriesBudget)
-					}
-					if err != nil {
 						limited[key] = true
-						continue
 					}
+					continue
 				}
-				result.Series = append(result.Series, series)
+				series.Points = points
 			}
+			if !read.instant {
+				pointBudget -= len(series.Points)
+			}
+			appendSeries(key, series)
 		}
 	}
-	if len(limited) > 0 {
-		result.Series = slices.DeleteFunc(result.Series, func(series model.DashboardSeries) bool {
-			for key := range limited {
-				if pending[key].target.RefID == series.RefID {
-					return true
-				}
-			}
-			return false
-		})
+	// Spend only unused points. Never join gaps or discard a healthy node
+	// merely because another node with the same RefID could not fit.
+	for _, candidate := range fragmented {
+		if len(candidate.series.Points) > pointBudget {
+			limited[candidate.key] = true
+			continue
+		}
+		pointBudget -= len(candidate.series.Points)
+		appendSeries(candidate.key, candidate.series)
 	}
 	keys := make([]string, 0, len(pending))
 	for key := range pending {
@@ -734,8 +810,11 @@ func renderDashboardMonitoring(ctx context.Context, query model.DashboardQuery, 
 		if read.snapshot[2] > 0 {
 			coverage.SnapshotFrom, coverage.SnapshotTo, coverage.SnapshotComputedAt = read.snapshot[0], read.snapshot[1], read.snapshot[2]
 			coverage.Reason = "monitoring_history_snapshot"
+			if read.stale {
+				coverage.Status = "partial"
+			}
 		}
-		bounds := observed[key]
+		bounds, found := observed[key]
 		if !item.target.Instant && bounds[1] > bounds[0] {
 			coverage.ObservedFrom, coverage.ObservedUntil = bounds[0], bounds[1]
 		}
@@ -744,7 +823,7 @@ func renderDashboardMonitoring(ctx context.Context, query model.DashboardQuery, 
 		} else if !item.target.Instant {
 			coverage.EffectiveIntervalMS = displayStep * 1000
 		}
-		if !found[key] || limited[key] {
+		if !found {
 			coverage.Status, coverage.Reason = "partial", "monitoring_no_samples"
 			if reads[item.batch].err != nil || limited[key] {
 				coverage.Status, coverage.Reason = "unavailable", "monitoring_source_unavailable"
@@ -753,10 +832,10 @@ func renderDashboardMonitoring(ctx context.Context, query model.DashboardQuery, 
 				}
 			}
 			result.Series = append(result.Series, model.DashboardSeries{RefID: item.target.RefID, Metric: item.target.Metric, Labels: map[string]string{}, Points: []model.DashboardPoint{{Ts: query.To - 1}}})
-		} else if !item.target.Instant && (bounds[0] > query.From+coverage.EffectiveIntervalMS*2 || bounds[1] < query.To-coverage.EffectiveIntervalMS*2) {
+		} else if limited[key] || !item.target.Instant && (bounds[0] > query.From+coverage.EffectiveIntervalMS*2 || bounds[1] < query.To-coverage.EffectiveIntervalMS*2) {
 			coverage.Status, coverage.Reason = "partial", "monitoring_partial_range"
 		}
-		if found[key] && !limited[key] && incompleteCacheHit[key] {
+		if found && incompleteCacheHit[key] {
 			coverage.Status, coverage.Reason = "partial", "monitoring_cache_hit_partial"
 		}
 		result.Coverage = append(result.Coverage, coverage)

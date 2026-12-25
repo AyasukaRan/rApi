@@ -226,7 +226,22 @@ func cachedDashboardQuery(ctx context.Context, query model.DashboardQuery, progr
 		}()
 	}
 	result := dashboardQueries.flights.DoChan(fmt.Sprintf("%x", key), func() (any, error) {
-		work, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// Allow a full day of cold histogram batches to finish. Progress
+		// is still published per batch. Longer history has its own worker.
+		budget := 5 * time.Second
+		span := query.To - query.From
+		if span >= (8*time.Hour).Milliseconds() && (span <= (24*time.Hour).Milliseconds() || query.CalendarDayTimezone != "") {
+			ranges := 0
+			for _, target := range query.Queries {
+				if !target.Hide && !target.Instant && strings.HasPrefix(target.Metric, "monitor_") {
+					ranges++
+				}
+			}
+			if ranges >= 24 {
+				budget = 8 * time.Second
+			}
+		}
+		work, cancel := context.WithTimeout(context.Background(), budget)
 		defer cancel()
 		select {
 		case dashboardQueries.slots <- struct{}{}:
