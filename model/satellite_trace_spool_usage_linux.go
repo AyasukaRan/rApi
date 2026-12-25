@@ -155,7 +155,7 @@ func (watch *satelliteTraceSpoolUsageWatch) refresh(root *os.Root) bool {
 	if watch.fd < 0 || watch.usage == nil {
 		return false
 	}
-	changed := make(map[string]struct{})
+	changed := make(map[string]int64)
 	var buffer [64 << 10]byte
 	drained := false
 	for range 64 {
@@ -200,7 +200,7 @@ func (watch *satelliteTraceSpoolUsageWatch) refresh(root *os.Root) bool {
 				return false
 			}
 			if name != ".lock" && name != satelliteTraceUploadLock {
-				changed[name] = struct{}{}
+				changed[name] = 0
 				if len(changed) > 65536 {
 					return false
 				}
@@ -210,22 +210,39 @@ func (watch *satelliteTraceSpoolUsageWatch) refresh(root *os.Root) bool {
 	if !drained {
 		return false
 	}
+	// A rename can deliver both names in one refresh. Exclude every previous
+	// size first so map order cannot briefly charge both .tmp and .gz.
+	files, used := len(watch.usage.files), watch.usage.bytes
+	for name := range changed {
+		if previous, exists := watch.usage.files[name]; exists {
+			files--
+			used -= previous
+		}
+	}
 	for name := range changed {
 		info, err := root.Lstat(name)
 		if os.IsNotExist(err) {
-			watch.usage.bytes -= watch.usage.files[name]
-			delete(watch.usage.files, name)
+			changed[name] = -1
 			continue
 		}
 		if err != nil || !info.Mode().IsRegular() || info.Size() < 0 {
 			return false
 		}
-		previous, exists := watch.usage.files[name]
-		if (!exists && len(watch.usage.files) >= satelliteTraceSpoolMaxFiles) || info.Size() > satelliteTraceSpoolMaxBytes-(watch.usage.bytes-previous) {
+		if files >= satelliteTraceSpoolMaxFiles || info.Size() > satelliteTraceSpoolMaxBytes-used {
 			return false
 		}
-		watch.usage.bytes += info.Size() - previous
-		watch.usage.files[name] = info.Size()
+		files++
+		used += info.Size()
+		changed[name] = info.Size()
 	}
+	// Publish under the same cache mutex only after validating the whole batch.
+	for name, size := range changed {
+		if size < 0 {
+			delete(watch.usage.files, name)
+		} else {
+			watch.usage.files[name] = size
+		}
+	}
+	watch.usage.bytes = used
 	return true
 }
