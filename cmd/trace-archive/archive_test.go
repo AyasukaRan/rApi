@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/tracearchive"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -495,6 +496,12 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	cat := catalog{root: j.dir}
 	proof, err := hourly.audit(ctx, &cat, hour)
 	require.NoError(t, err)
+	postAudit := hourChunk
+	postAudit.Owner = "u:416"
+	require.NoError(t, db.Create(&postAudit).Error)
+	require.ErrorIs(t, hourly.retire(ctx, &cat, proof, chunks), errUnstagedSource)
+	require.NoError(t, db.Model(&model.RequestTracePayloadChunk{}).Where("bucket = ?", hour).Count(&hot).Error)
+	assert.EqualValues(t, 2, hot)
 	require.NoError(t, db.Model(&fresh).Update("headers", "changed").Error)
 	require.Error(t, hourly.retire(ctx, &cat, proof, details))
 	require.NoError(t, db.Model(&fresh).Update("headers", headers).Error)
@@ -529,7 +536,65 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	assert.True(t, gotAll[1].Truncated)
 	replay := model.RequestTrace{TraceId: "fresh", Seq: 3, CreatedAt: hour + 34, Body: "late hourly arrival", Headers: headers}
 	require.NoError(t, db.Create(&replay).Error)
-	require.NoError(t, hourly.archiveDay(ctx, hour))
+	// The importer commits an older request between an index upload and the
+	// audit. Only the staged row can move to S3 during this pass.
+	delayed := model.RequestTrace{TraceId: "fresh", Seq: 4, CreatedAt: hour + 12, Body: "arrived during upload", Headers: headers}
+	// Chunks have no sequence number. A newly arrived chunk must defer the
+	// newer hour without preventing the older one from making progress.
+	newer := hour + tracearchive.Hour
+	waiting := model.RequestTrace{TraceId: "fresh", Seq: 5, CreatedAt: newer + 17, Body: "waiting for next sweep"}
+	require.NoError(t, db.Create(&waiting).Error)
+	delayedChunk := shared
+	delayedChunk.Bucket = newer
+	opts := s.api.Options()
+	transport := opts.HTTPClient
+	opts.HTTPClient = smithyhttp.ClientDoFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := transport.Do(req)
+		if err != nil || req.Method != http.MethodPut {
+			return resp, err
+		}
+		switch {
+		case strings.Contains(req.URL.Path, "/"+prefix("index", newer)):
+			err = db.Create(&delayedChunk).Error
+		case strings.Contains(req.URL.Path, "/"+prefix("index", hour)):
+			err = db.Create(&delayed).Error
+		}
+		if err != nil {
+			resp.Body.Close()
+			return nil, err
+		}
+		return resp, nil
+	})
+	concurrent := hourly
+	concurrent.s = &store{bucket: s.bucket, api: s3.New(opts)}
+	busy, err := concurrent.archiveClosedHours(ctx, day, newer+tracearchive.Hour)
+	require.NoError(t, err)
+	require.True(t, busy)
+	require.Positive(t, delayed.Id)
+	var staged, unverified model.RequestTrace
+	require.NoError(t, db.First(&staged, replay.Id).Error)
+	assert.Equal(t, "s3_detail_v2", staged.BodyEncoding)
+	require.NoError(t, db.First(&unverified, delayed.Id).Error)
+	assert.Empty(t, unverified.BodyEncoding)
+	assert.Equal(t, delayed.Body, unverified.Body)
+	assert.Equal(t, delayed.Headers, unverified.Headers)
+	var deferred model.RequestTrace
+	require.NoError(t, db.First(&deferred, waiting.Id).Error)
+	assert.Equal(t, waiting.Body, deferred.Body)
+	require.NoError(t, db.Model(&model.RequestTracePayloadChunk{}).Where("bucket = ?", newer).Count(&hot).Error)
+	assert.EqualValues(t, 1, hot)
+	_, err = hourly.archiveClosedHours(ctx, day, newer+tracearchive.Hour)
+	require.NoError(t, err)
+	waitingLeg, err := model.GetRequestTraceLegContext(ctx, waiting.TraceId, waiting.Seq)
+	require.NoError(t, err)
+	assert.Equal(t, waiting.Body, waitingLeg.Body)
+	delayedLeg, err := model.GetRequestTraceLegContext(ctx, delayed.TraceId, delayed.Seq)
+	require.NoError(t, err)
+	assert.Equal(t, delayed.Body, delayedLeg.Body)
+	assert.Equal(t, delayed.Headers, delayedLeg.Headers)
+	picked, err = hourly.pendingHour(ctx, day, newer+tracearchive.Hour)
+	require.NoError(t, err)
+	assert.Zero(t, picked)
 	got, err = model.GetRequestTraceLegContext(ctx, replay.TraceId, replay.Seq)
 	require.NoError(t, err)
 	assert.Equal(t, replay.Body, got.Body)

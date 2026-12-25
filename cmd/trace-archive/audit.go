@@ -21,6 +21,8 @@ type auditEntry struct {
 	digest            [32]byte
 }
 
+var errUnstagedSource = errors.New("archive index does not cover all source records")
+
 type auditResult struct {
 	Chunks, Legs, Packs int64
 	Raw, Packed         int64
@@ -127,7 +129,7 @@ func (j job) audit(ctx context.Context, c *catalog, bucket int64) (auditResult, 
 				return result, err
 			}
 			if !ok {
-				return result, errors.New("archive index does not cover all source records")
+				return result, errUnstagedSource
 			}
 			loc.index.checked[loc.row] = true
 			regions[loc.part] = append(regions[loc.part], auditEntry{uint32(loc.start), uint32(loc.end), uint32(size), [32]byte(ref[32:])})

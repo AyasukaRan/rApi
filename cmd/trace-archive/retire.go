@@ -11,8 +11,21 @@ import (
 )
 
 func (c *catalog) verified(ref tracearchive.Reference) bool {
+	return c.requireVerified(ref) == nil
+}
+
+func (c *catalog) requireVerified(ref tracearchive.Reference) error {
+	if !c.audited {
+		return errors.New("unverified archive catalog")
+	}
 	spot, ok, err := c.find(ref.Key())
-	return c.audited && err == nil && ok && spot.index.checked[spot.row]
+	if err != nil {
+		return err
+	}
+	if !ok || !spot.index.checked[spot.row] {
+		return errUnstagedSource
+	}
+	return nil
 }
 
 // The write account is never used for staging. Even with write privileges a
@@ -132,8 +145,11 @@ func (j job) retire(ctx context.Context, c *catalog, proof auditResult, kind str
 			for len(rows) > 0 && rows[0].Owner == owner {
 				digest = rows[0].Digest
 				ref, err := tracearchive.NewReference(owner, digest)
-				if err != nil || !c.verified(ref) {
-					return errors.New("chunk changed since audit")
+				if err != nil {
+					return err
+				}
+				if err := c.requireVerified(ref); err != nil {
+					return err
 				}
 				digests = append(digests, digest)
 				rows = rows[1:]

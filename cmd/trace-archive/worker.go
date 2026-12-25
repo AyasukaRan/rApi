@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/tracearchive"
 )
@@ -79,6 +80,16 @@ func (j job) worker(ctx context.Context, start int64) error {
 
 func (j job) archiveDay(ctx context.Context, day int64) error {
 	started := time.Now()
+	if j.hourly {
+		// Imported legs receive local IDs even when their creation time is hours
+		// old. Bound this pass without holding a snapshot open during S3 I/O.
+		// A late commit below the bound must still pass every normal check.
+		var through int
+		if err := j.db.WithContext(ctx).Model(&model.RequestTrace{}).Select("COALESCE(MAX(id),0)").Scan(&through).Error; err != nil {
+			return err
+		}
+		j.detailThrough = &through
+	}
 	pending := false
 	for _, kind := range j.sources() {
 		var present []int
@@ -146,22 +157,39 @@ func (j job) pendingHour(ctx context.Context, first, end int64) (int64, error) {
 	return next, nil
 }
 
+// Visit each closed hour at most once per sweep. A late chunk or a delayed
+// commit may not have a staged index yet. Leave unverified rows in SQL and
+// revisit them next time without starving older hours or restarting the worker.
+func (j job) archiveClosedHours(ctx context.Context, first, end int64) (bool, error) {
+	busy := false
+	for {
+		bucket, err := j.pendingHour(ctx, first, end)
+		if err != nil {
+			return busy, err
+		}
+		if bucket == 0 {
+			return busy, nil
+		}
+		busy = true
+		if err := j.archiveDay(ctx, bucket); errors.Is(err, errUnstagedSource) {
+			log.Print(common.LogText("archive deferred bucket=%d reason=unstaged_source", bucket))
+		} else if err != nil {
+			return busy, err
+		}
+		end = bucket
+	}
+}
+
 func (j job) hourlyWorker(ctx context.Context, first int64) error {
 	var lastExpiry time.Time
 	for ctx.Err() == nil {
 		now := time.Now()
 		end := now.Unix()/tracearchive.Hour*tracearchive.Hour - tracearchive.Hour
-		bucket, err := j.pendingHour(ctx, first, end)
+		busy, err := j.archiveClosedHours(ctx, first, end)
 		if err != nil {
 			return err
 		}
-		if bucket != 0 {
-			if err := j.archiveDay(ctx, bucket); err != nil {
-				return err
-			}
-			continue
-		}
-		if time.Since(lastExpiry) >= 24*time.Hour {
+		if !busy && time.Since(lastExpiry) >= 24*time.Hour {
 			if err := j.expire(ctx, now); err != nil {
 				return err
 			}

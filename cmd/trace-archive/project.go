@@ -28,6 +28,9 @@ type job struct {
 	rate   int64
 	socket string
 	hourly bool
+	// An hourly worker pins the same upper ID for staging, audit and retirement.
+	// Direct audit/retire commands always check the entire selected hour.
+	detailThrough *int
 }
 
 func eligible(bucket int64, now time.Time) bool {
@@ -67,7 +70,11 @@ func (j job) source(ctx context.Context, bucket int64, kind string) *gorm.DB {
 		return db.Model(&model.RequestTracePayloadChunk{}).Where("bucket = ?", bucket)
 	}
 	if kind == details {
-		return db.Model(&model.RequestTrace{}).Where("created_at >= ? AND created_at < ?", bucket, bucket+tracearchive.Hour).Where(pendingDetails)
+		q := db.Model(&model.RequestTrace{}).Where("created_at >= ? AND created_at < ?", bucket, bucket+tracearchive.Hour).Where(pendingDetails)
+		if j.detailThrough != nil {
+			q = q.Where("id <= ?", *j.detailThrough)
+		}
+		return q
 	}
 	return db.Model(&model.RequestTrace{}).Where("created_at >= ? AND created_at < ?", bucket, bucket+tracearchive.Day).
 		Where("(body_encoding IS NULL OR body_encoding = '') AND body IS NOT NULL AND body <> ''")
