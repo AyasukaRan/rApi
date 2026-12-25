@@ -9,10 +9,12 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +25,238 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestToolFollowupProof(t *testing.T) {
+	scope := toolScope{3, 19, "Client", "model"}
+	const intro = `{"role":"user","content":"Read the weather"}`
+	const action = `{"id":"call_794ebd006105dc87949d5a13","type":"function","function":{"name":"weather","arguments":"{\"units\":\"C\", \"city\":\"Oslo\"}"}}`
+	const output = `{"role":"assistant","tool_calls":[` + action + `]}`
+	const echo = `{"role":"tool","tool_call_id":"call_794ebd006105dc87949d5a13","content":"12 C"}`
+	const prompt = `{"messages":[` + intro + `]}`
+	const next = `{"messages":[` + intro + "," + output + "," + echo + `]}`
+	const answer = `{"choices":[{"index":0,"message":` + output + `,"finish_reason":"tool_calls"}]}`
+	stream := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_794ebd006105dc87949d5a13","function":{"name":"weather","arguments":"{\"city\":\"Oslo\","}}]}}]}`,
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"units\":\"C\"}"}}]},"finish_reason":"tool_calls"}]}`,
+		`data: {"choices":[],"usage":{}}`, "data: [DONE]",
+	}, "\r\n\r\n")
+	noParent, history := toolInput(scope, prompt)
+	require.Empty(t, noParent)
+	edge, _ := toolInput(scope, next)
+	require.NotEmpty(t, edge)
+	assert.Equal(t, edge, toolOutput(history, answer))
+	assert.Equal(t, edge, toolOutput(history, stream))
+	assert.Empty(t, toolOutput(history, strings.TrimSuffix(stream, "data: [DONE]")))
+	assert.Empty(t, toolOutput(history, strings.Replace(answer, "794ebd006105dc87949d5a13", "1", 1)))
+	assert.Empty(t, toolOutput(history, strings.Replace(answer, "tool_calls\"}", "length\"}", 1)))
+	for _, bad := range []string{
+		strings.Replace(next, "Oslo", "Rome", 1), strings.Replace(next, "Read the weather", "Other", 1),
+		strings.Replace(next, echo, intro, 1), strings.Replace(next, "tool_call_id", "missing", 1),
+		strings.Replace(next, echo, echo+","+echo, 1), strings.Replace(next, "\"messages\"", "\"conversation_id\":\"explicit\",\"messages\"", 1),
+	} {
+		in, _ := toolInput(scope, bad)
+		assert.NotEqual(t, edge, in)
+	}
+	for _, other := range []toolScope{{4, 19, "Client", "model"}, {3, 20, "Client", "model"}, {3, 19, "Other", "model"}, {3, 19, "Client", "other"}} {
+		in, _ := toolInput(other, next)
+		assert.NotEqual(t, edge, in)
+	}
+	// Out-of-order arrival, a parallel branch, and a continuation of only one branch.
+	proofs := []toolProof{
+		{ID: 3, Trace: "c", Owner: 3, At: 30, Started: 29000, In: "second"},
+		{ID: 1, Trace: "a", Owner: 3, At: 10, Started: 9000, Out: edge},
+		{ID: 2, Trace: "b", Owner: 3, At: 20, Started: 19000, In: edge, Out: "second"},
+		{ID: 4, Trace: "d", Owner: 3, At: 21, Started: 17000, In: edge, Out: "sibling"},
+		{ID: 5, Trace: "e", Owner: 3, At: 11, Started: 8000, In: edge},
+	}
+	groups := toolThreadGroups(proofs)
+	require.Len(t, groups, 4)
+	require.True(t, strings.HasPrefix(groups[1], "ct_"))
+	for _, id := range []int{2, 3, 4} {
+		assert.Equal(t, groups[1], groups[id])
+	}
+	assert.NotContains(t, groups, 5)
+	ambiguous := append(proofs, toolProof{ID: 6, Trace: "f", Owner: 3, At: 12, Started: 11000, Out: edge})
+	assert.NotContains(t, toolThreadGroups(ambiguous), 1)
+}
+
+func TestToolIndex(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0700))
+	dsn := os.Getenv("TEST_TRACE_LOG_DSN")
+	if dsn == "" {
+		file := filepath.Join(dir, "log.db")
+		require.NoError(t, os.WriteFile(file, nil, 0600))
+		dsn = "sqlite://" + file
+	} else {
+		require.Contains(t, dsn, "127.0.0.1:")
+		require.Contains(t, dsn, "/matrixlog?")
+	}
+	config := filepath.Join(dir, "fixture.dsn")
+	require.NoError(t, os.WriteFile(config, []byte(dsn), 0600))
+	t.Setenv("TRACE_LOG_DSN_FILE", config)
+	oldLog := model.LOG_DB
+	defer func() { model.LOG_DB = oldLog }()
+	defer common.SetDatabaseTypes(common.MainDatabaseType(), common.LogDatabaseType())
+	db, err := openLogDB()
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	defer pool.Close()
+	model.LOG_DB = db
+	type owner struct {
+		RequestID             string `gorm:"size:64"`
+		UserID, TokenID, Type int
+	}
+	require.False(t, db.Migrator().HasTable(&model.RequestTrace{}))
+	require.False(t, db.Migrator().HasTable("logs"))
+	require.NoError(t, model.MigrateRequestTraces())
+	require.NoError(t, db.Table("logs").AutoMigrate(&owner{}))
+	const question = `{"role":"user","content":"Find the temperature"}`
+	const action = `{"role":"assistant","tool_calls":[{"id":"call_77c304a8bc224623","type":"function","function":{"name":"temperature","arguments":"{}"}}]}`
+	const result = `{"role":"tool","tool_call_id":"call_77c304a8bc224623","content":"12"}`
+	const first = `{"messages":[` + question + `]}`
+	const continuation = `{"messages":[` + question + "," + action + "," + result + `]}`
+	const output = `{"choices":[{"message":` + action + `,"finish_reason":"tool_calls"}]}`
+	const end = `{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`
+	client := "client"
+	add := func(id, input, answer string, at int64, key string) {
+		rows := []model.RequestTrace{
+			{TraceId: id, RequestId: id, Direction: model.TraceDirectionClientRequest, Seq: 1, Format: "openai",
+				Url: "/v1/chat/completions", Method: "POST", Body: input, BodySize: int64(len(input)), CreatedAt: at, ConversationKey: key,
+				ConversationUserId: 3, ConversationClient: &client, ConversationModel: "model", ConversationTitle: "same title"},
+			{TraceId: id, RequestId: id, Direction: model.TraceDirectionClientResponse, Seq: 4, Format: "openai",
+				Status: 200, Body: answer, BodySize: int64(len(answer)), CreatedAt: at},
+		}
+		require.NoError(t, db.Create(&rows).Error)
+	}
+	add("before", first, output, 98, "before")
+	add("parent", first, output, 101, "parent")
+	add("child", continuation, end, 103, "child")
+	add("session", continuation, end, 105, "c_explicit")
+	add("unrelated", first, end, 108, "unrelated")
+	require.NoError(t, model.MigrateRequestTraces())
+	logs := []owner{{"before", 3, 19, model.LogTypeConsume}, {"parent", 3, 19, model.LogTypeConsume}, {"session", 3, 19, model.LogTypeConsume}, {"unrelated", 3, 19, model.LogTypeConsume}}
+	require.NoError(t, db.Table("logs").Create(&logs).Error)
+	state, err := openProofStore(dir)
+	require.NoError(t, err)
+	cache, err := state.DB()
+	require.NoError(t, err)
+	index := toolIndex{source: db, state: state, from: 100}
+	// A late log must remain eligible, including after an index restart.
+	require.NoError(t, index.backfill(ctx, 109))
+	var delayed []toolRetry
+	require.NoError(t, state.Find(&delayed).Error)
+	require.Len(t, delayed, 1)
+	assert.Equal(t, "child", delayed[0].Trace)
+	require.NoError(t, cache.Close())
+	index.state, err = openProofStore(dir)
+	require.NoError(t, err)
+	cache, err = index.state.DB()
+	require.NoError(t, err)
+	defer cache.Close()
+	late := owner{"child", 3, 19, model.LogTypeConsume}
+	require.NoError(t, db.Table("logs").Create(&late).Error)
+	n, g, err := index.collect(ctx, []string{"child", "parent"})
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	assert.Zero(t, g)
+	var count int64
+	require.NoError(t, index.state.Model(&toolRetry{}).Count(&count).Error)
+	assert.Zero(t, count)
+	var prior []model.RequestTrace
+	require.NoError(t, db.Order("id").Find(&prior).Error)
+	require.Len(t, prior, 10)
+	require.Equal(t, "parent", prior[2].ConversationKey)
+	require.Equal(t, "child", prior[4].ConversationKey)
+	_, n, err = index.publish(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+	require.NoError(t, index.backfill(ctx, 109))
+	_, n, err = index.publish(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	cursor := model.TraceConversationCursor{Snapshot: 110}
+	items, err := model.ListTraceConversations(ctx, cursor, 10, model.TraceConversationFilter{UserID: 3, SortBy: "turn_count", MinTurns: 2})
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	thread := items[0].ConversationID
+	require.True(t, strings.HasPrefix(thread, toolThreadPrefix))
+	require.Equal(t, 2, items[0].TurnCount)
+	turns, err := model.ListTraceConversationTreeTurns(ctx, thread, cursor, 10)
+	require.NoError(t, err)
+	require.Len(t, turns, 2)
+	assert.Equal(t, "child", turns[0].TraceID)
+	assert.Equal(t, "parent", turns[1].TraceID)
+	var after []model.RequestTrace
+	require.NoError(t, db.Order("id").Find(&after).Error)
+	prior[2].ConversationKey, prior[4].ConversationKey = thread, thread
+	assert.Equal(t, prior, after)
+	var unchanged []owner
+	require.NoError(t, db.Table("logs").Find(&unchanged).Error)
+	assert.ElementsMatch(t, append(logs, late), unchanged)
+	// Another identical tool response destroys uniqueness. Do not choose
+	// a parent by arrival order, even if the first pairing was published.
+	add("duplicate", first, output, 102, "duplicate")
+	require.NoError(t, db.Table("logs").Create(&owner{"duplicate", 3, 19, model.LogTypeConsume}).Error)
+	require.NoError(t, index.backfill(ctx, 109))
+	_, n, err = index.publish(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 2, n)
+	require.NoError(t, db.Model(&model.RequestTrace{}).Where("conversation_key = ?", thread).Count(&count).Error)
+	assert.Zero(t, count)
+	// A client session assigned after collection takes precedence over the
+	// background proof. The orphaned neighbour returns to a single capture.
+	add("new-parent", first, strings.ReplaceAll(output, "77c304a8bc224623", "271efba68502c513"), 104, "new-parent")
+	add("new-child", strings.ReplaceAll(continuation, "77c304a8bc224623", "271efba68502c513"), end, 106, "new-child")
+	extra := []owner{{"new-parent", 3, 19, model.LogTypeConsume}, {"new-child", 3, 19, model.LogTypeConsume}}
+	require.NoError(t, db.Table("logs").Create(&extra).Error)
+	require.NoError(t, index.backfill(ctx, 109))
+	require.NoError(t, db.Model(&model.RequestTrace{}).Where("conversation_key = ?", "new-parent").UpdateColumn("conversation_key", "c_other").Error)
+	for range 2 {
+		_, _, err = index.publish(ctx)
+		require.NoError(t, err)
+	}
+	var labels []string
+	require.NoError(t, db.Model(&model.RequestTrace{}).Where("trace_id IN ? AND direction = ?", []string{"new-parent", "new-child"}, model.TraceDirectionClientRequest).Order("id").Pluck("conversation_key", &labels).Error)
+	assert.Equal(t, []string{"c_other", "new-child"}, labels)
+}
+
+func TestToolHistoryReadsVerifyCompressedPacks(t *testing.T) {
+	data := []byte("abcdefghijkl")
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads.Add(1)
+		assert.Equal(t, "bytes=0-11", r.Header.Get("Range"))
+		w.Header().Set("Content-Range", "bytes 0-11/12")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(data)
+	}))
+	defer server.Close()
+	key := filepath.Join(t.TempDir(), "fixture")
+	require.NoError(t, os.WriteFile(key, []byte(strings.Repeat("test-only", 4)), 0600))
+	t.Setenv("TRACE_S3_ACCESS_FILE", key)
+	t.Setenv("TRACE_S3_SECRET_FILE", key)
+	t.Setenv("TRACE_S3_ENDPOINT", server.URL)
+	t.Setenv("TRACE_S3_BUCKET", "isolated-test")
+	s, err := newStore()
+	require.NoError(t, err)
+	r := reader{store: s, packs: make([]readPack, 1)}
+	p := part{digest: sha256.Sum256(data), size: len(data)}
+	for _, start := range []int{0, 3, 7} {
+		got, err := r.readRegion(t.Context(), "pack", p, start, start+3)
+		require.NoError(t, err)
+		assert.Equal(t, data[start:start+3], got)
+	}
+	assert.EqualValues(t, 1, reads.Load())
+	p.digest[0] ^= 1
+	for range 2 {
+		_, err := r.readRegion(t.Context(), "corrupt", p, 0, 3)
+		require.ErrorIs(t, err, tracearchive.ErrInvalid)
+	}
+	assert.EqualValues(t, 3, reads.Load())
+}
 
 func TestTraceArchiveProtocol(t *testing.T) {
 	dir := t.TempDir()

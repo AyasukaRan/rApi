@@ -67,7 +67,7 @@ func openLogDB() (*gorm.DB, error) {
 	return db, nil
 }
 
-func serve(ctx context.Context, j job) error {
+func serve(ctx context.Context, j job, cachePacks int) error {
 	if !filepath.IsAbs(j.socket) {
 		return errors.New("absolute local socket required")
 	}
@@ -99,7 +99,7 @@ func serve(ctx context.Context, j job) error {
 	if err = os.Chmod(j.socket, 0600); err != nil {
 		return err
 	}
-	r := &reader{store: j.s, catalog: catalog{root: j.dir}}
+	r := &reader{store: j.s, catalog: catalog{root: j.dir}, packs: make([]readPack, cachePacks)}
 	defer r.close()
 	srv := &http.Server{Handler: tracearchive.Handler(r.read), ReadTimeout: 8 * time.Second, WriteTimeout: 45 * time.Second,
 		IdleTimeout: 20 * time.Second, MaxHeaderBytes: 8192, ErrorLog: log.New(io.Discard, "", 0)}
@@ -121,7 +121,11 @@ func serve(ctx context.Context, j job) error {
 }
 
 func run(ctx context.Context) error {
-	mode := flag.String("mode", "serve", "serve, initialize, stage, audit, verify, retire, worker or receipts")
+	mode := flag.String("mode", "serve", "serve, initialize, stage, audit, verify, retire, worker, receipts or conversations")
+	follow := flag.Bool("follow", false, "follow new trace legs from a private conversation index")
+	applyLinks := flag.Bool("apply-links", false, "publish verified tool continuations to the conversation list")
+	linkState := flag.String("link-state", "", "absolute private directory for conversation proofs and checkpoints")
+	cachePacks := flag.Int("read-packs", 0, "isolated bulk reader only: cache up to this many verified compressed packs in memory (64 MiB each)")
 	allowRetire := flag.Bool("retire-verified", false, "retire verified bytes after full S3 and private reader checks")
 	root := flag.String("index-dir", "/var/lib/rapi-trace-archive/index", "local cache of committed S3 indexes")
 	socket := flag.String("socket", tracearchive.Socket, "private Unix listener")
@@ -132,8 +136,16 @@ func run(ctx context.Context) error {
 	end := flag.Int64("until", 0, "exclusive UTC day, Unix seconds")
 	mib := flag.Int64("mib", 12, "maximum average packed MiB/s")
 	flag.Parse()
-	if !filepath.IsAbs(*root) || *mib < 1 || *mib > 128 {
+	if !filepath.IsAbs(*root) || *mib < 1 || *mib > 128 || *cachePacks < 0 || *cachePacks > 96 || (*cachePacks > 0 && *mode != "serve") {
 		return errors.New("invalid archive settings")
+	}
+	if *mode == "conversations" {
+		// This mode has no S3 write capability. Historical chunks are read
+		// through the same verified archive reader as the dashboard.
+		return runToolIndex(ctx, *linkState, *start, *end, *follow, *applyLinks, *mib<<20)
+	}
+	if *follow || *applyLinks || *linkState != "" {
+		return errors.New("conversation options require conversations mode")
 	}
 	s, err := newStore()
 	if err != nil {
@@ -146,7 +158,7 @@ func run(ctx context.Context) error {
 	}
 	switch *mode {
 	case "serve":
-		return serve(ctx, j)
+		return serve(ctx, j, *cachePacks)
 	case "initialize":
 		return s.initialize(ctx)
 	case "stage", "verify", "audit":

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -104,6 +105,51 @@ type reader struct {
 	mu      sync.Mutex
 	catalog catalog
 	recent  []catalog
+	packMu  sync.Mutex
+	packs   []readPack
+}
+
+type readPack struct {
+	key  string
+	data []byte
+}
+
+// Keep the ordinary interactive reader on small range requests. A separate
+// bulk reader can trade a bounded amount of RAM for sequential disk reads.
+// Serialize cold misses so simultaneous tools cannot flood the archive disk.
+func (r *reader) readRegion(ctx context.Context, key string, p part, start, end int) ([]byte, error) {
+	if len(r.packs) == 0 {
+		return r.store.readRange(ctx, key, start, end, p.size)
+	}
+	if start < 0 || end <= start || end > p.size || p.size > maxObjectBytes {
+		return nil, tracearchive.ErrInvalid
+	}
+	r.packMu.Lock()
+	defer r.packMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for i, pack := range r.packs {
+		if key != pack.key {
+			continue
+		}
+		if len(pack.data) != p.size {
+			return nil, tracearchive.ErrInvalid
+		}
+		copy(r.packs[1:i+1], r.packs[:i])
+		r.packs[0] = pack
+		return pack.data[start:end:end], nil
+	}
+	data, err := r.store.readRange(ctx, key, 0, p.size, p.size)
+	if err != nil {
+		return nil, err
+	}
+	if sha256.Sum256(data) != p.digest {
+		return nil, tracearchive.ErrInvalid
+	}
+	copy(r.packs[1:], r.packs)
+	r.packs[0] = readPack{key, data}
+	return data[start:end:end], nil
 }
 
 func (r *reader) close() {
@@ -205,7 +251,7 @@ func (r *reader) read(ctx context.Context, bucket int64, refs []tracearchive.Ref
 			n++
 		}
 		key := objectName("pack", bucket, first.part.digest)
-		data, err := r.store.readRange(ctx, key, first.start, end, first.part.size)
+		data, err := r.readRegion(ctx, key, first.part, first.start, end)
 		if err != nil {
 			return nil, err
 		}
