@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,18 +19,30 @@ import (
 // spooled until the configured capture limit and consumed by the async writer.
 const tracePreviewBytes = 1 << 20
 
+// Only an explicitly memory-budgeted satellite with local trace storage
+// may retain extra readers. Semaphores bound retained bytes, never allocate
+// them up front. Do not infer available memory from host RAM in a container.
+var traceCaptureScale = func() int64 {
+	limit := debug.SetMemoryLimit(-1)
+	if !common.IsSatellite() || os.Getenv("SATELLITE_TRACE_SPOOL_DIR") == "" ||
+		strings.EqualFold(os.Getenv("SATELLITE_TRACE_SPOOL_ENABLED"), "false") || limit == math.MaxInt64 {
+		return 1
+	}
+	return min(3, max(1, limit/(2<<30)))
+}()
+
 // Include captures still streaming and captures queued for persistence.
 var requestTraceSpools traceSpoolTracker
-var requestTraceSpoolBytes = semaphore.NewWeighted(32 << 20)
+var requestTraceSpoolBytes = semaphore.NewWeighted((32 << 20) * traceCaptureScale)
 
 // Reuse full blocks without retaining more than 4 MiB of idle diagnostic data.
 var requestTraceSpoolChunks = make(chan []byte, 64)
 
 const traceSpoolChunkBytes = 64 << 10
 
-// A streamed exchange can have two distinct long responses. The combined
-// queue stays at 32 MiB regardless of the number of open spool files.
-const maxTraceSpools = 128
+// A streamed exchange can have two distinct long responses. All open
+// spools share the same bounded queue budget.
+var maxTraceSpools = 128 * int(traceCaptureScale)
 
 type traceSpoolTracker struct {
 	mu      sync.Mutex
@@ -182,9 +196,9 @@ func (s *traceSpool) run() {
 // while waiting for a writer. A large body never draws on the small-body pool.
 var (
 	traceSmallBuffers      = semaphore.NewWeighted(96 << 20)
-	traceLargeBuffers      = semaphore.NewWeighted(128 << 20)
-	traceUpstreamInputs    = semaphore.NewWeighted(64 << 20)
-	traceCompletedInputs   = semaphore.NewWeighted(32 << 20)
+	traceLargeBuffers      = semaphore.NewWeighted((128 << 20) * traceCaptureScale)
+	traceUpstreamInputs    = semaphore.NewWeighted((64 << 20) * traceCaptureScale)
+	traceCompletedInputs   = semaphore.NewWeighted((32 << 20) * traceCaptureScale)
 	traceEmergencyPreviews = make(chan struct{}, 4096) // at most 8 MiB of overloaded previews
 )
 

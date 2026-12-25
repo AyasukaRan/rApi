@@ -214,19 +214,65 @@ func createSatelliteTraceChunksInDB(db *gorm.DB, chunks []RequestTracePayloadChu
 // A byte budget bounds each delivery, while one larger event remains deliverable.
 // Read IDs first so pending large requests do not all enter memory at once.
 func PendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, kinds ...string) ([]SatelliteLogEvent, error) {
-	return pendingSatelliteLogEvents(ctx, limit, maxBytes, tracePriorityThenFiles, nil, kinds...)
+	return pendingSatelliteLogEvents(ctx, limit, maxBytes, tracePriorityThenFiles, nil, nil, kinds...)
 }
 
 // Periodic FIFO delivery lets an older large trace use the full byte budget.
 // Otherwise it may never fit beside a continuous stream of priority events.
 func PendingSatelliteTraceEventsFIFO(ctx context.Context, limit, maxBytes int) ([]SatelliteLogEvent, error) {
-	return pendingSatelliteLogEvents(ctx, limit, maxBytes, traceFIFO, nil, "trace", "trace_chunk")
+	return pendingSatelliteLogEvents(ctx, limit, maxBytes, traceFIFO, nil, nil, "trace", "trace_chunk")
+}
+
+// A reservation never contains a sendable event with a local file reference.
+// Only the encoder that owns it may expand the files, in delivery order.
+type SatelliteTraceReservation struct {
+	events []SatelliteLogEvent
+	files  []traceSpoolInput
+	IDs    []int64
+	Bytes  int
+}
+
+type traceSpoolInput struct {
+	index     int
+	reference string
+	expanded  int
+}
+
+func (r *SatelliteTraceReservation) Materialize(ctx context.Context) ([]SatelliteLogEvent, error) {
+	events := slices.Clone(r.events)
+	for _, file := range r.files {
+		body, err := readSatelliteTraceSpool(ctx, file.reference)
+		if err != nil {
+			return nil, err
+		}
+		event := &events[file.index]
+		payload, err := sjson.SetBytes(event.Payload, "body", body)
+		if err != nil {
+			return nil, err
+		}
+		// Do not trust the declared length of a stored reference. The body
+		// digest and length were checked on read, now check JSON expansion.
+		canonical, err := common.Marshal(common.RawMessage(payload))
+		if err != nil || len(canonical) > file.expanded {
+			return nil, errors.New("satellite trace exceeds its reserved bytes")
+		}
+		event.Payload = payload
+	}
+	return events, nil
 }
 
 // PendingSatelliteTraceBatch lets a single dispatcher prepare the next
 // disjoint upload while earlier batches await their durable receipts. The
 // exclusions are volatile: after a crash the entire outbox is eligible again.
 func PendingSatelliteTraceBatch(ctx context.Context, maxBytes int, fifo bool, inFlight []int64) ([]SatelliteLogEvent, error) {
+	reservation, err := ReserveSatelliteTraceBatch(ctx, maxBytes, fifo, inFlight)
+	if err != nil {
+		return nil, err
+	}
+	return reservation.Materialize(ctx)
+}
+
+func ReserveSatelliteTraceBatch(ctx context.Context, maxBytes int, fifo bool, inFlight []int64) (*SatelliteTraceReservation, error) {
 	// Leave room for the 128 spool candidates even with SQLite's 999 binds.
 	if len(inFlight) > 5*128 {
 		return nil, errors.New("too many satellite trace events in flight")
@@ -240,10 +286,19 @@ func PendingSatelliteTraceBatch(ctx context.Context, maxBytes int, fifo bool, in
 		// over many uploads, losing local compression and delaying playback.
 		order = tracePriorityThenFIFO
 	}
-	return pendingSatelliteLogEvents(ctx, 128, maxBytes, order, inFlight, "trace", "trace_chunk")
+	r := &SatelliteTraceReservation{}
+	events, err := pendingSatelliteLogEvents(ctx, 128, maxBytes, order, inFlight, r, "trace", "trace_chunk")
+	if err != nil {
+		return nil, err
+	}
+	r.events = events
+	for _, e := range events {
+		r.IDs = append(r.IDs, e.ID)
+	}
+	return r, nil
 }
 
-func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, order traceDeliveryOrder, inFlight []int64, kinds ...string) ([]SatelliteLogEvent, error) {
+func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, order traceDeliveryOrder, inFlight []int64, reservation *SatelliteTraceReservation, kinds ...string) ([]SatelliteLogEvent, error) {
 	limit = min(max(limit, 1), 128)
 	maxBytes = min(max(maxBytes, 1), SatelliteLogEventMaxBytes)
 	query := satelliteLogStore(LOG_DB).WithContext(ctx).Model(&SatelliteLogOutbox{})
@@ -380,6 +435,7 @@ func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, order t
 			canonicalSize := len(payload)
 			deliverySize := len(payload)
 			traceTemplate := ""
+			var deferred string
 			if row.Kind == "trace" {
 				var record satelliteTraceRecord
 				if err := common.Unmarshal(payload, &record); err != nil {
@@ -400,59 +456,69 @@ func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, order t
 							break
 						}
 					}
-					body, err := readSatelliteTraceSpool(ctx, record.Body)
-					if err != nil {
-						return nil, err
-					}
 					// Build the legacy receipt template while this is still a
 					// small spool reference. Insert the verified body just once.
 					payload, err = sjson.SetBytes(payload, "body_encoding", "")
 					if err != nil {
 						return nil, err
 					}
-					if !wireEnabled && len(body) > requestTraceResponseInlineBytes {
+					if !wireEnabled {
 						template, err := sjson.SetBytes(payload, "body", "")
 						if err != nil {
 							return nil, err
 						}
-						traceTemplate = base64.StdEncoding.EncodeToString(template)
+						if ref.Size > requestTraceResponseInlineBytes {
+							traceTemplate = base64.StdEncoding.EncodeToString(template)
+						}
 						payload = template
 					}
-					payload, err = sjson.SetBytes(payload, "body", body)
-					if err != nil {
-						return nil, err
-					}
-					record.Body, record.BodyEncoding = body, ""
-				}
-				// Only the wire size is needed for admission. The receiver still
-				// validates both the canonical and the exact legacy receipt.
-				canonical, err := common.Marshal(common.RawMessage(payload))
-				if err != nil {
-					return nil, err
-				}
-				canonicalSize = len(canonical)
-				inlinePayload := payload
-				if len(events) > 0 && canonicalSize > SatelliteLogEventMaxBytes-canonicalBytes {
-					break
-				}
-				if wireEnabled {
-					var err error
-					payload, err = encodeSatelliteTraceWire(payload, record, attached)
-					if err != nil {
-						return nil, err
-					}
-					if len(events) > 0 && len(payload) > budget-size {
-						break
-					}
-				}
-				deliverySize = len(payload)
-				if bytes.Equal(payload, inlinePayload) {
-					deliverySize = canonicalSize
-					if traceTemplate == "" && record.BodyEncoding == "" && len(record.Body) > requestTraceResponseInlineBytes {
-						var err error
-						traceTemplate, err = satelliteTraceInlineTemplate(payload, record.Body)
+					if !wireEnabled && reservation != nil {
+						deferred = record.Body
+						canonicalSize = len(payload) - 2 + int(ref.JSONSize)
+						deliverySize = canonicalSize
+					} else {
+						body, err := readSatelliteTraceSpool(ctx, record.Body)
 						if err != nil {
 							return nil, err
+						}
+						payload, err = sjson.SetBytes(payload, "body", body)
+						if err != nil {
+							return nil, err
+						}
+						record.Body, record.BodyEncoding = body, ""
+					}
+				}
+				if deferred == "" {
+					// Only the wire size is needed for admission. The receiver still
+					// validates both the canonical and the exact legacy receipt.
+					canonical, err := common.Marshal(common.RawMessage(payload))
+					if err != nil {
+						return nil, err
+					}
+					canonicalSize = len(canonical)
+					inlinePayload := payload
+					if len(events) > 0 && canonicalSize > SatelliteLogEventMaxBytes-canonicalBytes {
+						break
+					}
+					if wireEnabled {
+						var err error
+						payload, err = encodeSatelliteTraceWire(payload, record, attached)
+						if err != nil {
+							return nil, err
+						}
+						if len(events) > 0 && len(payload) > budget-size {
+							break
+						}
+					}
+					deliverySize = len(payload)
+					if bytes.Equal(payload, inlinePayload) {
+						deliverySize = canonicalSize
+						if traceTemplate == "" && record.BodyEncoding == "" && len(record.Body) > requestTraceResponseInlineBytes {
+							var err error
+							traceTemplate, err = satelliteTraceInlineTemplate(payload, record.Body)
+							if err != nil {
+								return nil, err
+							}
 						}
 					}
 				}
@@ -468,6 +534,9 @@ func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, order t
 			if len(events) > 0 && eventBytes > budget-size {
 				break
 			}
+			if deferred != "" {
+				reservation.files = append(reservation.files, traceSpoolInput{len(events), deferred, canonicalSize})
+			}
 			events = append(events, SatelliteLogEvent{ID: row.ID, Kind: row.Kind, SourceID: row.SourceID,
 				Payload: json.RawMessage(payload), TracePayloadTemplate: traceTemplate})
 			canonicalBytes += canonicalSize
@@ -481,6 +550,9 @@ func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, order t
 			}
 			size += eventBytes
 		}
+	}
+	if reservation != nil {
+		reservation.Bytes = size
 	}
 	return events, nil
 }

@@ -218,6 +218,7 @@
   "TokenAuth ValidateUserToken database error: %s": "TokenAuth ValidateUserToken 数据库出错: %s",
   "TokenAuthReadOnly GetTokenByKey database error: %s": "TokenAuthReadOnly GetTokenByKey 数据库出错: %s",
   "TokenAuthReadOnly GetUserCache error for user %d: %v": "TokenAuthReadOnly GetUserCache 获取用户 %d 出错: %v",
+  "Trace delivery batches=%d ack=%d failures=%d seconds=%d mean_ms select=%d pack=%d send=%d confirm=%d": "追踪回传 批次=%d 确认记录=%d 失败批次=%d 统计秒数=%d 平均耗时(毫秒) 选取=%d 打包=%d 传输=%d 本地确认=%d",
   "Truncate abilities failed: %s": "修复渠道一致性: 清空 abilities 表失败: %s",
   "Trying to read %d bytes to determine file type": "读取前 %d 字节来判断文件类型",
   "USER_SESSION_ISSUANCE_WINDOW_SECONDS exceeds revoked retention; configured_window_seconds=%d revoked_retention_seconds=%d effective_window_seconds=%d": "USER_SESSION_ISSUANCE_WINDOW_SECONDS 大于已吊销会话的保留时长，已按保留时长生效: configured_window_seconds=%d revoked_retention_seconds=%d effective_window_seconds=%d",

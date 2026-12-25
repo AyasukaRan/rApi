@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -31,6 +32,11 @@ const (
 
 var satelliteTraceSpoolDiskSpace = getSatelliteTraceSpoolDiskSpace
 var errSatelliteTraceSpoolCapacity = errors.New("satellite trace spool capacity reached")
+
+var traceSpoolWriters = sync.Pool{New: func() any {
+	w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	return w
+}}
 
 type satelliteTraceSpoolRef struct {
 	ID             string `json:"id"`
@@ -282,9 +288,9 @@ func withSatelliteTraceSpoolLock(fn func() error) error {
 	}
 }
 
-// The caller registers its durable database reference before releasing the
-// directory lock. A collector therefore cannot mistake an in-flight write for
-// an orphan. This function is only for the background trace writer.
+// Background writers reserve a counted temporary file, then stage its database
+// receipt before publication. No outbox row can reference it until the rename
+// and directory sync succeed. Staged receipts use the existing orphan policy.
 func storeSatelliteTraceSpool(body string, maxJSONBytes int, register func(string) error) (string, error) {
 	if !satelliteTraceSpoolEnabled() {
 		return "", errors.New("satellite trace spool is disabled")
@@ -322,7 +328,8 @@ func storeSatelliteTraceSpool(body string, maxJSONBytes int, register func(strin
 		return "", err
 	}
 	compressed := satelliteTraceSpoolBuffer{limit: remaining, maxBytes: maxBytes, maxFiles: maxFiles}
-	writer, _ := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
+	writer := traceSpoolWriters.Get().(*gzip.Writer)
+	writer.Reset(&compressed)
 	digest := sha256.New()
 	if _, err := io.Copy(writer, io.TeeReader(strings.NewReader(body), digest)); err != nil {
 		return "", err
@@ -330,6 +337,8 @@ func storeSatelliteTraceSpool(body string, maxJSONBytes int, register func(strin
 	if err := writer.Close(); err != nil {
 		return "", err
 	}
+	writer.Reset(io.Discard)
+	traceSpoolWriters.Put(writer)
 	var randomID [32]byte
 	if _, err := rand.Read(randomID[:]); err != nil {
 		return "", errors.New("satellite trace spool ID generation failed")
@@ -343,21 +352,23 @@ func storeSatelliteTraceSpool(body string, maxJSONBytes int, register func(strin
 		return "", errors.New("satellite trace spool reference encoding failed")
 	}
 	value := string(encoded)
+	directory, err := satelliteTraceSpoolDirectory()
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return "", errors.New("satellite trace spool directory cannot be opened")
+	}
+	defer root.Close()
+	dir, err := root.Open(".")
+	if err != nil {
+		return "", errors.New("satellite trace spool directory cannot be read")
+	}
+	defer dir.Close()
+	temporary := ref.ID + ".tmp"
+	var file *os.File
 	err = withSatelliteTraceSpoolLock(func() error {
-		directory, err := satelliteTraceSpoolDirectory()
-		if err != nil {
-			return err
-		}
-		root, err := os.OpenRoot(directory)
-		if err != nil {
-			return errors.New("satellite trace spool directory cannot be opened")
-		}
-		defer root.Close()
-		dir, err := root.Open(".")
-		if err != nil {
-			return errors.New("satellite trace spool directory cannot be read")
-		}
-		defer dir.Close()
 		files, usedBytes, err := getSatelliteTraceSpoolUsage(root, dir)
 		if err != nil {
 			return err
@@ -373,35 +384,57 @@ func storeSatelliteTraceSpool(body string, maxJSONBytes int, register func(strin
 		if available <= reserve || uint64(ref.CompressedSize) > available-reserve {
 			return errors.New("satellite trace spool disk reserve reached")
 		}
-		temporary := ref.ID + ".tmp"
-		file, err := root.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		file, err = root.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			return errors.New("satellite trace spool file cannot be created")
 		}
-		defer root.Remove(temporary)
-		_, writeErr := io.Copy(file, bytes.NewReader(compressed.Bytes()))
-		syncErr := file.Sync()
-		closeErr := file.Close()
-		if writeErr != nil || syncErr != nil || closeErr != nil {
+		// Account for the entire compressed file before another writer
+		// checks capacity, including over a blue/green handover.
+		if _, err := file.Write(compressed.Bytes()); err != nil {
+			_ = file.Close()
+			_ = root.Remove(temporary)
 			return errors.New("satellite trace spool file write failed")
-		}
-		if err := root.Rename(temporary, ref.ID+".gz"); err != nil {
-			return errors.New("satellite trace spool file publication failed")
-		}
-		if err := dir.Sync(); err != nil {
-			_ = root.Remove(ref.ID + ".gz")
-			return errors.New("satellite trace spool directory synchronization failed")
-		}
-		if err := register(value); err != nil {
-			_ = root.Remove(ref.ID + ".gz")
-			_ = dir.Sync()
-			return errors.New("satellite trace spool registration failed")
 		}
 		return nil
 	})
 	if err != nil {
 		return "", err
 	}
+	// Neither disk flush nor SQL may hold up every other trace publisher.
+	// If the process dies here, the temporary file is still counted and
+	// eligible for the same one-hour orphan sweep as before.
+	unpublished := temporary
+	defer func() {
+		if unpublished != "" {
+			_ = withSatelliteTraceSpoolLock(func() error { return root.Remove(unpublished) })
+		}
+	}()
+	syncErr := file.Sync()
+	written, statErr := file.Stat()
+	if closeErr := file.Close(); syncErr != nil || statErr != nil || closeErr != nil {
+		return "", errors.New("satellite trace spool file write failed")
+	}
+	if err := register(value); err != nil {
+		return "", errors.New("satellite trace spool registration failed")
+	}
+	err = withSatelliteTraceSpoolLock(func() error {
+		info, err := root.Lstat(temporary)
+		if err != nil || !os.SameFile(written, info) || !info.Mode().IsRegular() || info.Size() != ref.CompressedSize {
+			return errors.New("satellite trace spool staged file changed")
+		}
+		if err := root.Rename(temporary, ref.ID+".gz"); err != nil {
+			return errors.New("satellite trace spool file publication failed")
+		}
+		unpublished = ref.ID + ".gz"
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := dir.Sync(); err != nil {
+		return "", errors.New("satellite trace spool directory synchronization failed")
+	}
+	unpublished = ""
 	return value, nil
 }
 

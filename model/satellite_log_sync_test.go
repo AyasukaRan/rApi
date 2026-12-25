@@ -717,7 +717,7 @@ func TestSatelliteTraceSpoolDatabaseMatrix(t *testing.T) {
 			require.NoError(t, StoreRequestTraceBody(short, "small body", 88))
 			assert.Equal(t, "small body", short.Body)
 			assert.Empty(t, short.BodyEncoding)
-			body := strings.Repeat("A complete message: \"quoted\", \\escaped, 中文\n", 1200)
+			body := strings.Repeat("A complete message: \"quoted\", \\escaped, 中文 <>& \u2028\u2029\n", 1200)
 			encodedBody, err := common.Marshal(body)
 			require.NoError(t, err)
 			traces := []*RequestTrace{
@@ -770,6 +770,19 @@ func TestSatelliteTraceSpoolDatabaseMatrix(t *testing.T) {
 			replayed, err := PendingSatelliteTraceEventsFIFO(ctx, 128, 4<<20)
 			require.NoError(t, err)
 			assert.Equal(t, events, replayed, "receipt hashes must survive retries without reserialization drift")
+			selection, err := ReserveSatelliteTraceBatch(ctx, 4<<20, true, nil)
+			require.NoError(t, err)
+			require.Len(t, selection.IDs, len(events))
+			next, err := ReserveSatelliteTraceBatch(ctx, 4<<20, true, selection.IDs)
+			require.NoError(t, err)
+			assert.Empty(t, next.IDs, "no other encoder may claim an in-flight file")
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			_, err = selection.Materialize(cancelled)
+			require.ErrorIs(t, err, context.Canceled)
+			packed, err := selection.Materialize(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, events, packed, "deferred reads must preserve every legacy receipt")
 			for i, event := range events {
 				// Rebuild the pre-pipeline representation from the original
 				// outbox record, including its escaped and non-ASCII text.
@@ -1284,6 +1297,27 @@ func TestSatelliteTraceSpoolCapacityBackpressure(t *testing.T) {
 		retained, err := readSatelliteTraceSpool(t.Context(), value)
 		require.NoError(t, err)
 		assert.Equal(t, body, retained)
+	})
+
+	t.Run("registration does not block another capture and still consumes capacity", func(t *testing.T) {
+		t.Setenv("SATELLITE_TRACE_SPOOL_DIR", t.TempDir())
+		t.Setenv("SATELLITE_TRACE_SPOOL_MAX_FILES", "2")
+		var second string
+		register := func(string) error { return nil }
+		first, err := storeSatelliteTraceSpool(body, SatelliteLogEventMaxBytes, func(string) error {
+			var err error
+			second, err = storeSatelliteTraceSpool("independent", SatelliteLogEventMaxBytes, register)
+			require.NoError(t, err)
+			_, err = storeSatelliteTraceSpool("third", SatelliteLogEventMaxBytes, register)
+			require.ErrorIs(t, err, errSatelliteTraceSpoolCapacity)
+			return nil
+		})
+		require.NoError(t, err)
+		for ref, want := range map[string]string{first: body, second: "independent"} {
+			got, err := readSatelliteTraceSpool(t.Context(), ref)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		}
 	})
 
 	t.Run("compression stops consuming an oversized body", func(t *testing.T) {

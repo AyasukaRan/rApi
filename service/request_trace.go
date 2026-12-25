@@ -774,9 +774,10 @@ func (job *traceWriteJob) persist() {
 const (
 	traceSmallJobBytes   = 64 << 10
 	traceSmallJobs       = 1024
-	traceLargeJobs       = 32
 	traceLargeQueueBytes = 128 << 20
 )
+
+var traceLargeJobs = 32 + 16*(int(traceCaptureScale)-1)
 
 type traceWriteQueue struct {
 	dropped                  atomic.Uint64
@@ -806,7 +807,10 @@ func (q *traceWriteQueue) reserve(size int, compacted bool) bool {
 		q.small++
 		return true
 	}
-	if q.large >= traceLargeJobs || size > traceLargeQueueBytes-q.largeBytes {
+	// The queue accounts for the same retained readers as the capture
+	// pools. Bound queued memory separately from any single reader.
+	queuedBytes := traceLargeQueueBytes + (int(traceCaptureScale)-1)*(64<<20)
+	if q.large >= traceLargeJobs || size > queuedBytes-q.largeBytes {
 		return false
 	}
 	q.large++
