@@ -1140,6 +1140,28 @@ func TestTraceAdmissionRespondsToLoadAndReceipts(t *testing.T) {
 	assert.Equal(t, 2, dedicated.limit)
 	dedicated.observe(importResult{duration: 6 * time.Second})
 	assert.Equal(t, 1, dedicated.limit)
+	t.Run("healthy large receipts keep dedicated lanes open", func(t *testing.T) {
+		worker := newImportControl(12, 8)
+		worker.adjust(at, 1, hostLoad{})
+		assert.Equal(t, 3, worker.limit)
+		for range 3 {
+			worker.observe(importResult{plainBytes: 15 << 20, duration: 2200 * time.Millisecond})
+		}
+		worker.adjust(at.Add(5*time.Second), 90, hostLoad{})
+		assert.Equal(t, 4, worker.limit)
+		for _, load := range []hostLoad{{busy: true}, {memoryHigh: true}} {
+			underLoad := worker
+			underLoad.observe(importResult{plainBytes: 15 << 20, duration: 1500 * time.Millisecond})
+			underLoad.adjust(at.Add(10*time.Second), 90, load)
+			assert.Equal(t, 2, underLoad.limit)
+		}
+		worker.observe(importResult{plainBytes: 1 << 20, duration: 2200 * time.Millisecond})
+		worker.adjust(at.Add(10*time.Second), 90, hostLoad{})
+		assert.Equal(t, 2, worker.limit)
+		worker.observe(importResult{plainBytes: 16 << 20, duration: time.Second, failed: true})
+		worker.adjust(at.Add(15*time.Second), 90, hostLoad{})
+		assert.Equal(t, 1, worker.limit)
+	})
 	for _, load := range []hostLoad{{busy: true}, {memoryHigh: true}} {
 		throttled := c
 		throttled.adjust(at.Add(10*time.Second), 40, load)

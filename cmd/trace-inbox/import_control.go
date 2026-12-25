@@ -84,6 +84,7 @@ type importControl struct {
 	cursor                    int
 	since                     time.Time
 	count                     int
+	plainBytes                int64
 	elapsed, slowest, latency time.Duration
 }
 
@@ -102,6 +103,7 @@ func (c *importControl) stalled(r importResult) bool {
 
 func (c *importControl) observe(r importResult) {
 	c.count++
+	c.plainBytes += r.plainBytes
 	c.elapsed += r.duration
 	c.slowest = max(c.slowest, r.duration)
 	if c.stalled(r) {
@@ -121,12 +123,29 @@ func (c *importControl) adjust(now time.Time, ready int, load hostLoad) {
 	// Keep capacity for those batches. Any slow sample still halves the
 	// next window, and failed receipts immediately stop parallel work.
 	grow, shrink, halve := 750*time.Millisecond, 900*time.Millisecond, 1500*time.Millisecond
-	if len(c.starts) > defaultTraceStarts {
+	dedicated := len(c.starts) > defaultTraceStarts
+	if dedicated {
 		grow, shrink, halve = 1250*time.Millisecond, 1600*time.Millisecond, 2100*time.Millisecond
 	}
+	// A full catch-up batch can take two seconds even at a healthy byte
+	// rate. Allow one more concurrent commit while each lane is still
+	// committing at least 6 MiB/s. Leave small or stalled batches on the
+	// latency policy. The independent in-flight byte limit still applies.
+	bulk := dedicated && samples > 0 && c.plainBytes >= int64(samples)*(8<<20) &&
+		c.elapsed > 0 && c.plainBytes*1000 >= c.elapsed.Milliseconds()*(6<<20)
 	switch {
-	case load.memoryHigh || load.busy || c.slowest >= 3*time.Second || c.latency >= halve:
+	case load.memoryHigh || load.busy || c.slowest >= 3*time.Second:
 		c.limit = max(1, c.limit/2)
+	case bulk && ready >= 8:
+		if samples >= c.limit && c.limit < 5 {
+			c.limit = min(c.ceiling, c.limit+1)
+		}
+	case !bulk && c.latency >= halve:
+		c.limit = max(1, c.limit/2)
+	case dedicated && ready < 8:
+		// awaitStart already caps work by the number of ready batches.
+		// One idle poll must not serialize the next five seconds of a burst.
+		c.limit = min(3, c.ceiling)
 	case ready < 2:
 		c.limit = 1
 	case ready < 8:
@@ -138,7 +157,7 @@ func (c *importControl) adjust(now time.Time, ready int, load hostLoad) {
 	case c.latency < grow && samples >= c.limit:
 		c.limit = min(c.ceiling, c.limit+1)
 	}
-	c.count, c.elapsed, c.slowest = 0, 0, 0
+	c.count, c.plainBytes, c.elapsed, c.slowest = 0, 0, 0, 0
 }
 
 func (c *importControl) started(at time.Time) time.Time {
