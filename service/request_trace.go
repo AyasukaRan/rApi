@@ -778,7 +778,21 @@ const (
 	traceLargeQueueBytes = 128 << 20
 )
 
-var traceLargeJobs = 32 + 16*(int(traceCaptureScale)-1)
+var traceLargeQueueBudget = traceLargeQueueBytes + (int(traceCaptureScale)-1)*(64<<20)
+
+// The byte budget is the hard limit. A burst of sub-megabyte conversations
+// can otherwise exhaust the job slots with most of that budget still free.
+// Keep at least one quarter of the small slots for ordinary completions.
+var traceLargeJobs, traceCompactedJobs = func() (int, int) {
+	switch traceCaptureScale {
+	case 3:
+		return 256, traceSmallJobs * 3 / 4
+	case 2:
+		return 128, traceSmallJobs / 2
+	default:
+		return 32, 32
+	}
+}()
 
 type traceWriteQueue struct {
 	dropped                  atomic.Uint64
@@ -803,7 +817,7 @@ func (q *traceWriteQueue) reserve(size int, compacted bool) bool {
 	if size <= traceSmallJobBytes {
 		// Keep the remaining small slots for ordinary completions, even
 		// when a burst of long conversations needs to shed diagnostics.
-		if q.small >= traceSmallJobs || compacted && q.compacted >= traceLargeJobs {
+		if q.small >= traceSmallJobs || compacted && q.compacted >= traceCompactedJobs {
 			return false
 		}
 		q.small++
@@ -814,8 +828,7 @@ func (q *traceWriteQueue) reserve(size int, compacted bool) bool {
 	}
 	// The queue accounts for the same retained readers as the capture
 	// pools. Bound queued memory separately from any single reader.
-	queuedBytes := traceLargeQueueBytes + (int(traceCaptureScale)-1)*(64<<20)
-	if q.large >= traceLargeJobs || size > queuedBytes-q.largeBytes {
+	if q.large >= traceLargeJobs || size > traceLargeQueueBudget-q.largeBytes {
 		return false
 	}
 	q.large++

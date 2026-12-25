@@ -710,8 +710,8 @@ func TestTraceCaptureQueueOverloadCleansFilesWithoutChangingResponse(t *testing.
 	spool := buffer.spool
 	path := spool.filePath
 	require.NotEmpty(t, path)
-	require.True(t, requestTraceWrites.reserve(traceLargeQueueBytes, false))
-	t.Cleanup(func() { requestTraceWrites.release(traceLargeQueueBytes, false) })
+	require.True(t, requestTraceWrites.reserve(traceLargeQueueBudget, false))
+	t.Cleanup(func() { requestTraceWrites.release(traceLargeQueueBudget, false) })
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -730,7 +730,7 @@ func TestTraceCaptureQueueOverloadCleansFilesWithoutChangingResponse(t *testing.
 func TestTraceWriteQueueAdmitsSmallCompletionsDuringLargeBacklog(t *testing.T) {
 	unblock := make(chan struct{})
 	started := make(chan struct{}, 4)
-	persisted := make(chan struct{}, 1100)
+	persisted := make(chan struct{}, traceSmallJobs+traceLargeJobs)
 	q := traceWriteQueue{
 		jobs: make(chan traceWriteJob, traceSmallJobs+traceLargeJobs),
 		persist: func(*traceWriteJob) {
@@ -749,8 +749,10 @@ func TestTraceWriteQueueAdmitsSmallCompletionsDuringLargeBacklog(t *testing.T) {
 		defer cancel()
 		require.NoError(t, q.drain(ctx))
 	})
-	large := traceWriteJob{legs: []*traceLeg{{record: &model.RequestTrace{Headers: strings.Repeat("h", 6<<20)}}}}
-	for range 21 {
+	const payloadSize = 6 << 20
+	large := traceWriteJob{legs: []*traceLeg{{record: &model.RequestTrace{Headers: strings.Repeat("h", payloadSize)}}}}
+	admitted := traceLargeQueueBudget / large.retainedBytes()
+	for range admitted {
 		require.True(t, q.submit(large))
 	}
 	for range 4 {
@@ -772,9 +774,30 @@ func TestTraceWriteQueueAdmitsSmallCompletionsDuringLargeBacklog(t *testing.T) {
 	require.False(t, q.submit(small), "shutdown must close admission")
 	once.Do(func() { close(unblock) })
 	require.NoError(t, q.drain(t.Context()))
-	for range 1024 + 21 {
+	for range traceSmallJobs + admitted {
 		<-persisted
 	}
+}
+
+func TestTraceWriteQueueAdmitsSubMegabyteBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		q := traceWriteQueue{
+			jobs:    make(chan traceWriteJob, traceSmallJobs+traceLargeJobs),
+			persist: func(*traceWriteJob) { <-release },
+		}
+		defer func() {
+			close(release)
+			require.NoError(t, q.drain(t.Context()))
+		}()
+		// Hold the workers while several upstream chunks finish together.
+		job := traceWriteJob{legs: []*traceLeg{{record: &model.RequestTrace{Headers: strings.Repeat("h", 256<<10)}}}}
+		for range traceLargeJobs {
+			require.True(t, q.submit(job))
+		}
+		require.False(t, q.submit(job), "small bodies must still respect the large job count limit")
+		require.True(t, q.submit(traceWriteJob{legs: []*traceLeg{{record: &model.RequestTrace{TraceId: "ordinary"}}}}))
+	})
 }
 
 func TestTraceWriteQueueKeepsCompactedTurnsDuringSmallBacklog(t *testing.T) {
@@ -797,7 +820,7 @@ func TestTraceWriteQueueKeepsCompactedTurnsDuringSmallBacklog(t *testing.T) {
 		}
 		// Large byte budget exhausted; a long input can only fit after
 		// dropping its reader and retaining its conversation metadata.
-		occupied := traceLargeQueueBytes + (int(traceCaptureScale)-1)*(64<<20)
+		occupied := traceLargeQueueBudget
 		require.True(t, q.reserve(occupied, false))
 		defer func() {
 			releaseOrdinary()
@@ -825,11 +848,11 @@ func TestTraceWriteQueueKeepsCompactedTurnsDuringSmallBacklog(t *testing.T) {
 			return ok
 		}
 		require.True(t, submitTurn(2), "ordinary completions must not exhaust the compacted subset")
-		for range traceLargeJobs - 1 {
+		for range traceCompactedJobs - 1 {
 			require.True(t, submitTurn(3))
 		}
 		require.False(t, submitTurn(3), "the compacted subset is full")
-		for pending := 2 * traceLargeJobs; pending < traceSmallJobs; pending++ {
+		for pending := traceLargeJobs + traceCompactedJobs; pending < traceSmallJobs; pending++ {
 			require.True(t, q.submit(small), "ordinary requests retain their own headroom")
 		}
 		require.False(t, q.submit(small), "both kinds together must respect the small queue limit")
@@ -897,7 +920,7 @@ func TestTraceConversationAdmissionUnderWritePressure(t *testing.T) {
 					assert.Equal(t, answer, body)
 				},
 			}
-			occupied := traceLargeQueueBytes - tc.available
+			occupied := traceLargeQueueBudget - tc.available
 			require.True(t, q.reserve(occupied, false))
 			submitted := q.submit(job)
 			for _, r := range readers {
