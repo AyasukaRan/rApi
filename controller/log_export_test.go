@@ -948,6 +948,16 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 				assert.Equal(t, 236, stat.Tpm)
 			})
 
+			if tc.kind == "postgres" {
+				// Exercise the indexed read path on the log database. The
+				// other dialects keep using the same portable query.
+				require.NoError(t, model.LOG_DB.Exec(`CREATE INDEX IF NOT EXISTS idx_trace_retry_candidates
+                    ON request_traces (request_id, conversation_user_id)
+                    WHERE direction = 'client_request' AND substr(conversation_key, 1, 2) = 'c_'`).Error)
+				require.NoError(t, model.LOG_DB.Exec(`CREATE INDEX IF NOT EXISTS idx_trace_retry_session
+                    ON request_traces (conversation_key, conversation_user_id, created_at, request_id, trace_id)
+                    WHERE direction = 'client_request' AND conversation_key <> '' AND substr(conversation_key, 1, 2) = 'c_'`).Error)
+			}
 			t.Run("retry groups preserve final results across pages", func(t *testing.T) {
 				const owner = 775
 				const name = "retry-group-contract"
@@ -1121,6 +1131,27 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 						}
 					})
 				}
+			})
+
+			t.Run("long retry is counted once even if its completion is outside the start window", func(t *testing.T) {
+				const owner = 1851
+				const body = `{"messages":[{"role":"user","content":"resume"}]}`
+				for i, id := range []string{"late-failure", "late-winner"} {
+					row := model.Log{Id: 978910 + i, UserId: owner, TokenId: 102, CreatedAt: now - 900, Type: model.LogTypeError, ModelName: "retry-long", RequestId: id, Other: `{}`}
+					if i == 1 {
+						row.Type, row.CreatedAt, row.UseTime, row.Quota = model.LogTypeConsume, now-15, 825, 7
+					}
+					require.NoError(t, model.LOG_DB.Create(&row).Error)
+					trace := &model.RequestTrace{TraceId: id, RequestId: id, CreatedAt: row.CreatedAt, ConversationKey: "c_long_retry", ConversationUserId: owner, Direction: model.TraceDirectionClientRequest, Method: "POST", Url: "/v1/messages", Body: body, BodySize: int64(len(body))}
+					require.NoError(t, model.SaveRequestTraces([]*model.RequestTrace{trace}))
+				}
+				rows, total, err := model.GetUserLogs(owner, model.LogFilter{Category: "model", StartTimestamp: now - 1000, EndTimestamp: now}, 0, 20)
+				require.NoError(t, err)
+				require.EqualValues(t, 1, total)
+				require.Len(t, rows, 1)
+				assert.Equal(t, "late-winner", rows[0].RequestId)
+				assert.EqualValues(t, 1, rows[0].RetryCount)
+				assert.Equal(t, 7, rows[0].Quota)
 			})
 
 			t.Run("retry attempt order uses recorded clock", func(t *testing.T) {

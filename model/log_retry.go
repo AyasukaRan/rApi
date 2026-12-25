@@ -16,6 +16,7 @@ import (
 
 const logRetryWindow = int64(5 * 60)
 const logRetryColumns = "id, user_id, created_at, type, request_id, upstream_request_id, token_id, model_name, quota, prompt_tokens, completion_tokens, use_time"
+const explicitRetrySession = "substr(conversation_key, 1, 2) = 'c_'"
 
 type logRetryRequest struct {
 	user    int
@@ -79,11 +80,35 @@ func (f LogFilter) withRetries(ctx context.Context, ownUserID int) (LogFilter, e
 	}
 	slices.Sort(requestIDs)
 	requestIDs = slices.Compact(requestIDs)
-	// Request traces are fetched only for failed requests and their short explicit-session windows.
+	// The optional PostgreSQL indexes are installed online on the log DB.
+	// Retain the portable plan while either index is missing or being built.
+	var indexedSessions bool
+	if common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+		err := LOG_DB.WithContext(ctx).Raw(`SELECT count(*) = 2 FROM pg_index
+			WHERE indrelid = to_regclass(?) AND indisvalid AND indisready
+			AND indexrelid IN (to_regclass('idx_trace_retry_candidates'), to_regclass('idx_trace_retry_session'))`,
+			LOG_DB.NamingStrategy.TableName("request_traces")).Scan(&indexedSessions).Error
+		if err != nil {
+			indexedSessions = false
+		}
+	}
 	traceByRequest := make(map[logRetryRequest]*RequestTrace)
 	for batch := range slices.Chunk(requestIDs, 300) {
 		var traces []*RequestTrace
-		q := logRetryTraceQuery(ctx).Where("request_id IN ?", batch)
+		q := logRetryTraceQuery(ctx)
+		if indexedSessions {
+			// Filter IDs only. Keep every trace of a candidate ID, including
+			// implicit sessions that make its body match ambiguous.
+			ids := LOG_DB.WithContext(ctx).Model(&RequestTrace{}).Select("request_id").
+				Where("direction = ? AND request_id IN ?", TraceDirectionClientRequest, batch).
+				Where(explicitRetrySession)
+			if ownUserID != 0 {
+				ids = ids.Where("conversation_user_id = ?", ownUserID)
+			}
+			q = q.Where("request_id IN (?)", ids)
+		} else {
+			q = q.Where("request_id IN ?", batch)
+		}
 		if ownUserID != 0 {
 			q = q.Where("conversation_user_id = ?", ownUserID)
 		}
@@ -127,13 +152,18 @@ func (f LogFilter) withRetries(ctx context.Context, ownUserID int) (LogFilter, e
 	for session, window := range sessions {
 		var traces []*RequestTrace
 		// Trace timestamps are completion times: a retry started within five minutes can finish later.
-		// Only metadata is read here; complete bodies are fetched for a qualified successor below.
-		if err := LOG_DB.WithContext(ctx).Model(&RequestTrace{}).Select("trace_id, request_id, created_at, conversation_key, conversation_user_id, method, url, truncated, body_encoding, body_size").Where("direction = ? AND conversation_key = ? AND conversation_user_id = ? AND created_at >= ? AND created_at <= ?", TraceDirectionClientRequest, session.key, session.owner, window.start, end).Order("created_at, request_id").Find(&traces).Error; err != nil {
+		// Only the selected successor needs the method, URL and complete body.
+		q := LOG_DB.WithContext(ctx).Model(&RequestTrace{}).Select("trace_id, request_id, created_at").
+			Where("direction = ? AND conversation_key = ? AND conversation_user_id = ? AND created_at >= ? AND created_at <= ?", TraceDirectionClientRequest, session.key, session.owner, window.start, end)
+		if indexedSessions {
+			q = q.Where(explicitRetrySession)
+		}
+		if err := q.Order("created_at, request_id").Find(&traces).Error; err != nil {
 			return f, err
 		}
 		sessionTraces[session] = traces
 		for _, trace := range traces {
-			traceCounts[logRetryRequest{trace.ConversationUserId, trace.RequestId}]++
+			traceCounts[logRetryRequest{session.owner, trace.RequestId}]++
 			requestIDs = append(requestIDs, trace.RequestId)
 		}
 	}
@@ -297,14 +327,13 @@ func (f LogFilter) withRetries(ctx context.Context, ownUserID int) (LogFilter, e
 		if next.CreatedAt-int64(next.UseTime)-2 < failure.CreatedAt || next.CreatedAt-int64(next.UseTime)-failure.CreatedAt > logRetryWindow || next.TokenId != failure.TokenId || next.ModelName != failure.ModelName {
 			continue
 		}
-		if candidate.Truncated || candidate.Method != original.Method || strings.SplitN(candidate.Url, "?", 2)[0] != strings.SplitN(original.Url, "?", 2)[0] {
-			continue
-		}
 		var complete RequestTrace
 		if err := logRetryTraceQuery(ctx).Where("trace_id = ? AND request_id = ? AND conversation_user_id = ?", candidate.TraceId, candidate.RequestId, failure.UserId).Take(&complete).Error; err != nil {
 			return f, err
 		}
-		if logRetryBodyIdentity(&complete) == identity {
+		path, _, _ := strings.Cut(complete.Url, "?")
+		oldPath, _, _ := strings.Cut(original.Url, "?")
+		if !complete.Truncated && complete.Method == original.Method && path == oldPath && logRetryBodyIdentity(&complete) == identity {
 			successors[failure.Id] = next.Id
 		}
 	}
@@ -373,7 +402,7 @@ func logRetryTraceQuery(ctx context.Context) *gorm.DB {
 	// Keep every row for ambiguity detection, but load bodies and chunk
 	// manifests only for explicit sessions eligible for client retries.
 	const columns = "trace_id, request_id, created_at, conversation_key, conversation_user_id, method, url, truncated, body_encoding, body_size"
-	const body = "CASE WHEN substr(conversation_key, 1, 2) = 'c_' AND (body_encoding = 'chunks_v1' OR length(body) <= 4096) THEN body ELSE '' END AS body"
+	const body = "CASE WHEN " + explicitRetrySession + " AND (body_encoding = 'chunks_v1' OR length(body) <= 4096) THEN body ELSE '' END AS body"
 	return LOG_DB.WithContext(ctx).Model(&RequestTrace{}).Select(columns+", "+body).Where("direction = ?", TraceDirectionClientRequest)
 }
 
