@@ -40,6 +40,9 @@ type inbox struct {
 	codec        chan struct{}
 	deltaRetryAt atomic.Int64
 	deltaV2Until atomic.Int64
+	uploadMu     sync.Mutex
+	uploads      map[*pendingDelta]struct{}
+	waiters      int
 }
 
 // The optional capability is covered by the existing receipt signature.

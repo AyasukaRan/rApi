@@ -5,6 +5,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"crypto/sha3"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -872,6 +874,137 @@ func TestTraceEgressSmallReceiptWhileLargeUploadIsBlocked(t *testing.T) {
 	require.NotNil(t, batch)
 	assert.Equal(t, small, batch.Raw)
 	require.NoError(t, q.complete(t.Context(), batch.ID))
+}
+
+func TestTraceConcurrentLargeRequestsShareOnlyReceiptedChunks(t *testing.T) {
+	// Two different trace envelopes carrying the same deterministic attachment.
+	var file bytes.Buffer
+	b64 := base64.NewEncoder(base64.StdEncoding, &file)
+	_, err := io.CopyN(b64, sha3.NewSHAKE128(), 8<<20)
+	require.NoError(t, err)
+	require.NoError(t, b64.Close())
+	first := []byte(`{"leg":"client","body":"` + file.String() + `"}`)
+	next := []byte(`{"leg":"forwarded","body":"` + file.String() + `"}`)
+	firstRaw, err := service.EncodeSatelliteTraceBody(first)
+	require.NoError(t, err)
+	nextRaw, err := service.EncodeSatelliteTraceBody(next)
+	require.NoError(t, err)
+	// Establish the exact cold and warm TD02 sizes outside the virtual clock.
+	// The shared zstd workers must not be initialized inside a synctest bubble.
+	baseline := newDeltaCache(16 << 20)
+	cold, _, err := baseline.encodeV2(next)
+	require.NoError(t, err)
+	decoded, err := baseline.decode(cold)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(next, decoded))
+	baseline.remember(first)
+	warm, _, err := baseline.encodeV2(next)
+	require.NoError(t, err)
+	t.Logf("gzip=%d cold=%d warm=%d", len(nextRaw), len(cold), len(warm))
+	require.Less(t, len(warm), len(cold)/10)
+	small, err := service.EncodeSatelliteTraceBody(bytes.Repeat([]byte("small trace "), 128<<10))
+	require.NoError(t, err)
+	require.Greater(t, len(small), 512)
+	partial := bytes.ToLower(next)
+	copy(partial[len(next)/4:], next[len(next)/4:3*len(next)/4])
+	partialRaw, err := service.EncodeSatelliteTraceBody(partial)
+	require.NoError(t, err)
+	partialCold, _, err := newDeltaCache(0).encodeV2(partial)
+	require.NoError(t, err)
+	require.Greater(t, len(partialCold), 4<<20)
+	for _, tc := range []struct {
+		name                   string
+		status                 int
+		timeout, legacy, mixed bool
+		wantBytes, wantFiles   int
+	}{
+		{name: "signed receipt", status: http.StatusOK, wantBytes: len(warm), wantFiles: 3},
+		{name: "first failed", status: http.StatusServiceUnavailable, wantBytes: len(cold), wantFiles: 1},
+		{name: "first stalled", status: http.StatusOK, timeout: true, wantBytes: len(cold), wantFiles: 2},
+		{name: "legacy receiver", status: http.StatusOK, legacy: true, wantBytes: len(nextRaw), wantFiles: 2},
+		{name: "partial overlap", status: http.StatusOK, mixed: true, wantBytes: len(partialCold), wantFiles: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q, err := newDiskQueue(t.TempDir(), 32<<20, 4)
+				require.NoError(t, err)
+				defer q.Close()
+				peers := map[string]string{"node": testInboxSecret}
+				receiver := &inbox{q: q, peers: peers, cache: newDeltaCache(16 << 20), slots: make(chan struct{}, 2), codec: make(chan struct{}, 1), large: make(chan struct{}, 2)}
+				if tc.legacy {
+					receiver.cache = nil
+				}
+				sender := &inbox{sending: true, peers: peers, target: "http://127.0.0.1" + service.SatelliteSyncPath,
+					cache: newDeltaCache(16 << 20), slots: make(chan struct{}, 4), codec: make(chan struct{}, 1), large: make(chan struct{}, 2)}
+				sender.deltaV2Until.Store(time.Now().Add(time.Minute).Unix())
+				leader := strings.Repeat("ab", 24)
+				follower := strings.Repeat("cd", 24)
+				release := make(chan struct{})
+				sent := make(chan int64, 4)
+				started := make(chan struct{}, 2)
+				sender.client = &http.Client{Transport: importTransport(func(req *http.Request) (*http.Response, error) {
+					defer req.Body.Close()
+					w := httptest.NewRecorder()
+					switch req.Header.Get("X-Satellite-Nonce") {
+					case leader:
+						started <- struct{}{}
+						<-release
+						if tc.status != http.StatusOK {
+							w.WriteHeader(tc.status)
+							return w.Result(), nil
+						}
+					case follower:
+						sent <- req.ContentLength
+					}
+					receiver.ServeHTTP(w, req)
+					return w.Result(), nil
+				})}
+				a, b := httptest.NewRecorder(), httptest.NewRecorder()
+				start := testInboxRequest(firstRaw, leader, time.Now().Unix())
+				start.Header.Set("X-Satellite-Trace-Codec", service.TraceGzipCodec)
+				body := nextRaw
+				if tc.mixed {
+					body = partialRaw
+				}
+				follow := testInboxRequest(body, follower, time.Now().Unix())
+				follow.Header.Set("X-Satellite-Trace-Codec", service.TraceGzipCodec)
+				go sender.ServeHTTP(a, start)
+				<-started
+				go sender.ServeHTTP(b, follow)
+				synctest.Wait()
+				if tc.mixed {
+					assert.NotEmpty(t, b.Header().Get("X-Satellite-Signature"))
+				} else {
+					assert.Empty(t, sent)
+				}
+				if tc.wantFiles == 3 {
+					// A waiting batch must leave the sole codec available.
+					other := httptest.NewRecorder()
+					req := testInboxRequest(small, strings.Repeat("ef", 24), time.Now().Unix())
+					req.Header.Set("X-Satellite-Trace-Codec", service.TraceGzipCodec)
+					sender.ServeHTTP(other, req)
+					assert.NotEmpty(t, other.Header().Get("X-Satellite-Signature"))
+					assert.Empty(t, sent)
+				}
+				if tc.timeout {
+					<-time.After(8 * time.Second)
+					synctest.Wait()
+					assert.NotEmpty(t, b.Header().Get("X-Satellite-Signature"))
+				}
+				close(release)
+				synctest.Wait()
+				require.Equal(t, tc.status, a.Code)
+				require.Equal(t, http.StatusOK, b.Code)
+				require.Len(t, sent, 1)
+				assert.Equal(t, int64(tc.wantBytes), <-sent)
+				assert.NotEmpty(t, b.Header().Get("X-Satellite-Signature"))
+				assert.NotEqual(t, a.Header().Get("X-Satellite-Signature"), b.Header().Get("X-Satellite-Signature"))
+				n, _, _, err := q.backlog()
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantFiles, n)
+			})
+		})
+	}
 }
 
 func TestClaimedBatchesRemainDurableAcrossImporters(t *testing.T) {

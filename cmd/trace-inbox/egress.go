@@ -15,6 +15,76 @@ import (
 	"github.com/QuantumNous/new-api/service"
 )
 
+const largeDeltaBytes = 4 << 20
+
+// Only digests already needed to acknowledge this batch are shared. A second
+// upload always keeps its own signed body, nonce and receipt.
+type pendingDelta struct {
+	records []deltaRecord
+	done    chan struct{}
+	cached  bool
+}
+
+// Count newly transmitted chunks once, by byte size. Local duplicates and
+// references to older batches cannot benefit from waiting for this receipt.
+func (s *inbox) matchDeltaUpload(records []deltaRecord) *pendingDelta {
+	if len(s.uploads) == 0 || s.waiters >= 2 {
+		return nil
+	}
+	missing := make(map[deltaDigest]int, len(records))
+	total := 0
+	for _, r := range records {
+		if r.literal {
+			missing[r.digest] = r.size
+			total += r.size
+		}
+	}
+	if total < largeDeltaBytes {
+		return nil
+	}
+	for upload := range s.uploads {
+		shared := 0
+		for _, r := range upload.records {
+			if r.literal {
+				shared += missing[r.digest]
+			}
+		}
+		if shared*10 >= total*9 {
+			return upload
+		}
+	}
+	return nil
+}
+
+func (s *inbox) startDeltaUpload(ctx context.Context, records []deltaRecord) (*pendingDelta, bool) {
+	s.uploadMu.Lock()
+	previous := s.matchDeltaUpload(records)
+	if previous == nil {
+		upload := &pendingDelta{records: records, done: make(chan struct{})}
+		if s.uploads == nil {
+			s.uploads = make(map[*pendingDelta]struct{})
+		}
+		s.uploads[upload] = struct{}{}
+		s.uploadMu.Unlock()
+		return upload, false
+	}
+	s.waiters++
+	s.uploadMu.Unlock()
+	defer func() {
+		s.uploadMu.Lock()
+		s.waiters--
+		s.uploadMu.Unlock()
+	}()
+	// Never wait on another waiter or restart the outer upload deadline.
+	select {
+	case <-previous.done:
+		return nil, previous.cached
+	case <-time.After(8 * time.Second):
+	case <-ctx.Done():
+	}
+	return nil, false
+}
+
 // The local egress never creates an ACK. Only the original gateway-signed gzip
 // is eligible to be persisted, and the primary's signed receipt goes back verbatim.
 func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, secret string, hasLargeSlot bool) {
@@ -23,13 +93,17 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 	node, stamp, nonce := r.Header.Get("X-Satellite-Node"), r.Header.Get("X-Satellite-Time"), r.Header.Get("X-Satellite-Nonce")
 	var encoded []byte
 	var records []deltaRecord
+	var upload *pendingDelta
+	var originalWireBytes int
+	var receiptWait time.Duration
 	codec := r.Header.Get("X-Satellite-Trace-Codec")
 	now := time.Now().Unix()
 	format, cutoff := deltaMagic, 4096
 	if now < s.deltaV2Until.Load() {
 		format, cutoff = deltaMagicV2, 512
 	}
-	if len(raw) >= cutoff && (codec == "" || codec == service.TraceGzipCodec) && now >= s.deltaRetryAt.Load() {
+	useDelta := len(raw) >= cutoff && (codec == "" || codec == service.TraceGzipCodec) && now >= s.deltaRetryAt.Load()
+	for attempt := 0; useDelta && attempt < 2; attempt++ {
 		select {
 		case s.codec <- struct{}{}:
 		case <-ctx.Done():
@@ -42,6 +116,7 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 		if len(plain) > 24<<20 && !hasLargeSlot {
 			select {
 			case s.large <- struct{}{}:
+				hasLargeSlot = true
 				defer func() { <-s.large }()
 			default:
 				<-s.codec
@@ -62,6 +137,33 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 			encoded = nil
 			records = nil
 		}
+		if attempt != 0 || format != deltaMagicV2 || len(encoded) < largeDeltaBytes {
+			break
+		}
+		var retry bool
+		waitStarted := time.Now()
+		upload, retry = s.startDeltaUpload(ctx, records)
+		if upload != nil {
+			defer func() {
+				s.uploadMu.Lock()
+				delete(s.uploads, upload)
+				close(upload.done)
+				s.uploadMu.Unlock()
+			}()
+			break
+		}
+		// The peer may have rolled back while this body was waiting.
+		now = time.Now().Unix()
+		if now >= s.deltaV2Until.Load() || now < s.deltaRetryAt.Load() {
+			encoded, records = nil, nil
+			break
+		}
+		if !retry {
+			break
+		}
+		// Rebuild against the authenticated cache, never against pending data.
+		originalWireBytes, receiptWait = len(encoded), time.Since(waitStarted)
+		encoded, records = nil, nil
 	}
 	sent := 0
 	for {
@@ -138,12 +240,18 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 		}
 		if encoded != nil {
 			s.cache.acknowledge(records)
+			if upload != nil {
+				upload.cached = ack.DeltaFormat == deltaMagicV2
+			}
 		} else {
 			format = "gzip"
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Satellite-Signature", sig)
 		_, _ = w.Write(receipt)
+		if encoded != nil && originalWireBytes > sent {
+			log.Printf("trace delta reuse old_wire_bytes=%d new_wire_bytes=%d wait_ms=%d", originalWireBytes, sent, receiptWait.Milliseconds())
+		}
 		log.Printf("trace receipt gzip_bytes=%d wire_bytes=%d delta=%t format=%s", len(raw), sent, encoded != nil, format)
 		return
 	}
