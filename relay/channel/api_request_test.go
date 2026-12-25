@@ -222,6 +222,7 @@ func TestDeepSeekPrivacyReadBoundaries(t *testing.T) {
 		{"invalid JSON", `{"id":"provider-body-id",`, "application/json", true},
 		{"non JSON error", "<html>provider-body-id</html>", "text/html", true},
 		{"truncated SSE", "data: {\"id\":\"provider-body-id\",\n\n", "text/event-stream", true},
+		{"invalid nested SSE identifier", "data: {\"id\":\"provider-body-id\",\"response\":{\"traceId\":42}}\n\n", "text/event-stream", true},
 		{"SSE final event without blank line", "data: {\"id\":\"provider-body-id\",\"choices\":[]}", "text/event-stream", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -273,6 +274,53 @@ func TestDeepSeekPrivacyReadBoundaries(t *testing.T) {
 		require.NoError(t, response.Body.Close())
 		_, err = writer.Write([]byte("next event"))
 		require.ErrorIs(t, err, io.ErrClosedPipe)
+	})
+
+	t.Run("stream events isolate payloads but remember provider IDs for errors", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/relay", nil)
+		c.Set(common.RequestIdKey, "local-request")
+		stream := "id: private-event\r\nevent: chunk\r\n" +
+			`data: {"\u0069d":"private-first",` + "\r\n" +
+			`data: "choices":[{"delta":{"content":"literal private-first"}}]}` + "\r\n\r\n" +
+			`data: {"id":"private-other","usage":{"completion_tokens":23}}` + "\n\n" +
+			`data: {"id":"private-first","message":{"id":"private-nested","error":{"message":"private-first private-other private-nested private-trace","metadata":{"trace_id":"private-trace"}}}}` + "\n\n" +
+			": private-heartbeat\n\ndata: [DONE]"
+		response := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))}
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek}, IsStream: true}
+		require.NoError(t, protectDeepSeekResponse(c, info, response))
+		// A short downstream read must drain the previous frame before reuse.
+		body, err := io.ReadAll(iotest.OneByteReader(response.Body))
+		require.NoError(t, err)
+		require.NoError(t, response.Body.Close())
+		events := strings.Split(string(body), "\n\n")
+		require.Len(t, events, 6)
+		assert.JSONEq(t, `{"id":"chatcmpl-local-request","choices":[{"delta":{"content":"literal private-first"}}]}`, strings.TrimPrefix(events[0], "id: local-request\nevent: chunk\ndata: "))
+		assert.JSONEq(t, `{"id":"chatcmpl-local-request","usage":{"completion_tokens":23}}`, strings.TrimPrefix(events[1], "data: "))
+		assert.JSONEq(t, `{"id":"chatcmpl-local-request","message":{"id":"msg_local-request","error":{"message":"local-request local-request local-request local-request","metadata":{"trace_id":"local-request"}}}}`, strings.TrimPrefix(events[2], "data: "))
+		assert.Equal(t, []string{":", "data: [DONE]", ""}, events[3:])
+		assert.Equal(t, "private-first", c.GetString(common.UpstreamRequestIdKey))
+	})
+
+	t.Run("event size limit includes fragments and delimiters", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/relay", nil)
+		const content = "a complete tool argument across several reads"
+		event := "id: private-event\n" + `data: {"id":"private-id","content":"` + content + `"}` + "\n\n"
+		for _, limit := range []int{len(event), len(event) - 1} {
+			r := &deepSeekPrivateResponse{
+				context: c, requestID: "local", responseID: "chatcmpl-local", stream: true, limit: limit,
+				reader: bufio.NewReaderSize(strings.NewReader(event), 16),
+			}
+			body, err := io.ReadAll(r)
+			if limit < len(event) {
+				require.Error(t, err)
+				assert.Empty(t, body, "redaction must not release partial fields")
+				continue
+			}
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"id":"chatcmpl-local","content":"`+content+`"}`, strings.TrimSpace(strings.TrimPrefix(string(body), "id: local\ndata: ")))
+		}
 	})
 
 	t.Run("other providers are unchanged", func(t *testing.T) {

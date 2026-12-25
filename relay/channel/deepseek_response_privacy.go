@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -132,6 +131,10 @@ type deepSeekPrivateResponse struct {
 	forwardWhitespace bool
 	limit             int
 	pending           []byte
+	eventData         bytes.Buffer
+	eventOutput       bytes.Buffer
+	upstreamIDJSON    common.RawMessage
+	responseIDJSON    common.RawMessage
 	terminal          error
 	closed            atomic.Bool
 }
@@ -231,7 +234,17 @@ func (r *deepSeekPrivateResponse) Read(p []byte) (int, error) {
 }
 
 func (r *deepSeekPrivateResponse) readEvent() ([]byte, error) {
-	var prefix, data bytes.Buffer
+	// Read drains pending before asking for another event. Reuse only small
+	// buffers so a single large tool call cannot pin its size for the stream.
+	const maxRetainedBuffer = 8 << 10
+	prefix, data := &r.eventOutput, &r.eventData
+	for _, buf := range []*bytes.Buffer{prefix, data} {
+		if buf.Cap() > maxRetainedBuffer {
+			*buf = bytes.Buffer{}
+		} else {
+			buf.Reset()
+		}
+	}
 	size := 0
 	var readErr error
 	for {
@@ -242,9 +255,15 @@ func (r *deepSeekPrivateResponse) readEvent() ([]byte, error) {
 			if size > r.limit {
 				return nil, deepSeekResponseError(r.context, "DeepSeek stream event exceeds the response size limit")
 			}
-			line = append(line, part...)
 			if errors.Is(err, bufio.ErrBufferFull) {
+				line = append(line, part...)
 				continue
+			}
+			// A complete line is consumed before the next ReadSlice call.
+			if line == nil {
+				line = part
+			} else {
+				line = append(line, part...)
 			}
 			readErr = err
 			break
@@ -268,7 +287,9 @@ func (r *deepSeekPrivateResponse) readEvent() ([]byte, error) {
 		case "id":
 			// SSE event IDs need not be stable across a stream and are not the
 			// provider request ID used for operator lookup.
-			fmt.Fprintf(&prefix, "id: %s\n", r.requestID)
+			prefix.WriteString("id: ")
+			prefix.WriteString(r.requestID)
+			prefix.WriteByte('\n')
 		case "event", "retry":
 			prefix.Write(line)
 			prefix.WriteByte('\n')
@@ -289,6 +310,7 @@ func (r *deepSeekPrivateResponse) readEvent() ([]byte, error) {
 				return nil, err
 			}
 		}
+		prefix.Grow(len(payload) + len("data: \n\n"))
 		prefix.WriteString("data: ")
 		prefix.Write(payload)
 		prefix.WriteByte('\n')
@@ -301,8 +323,10 @@ func (r *deepSeekPrivateResponse) readEvent() ([]byte, error) {
 }
 
 func (r *deepSeekPrivateResponse) rewriteJSON(payload []byte) ([]byte, error) {
+	// The maps borrow the event until Marshal returns. IDs retained for later
+	// error redaction must still be decoded into independent strings.
 	var root map[string]common.RawMessage
-	if err := common.Unmarshal(payload, &root); err != nil || root == nil {
+	if err := common.UnmarshalNoCopy(payload, &root); err != nil || root == nil {
 		return nil, deepSeekResponseError(r.context, "invalid DeepSeek response JSON")
 	}
 	objects := []struct {
@@ -310,22 +334,29 @@ func (r *deepSeekPrivateResponse) rewriteJSON(payload []byte) ([]byte, error) {
 		value map[string]common.RawMessage
 		id    string
 	}{{value: root, id: r.responseID}}
-	for _, nested := range []struct{ key, id string }{{"response", "resp_" + r.requestID}, {"message", "msg_" + r.requestID}} {
+	for _, nested := range []struct{ key, prefix string }{{"response", "resp_"}, {"message", "msg_"}} {
 		if raw, ok := root[nested.key]; ok && common.GetJsonType(raw) == "object" {
 			var value map[string]common.RawMessage
-			if err := common.Unmarshal(raw, &value); err != nil {
+			if err := common.UnmarshalNoCopy(raw, &value); err != nil {
 				return nil, deepSeekResponseError(r.context, "invalid DeepSeek response JSON")
 			}
 			objects = append(objects, struct {
 				path  string
 				value map[string]common.RawMessage
 				id    string
-			}{path: nested.key, value: value, id: nested.id})
+			}{path: nested.key, value: value, id: nested.prefix + r.requestID})
 		}
 	}
 	for _, object := range objects {
 		for _, key := range []string{"id", "request_id", "requestId", "trace_id", "traceId", "response_id", "responseId"} {
 			if raw, exists := object.value[key]; exists && string(raw) != "null" {
+				// Only reuse the exact root ID already validated and remembered
+				// on this stream. Other fields and nested errors still run below.
+				streamID := r.stream && key == "id" && object.path == ""
+				if streamID && r.upstreamIDJSON != nil && bytes.Equal(raw, r.upstreamIDJSON) {
+					object.value[key] = r.responseIDJSON
+					continue
+				}
 				var id string
 				if common.Unmarshal(raw, &id) != nil {
 					return nil, deepSeekResponseError(r.context, "invalid DeepSeek response identifier")
@@ -338,6 +369,10 @@ func (r *deepSeekPrivateResponse) rewriteJSON(payload []byte) ([]byte, error) {
 					local = object.id
 				}
 				object.value[key], _ = common.Marshal(local)
+				if streamID && r.upstreamIDJSON == nil {
+					r.upstreamIDJSON = bytes.Clone(raw)
+					r.responseIDJSON = object.value[key]
+				}
 			}
 		}
 	}
