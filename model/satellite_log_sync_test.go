@@ -741,6 +741,29 @@ func TestSatelliteTraceSpoolDatabaseMatrix(t *testing.T) {
 				require.NoError(t, db.Where("source_node = ? AND kind = ? AND source_id = ?", "spool-us2", satelliteLocalSpoolKind, refs[i].ID).First(&staged).Error)
 				assert.Zero(t, staged.TargetID, "files are registered before their source row is published")
 			}
+			t.Run("outbox failure rolls back the exchange and leaves each staged body retryable", func(t *testing.T) {
+				attempt := make([]*RequestTrace, 0, len(traces))
+				for _, trace := range traces {
+					retry := *trace
+					attempt = append(attempt, &retry)
+				}
+				require.NoError(t, db.Callback().Create().After("gorm:create").Register("reject_trace_outbox", func(tx *gorm.DB) {
+					if tx.Statement.Schema != nil && tx.Statement.Schema.Table == db.NamingStrategy.TableName("satellite_log_outboxes") {
+						tx.AddError(errors.New("trace queue unavailable"))
+					}
+				}))
+				err := SaveRequestTraces(attempt)
+				require.NoError(t, db.Callback().Create().Remove("reject_trace_outbox"))
+				require.Error(t, err)
+				var count int64
+				for _, table := range []any{&RequestTrace{}, &SatelliteLogOutbox{}} {
+					require.NoError(t, db.Model(table).Count(&count).Error)
+					assert.Zero(t, count)
+				}
+				require.NoError(t, db.Model(&SatelliteLogReceipt{}).
+					Where("source_node = ? AND kind = ? AND target_id = 0", "spool-us2", satelliteLocalSpoolKind).Count(&count).Error)
+				assert.EqualValues(t, len(refs), count)
+			})
 			require.NoError(t, SaveRequestTraces(traces))
 			var chunkCount int64
 			require.NoError(t, db.Model(&RequestTracePayloadChunk{}).Count(&chunkCount).Error)
@@ -757,8 +780,10 @@ func TestSatelliteTraceSpoolDatabaseMatrix(t *testing.T) {
 			var queued []SatelliteLogOutbox
 			require.NoError(t, db.Order("id").Find(&queued).Error)
 			require.Len(t, queued, 4)
-			for _, row := range queued {
+			for i, row := range queued {
 				assert.Equal(t, "trace", row.Kind)
+				assert.Equal(t, strconv.Itoa(traces[i].Id), row.SourceID)
+				assert.Equal(t, traces[i].CreatedAt, row.CreatedAt)
 				assert.Less(t, len(row.Payload), 4096)
 				assert.NotContains(t, row.Payload, "A complete message")
 			}

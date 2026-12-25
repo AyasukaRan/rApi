@@ -121,27 +121,35 @@ func MigrateSatelliteLogSync() error {
 	return LOG_DB.AutoMigrate(&SatelliteLogOutbox{}, &SatelliteLogReceipt{}, &TraceReceiptPage{})
 }
 
-func queueSatelliteLogEvent(tx *gorm.DB, kind, sourceID string, createdAt int64, value any) error {
+func newSatelliteLogOutbox(kind, sourceID string, createdAt int64, value any) (*SatelliteLogOutbox, error) {
 	payload, err := common.Marshal(value)
 	if err != nil {
-		return errors.New("satellite log event encoding failed")
+		return nil, errors.New("satellite log event encoding failed")
 	}
 	if len(payload) > SatelliteLogEventMaxBytes {
-		return errors.New("satellite log event exceeds the delivery limit")
+		return nil, errors.New("satellite log event exceeds the delivery limit")
 	}
 	if record, ok := value.(satelliteTraceRecord); ok && record.BodyEncoding == satelliteTraceSpoolEncoding {
 		ref, err := parseSatelliteTraceSpoolRef(record.Body)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		encodedRef, err := common.Marshal(record.Body)
 		if err != nil || int64(len(payload)-len(encodedRef))+ref.JSONSize > SatelliteLogEventMaxBytes {
-			return errors.New("satellite trace metadata exceeds the delivery limit")
+			return nil, errors.New("satellite trace metadata exceeds the delivery limit")
 		}
 	}
-	return tx.Create(&SatelliteLogOutbox{
+	return &SatelliteLogOutbox{
 		Kind: kind, SourceID: sourceID, Payload: string(payload), CreatedAt: createdAt,
-	}).Error
+	}, nil
+}
+
+func queueSatelliteLogEvent(tx *gorm.DB, kind, sourceID string, createdAt int64, value any) error {
+	row, err := newSatelliteLogOutbox(kind, sourceID, createdAt, value)
+	if err != nil {
+		return err
+	}
+	return tx.Create(row).Error
 }
 
 func createSatelliteLog(log *Log) error {
@@ -166,6 +174,11 @@ func createSatelliteTracesInDB(db *gorm.DB, traces []*RequestTrace) error {
 		if err := tx.Create(&traces).Error; err != nil {
 			return err
 		}
+		// Keep the original receipt lock order. Only batch the outbox inserts,
+		// counting escaped metadata separately from the source trace rows.
+		const maxRows, maxBytes = 16, 256 << 10
+		outbox := make([]*SatelliteLogOutbox, 0, min(len(traces), maxRows))
+		queued := 0
 		for _, trace := range traces {
 			if err := linkSatelliteTraceSpool(tx, trace); err != nil {
 				return err
@@ -179,11 +192,22 @@ func createSatelliteTracesInDB(db *gorm.DB, traces []*RequestTrace) error {
 				ConversationClient: trace.ConversationClient, ConversationGreeting: trace.ConversationGreeting,
 				ConversationTitle: trace.ConversationTitle, ConversationModel: trace.ConversationModel,
 			}
-			if err := queueSatelliteLogEvent(tx, "trace", strconv.Itoa(trace.Id), trace.CreatedAt, record); err != nil {
+			row, err := newSatelliteLogOutbox("trace", strconv.Itoa(trace.Id), trace.CreatedAt, record)
+			if err != nil {
 				return err
 			}
+			if len(outbox) > 0 && (len(outbox) >= maxRows || len(row.Payload) > maxBytes-queued) {
+				if err := tx.Create(&outbox).Error; err != nil {
+					return err
+				}
+				clear(outbox)
+				outbox = outbox[:0]
+				queued = 0
+			}
+			outbox = append(outbox, row)
+			queued += len(row.Payload)
 		}
-		return nil
+		return tx.Create(&outbox).Error
 	})
 	if err != nil {
 		return errors.New("satellite trace persistence failed")

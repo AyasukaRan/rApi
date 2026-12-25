@@ -613,10 +613,11 @@ func FinishRequestTrace(c *gin.Context) {
 }
 
 type traceWriteJob struct {
-	legs    []*traceLeg
-	userID  int
-	secrets []string
-	bytes   int
+	legs      []*traceLeg
+	userID    int
+	secrets   []string
+	bytes     int
+	compacted bool
 }
 
 func (job *traceWriteJob) close() {
@@ -787,6 +788,7 @@ type traceWriteQueue struct {
 	mu                       sync.Mutex
 	start                    sync.Once
 	small, large, largeBytes int
+	compacted                int // Subset of small, counted once for capacity and drain.
 	jobs                     chan traceWriteJob
 }
 
@@ -801,10 +803,13 @@ func (q *traceWriteQueue) reserve(size int, compacted bool) bool {
 	if size <= traceSmallJobBytes {
 		// Keep the remaining small slots for ordinary completions, even
 		// when a burst of long conversations needs to shed diagnostics.
-		if q.small >= traceSmallJobs || compacted && q.small >= traceLargeJobs {
+		if q.small >= traceSmallJobs || compacted && q.compacted >= traceLargeJobs {
 			return false
 		}
 		q.small++
+		if compacted {
+			q.compacted++
+		}
 		return true
 	}
 	// The queue accounts for the same retained readers as the capture
@@ -818,11 +823,14 @@ func (q *traceWriteQueue) reserve(size int, compacted bool) bool {
 	return true
 }
 
-func (q *traceWriteQueue) release(size int) {
+func (q *traceWriteQueue) release(size int, compacted bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if size <= traceSmallJobBytes {
 		q.small--
+		if compacted {
+			q.compacted--
+		}
 	} else {
 		q.large--
 		q.largeBytes -= size
@@ -893,7 +901,8 @@ func (q *traceWriteQueue) reserveSmaller(job *traceWriteJob) bool {
 		return false
 	}
 	job.bytes = size
-	return q.reserve(size, true)
+	job.compacted = size <= traceSmallJobBytes
+	return q.reserve(size, job.compacted)
 }
 
 // On overload, keep the conversation readable before dropping an entire turn.
@@ -945,6 +954,7 @@ func (q *traceWriteQueue) admitConversation(job *traceWriteJob) bool {
 
 func (q *traceWriteQueue) submit(job traceWriteJob) bool {
 	job.bytes = job.retainedBytes()
+	job.compacted = false
 	if !q.reserve(job.bytes, false) && !q.admitConversation(&job) {
 		return false
 	}
@@ -964,7 +974,7 @@ func (q *traceWriteQueue) worker() {
 }
 
 func (q *traceWriteQueue) write(job *traceWriteJob) {
-	defer q.release(job.bytes)
+	defer q.release(job.bytes, job.compacted)
 	defer job.close()
 	defer func() {
 		if recover() != nil {

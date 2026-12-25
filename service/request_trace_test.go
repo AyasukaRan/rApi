@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -710,7 +711,7 @@ func TestTraceCaptureQueueOverloadCleansFilesWithoutChangingResponse(t *testing.
 	path := spool.filePath
 	require.NotEmpty(t, path)
 	require.True(t, requestTraceWrites.reserve(traceLargeQueueBytes, false))
-	t.Cleanup(func() { requestTraceWrites.release(traceLargeQueueBytes) })
+	t.Cleanup(func() { requestTraceWrites.release(traceLargeQueueBytes, false) })
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -776,6 +777,73 @@ func TestTraceWriteQueueAdmitsSmallCompletionsDuringLargeBacklog(t *testing.T) {
 	}
 }
 
+func TestTraceWriteQueueKeepsCompactedTurnsDuringSmallBacklog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ordinary, compacted := make(chan struct{}), make(chan struct{})
+		releaseOrdinary := sync.OnceFunc(func() { close(ordinary) })
+		releaseCompacted := sync.OnceFunc(func() { close(compacted) })
+		q := traceWriteQueue{
+			jobs: make(chan traceWriteJob, traceSmallJobs+traceLargeJobs),
+			persist: func(job *traceWriteJob) {
+				switch job.userID {
+				case 1:
+					<-ordinary
+				case 2:
+					panic("synthetic trace storage failure")
+				default:
+					<-compacted
+				}
+			},
+		}
+		// Large byte budget exhausted; a long input can only fit after
+		// dropping its reader and retaining its conversation metadata.
+		occupied := traceLargeQueueBytes + (int(traceCaptureScale)-1)*(64<<20)
+		require.True(t, q.reserve(occupied, false))
+		defer func() {
+			releaseOrdinary()
+			releaseCompacted()
+			q.release(occupied, false)
+			require.NoError(t, q.drain(t.Context()))
+		}()
+		small := traceWriteJob{userID: 1, legs: []*traceLeg{{record: &model.RequestTrace{TraceId: "ordinary"}}}}
+		for range traceLargeJobs {
+			require.True(t, q.submit(small))
+		}
+		body := strings.Repeat("x", 128<<10)
+		submitTurn := func(user int) bool {
+			t.Helper()
+			leg := &traceLeg{record: &model.RequestTrace{Direction: model.TraceDirectionClientRequest, Format: "openai", Url: "/v1/chat/completions"}}
+			reader := &observedTraceReader{ReadCloser: io.NopCloser(strings.NewReader(body))}
+			leg.retainBody("application/json", int64(len(body)), func() (io.ReadCloser, error) { return reader, nil })
+			job := traceWriteJob{userID: user, legs: []*traceLeg{leg}}
+			ok := q.submit(job)
+			if !ok {
+				job.close()
+			}
+			require.Zero(t, reader.reads)
+			require.Equal(t, 1, reader.closes)
+			return ok
+		}
+		require.True(t, submitTurn(2), "ordinary completions must not exhaust the compacted subset")
+		for range traceLargeJobs - 1 {
+			require.True(t, submitTurn(3))
+		}
+		require.False(t, submitTurn(3), "the compacted subset is full")
+		for pending := 2 * traceLargeJobs; pending < traceSmallJobs; pending++ {
+			require.True(t, q.submit(small), "ordinary requests retain their own headroom")
+		}
+		require.False(t, q.submit(small), "both kinds together must respect the small queue limit")
+		releaseOrdinary()
+		synctest.Wait()
+		require.True(t, submitTurn(3), "the panicking write must return its slot")
+		require.False(t, submitTurn(3), "finishing ordinary jobs must not return compacted slots")
+		expired, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, q.drain(expired), context.Canceled)
+		require.False(t, q.submit(small))
+	})
+}
+
 func TestTraceConversationAdmissionUnderWritePressure(t *testing.T) {
 	previous := common.GetDiskCacheConfig()
 	config := previous
@@ -839,7 +907,7 @@ func TestTraceConversationAdmissionUnderWritePressure(t *testing.T) {
 			if !submitted {
 				job.close()
 			}
-			q.release(occupied)
+			q.release(occupied, false)
 			require.NoError(t, q.drain(t.Context()))
 			<-spool.cleaned
 			require.True(t, submitted)
