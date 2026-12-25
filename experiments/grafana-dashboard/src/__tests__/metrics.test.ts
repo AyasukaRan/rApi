@@ -160,6 +160,46 @@ describe("metric data protocol", () => {
     },
   );
 
+  it("keeps measured site shares within their own windows and replaces late corrections", () => {
+    const actual_history = [
+      [1000, 2000, 0],
+      [2300, 4000, 100],
+    ];
+    const series = { ...initial.series[0], metric: "channel_key_official_cost", actual_history };
+    const batch = parseMetricBatch({ ...initial, series: [series] });
+    expect(batch.series[0].actual_history).toEqual(actual_history);
+    expect(
+      mergeMetricBatch(batch, { ...initial, from: 1500, series: [] }, false).series[0]
+        .actual_history,
+    ).toEqual([[2300, 4000, 100]]);
+    const corrected = parseMetricBatch({
+      ...initial,
+      series: [{ ...series, actual_history: [[1000, 4000, 32]] }],
+    });
+    expect(mergeMetricBatch(batch, corrected, false).series[0].actual_history).toEqual([
+      [1000, 4000, 32],
+    ]);
+    for (const bad of [
+      [[1, 2, -1]],
+      [[1, 2, 101]],
+      [[1, 2, "1"]],
+      [[2, 2, 10]],
+      [
+        [1, 3, 10],
+        [2, 4, 3],
+      ],
+      [[1, 4]],
+      [[0, NaN, 12]],
+    ]) {
+      expect(() =>
+        parseMetricBatch({ ...initial, series: [{ ...series, actual_history: bad }] }),
+      ).toThrow();
+    }
+    expect(() =>
+      parseMetricBatch({ ...initial, series: [{ ...initial.series[0], actual_history }] }),
+    ).toThrow();
+  });
+
   it("keeps recorded targets separate from the observation interval and rejects fabricated shares", () => {
     const target_history = [
       [1100, 30],

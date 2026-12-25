@@ -1,12 +1,39 @@
 // @vitest-environment jsdom
-import { act, createElement } from "react";
+import { act, createElement, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { I18nextProvider } from "react-i18next";
 import i18n from "i18next";
-import type { PanelProps } from "@grafana/data";
+import type { DataFrame, PanelPlugin, PanelProps } from "@grafana/data";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { channelKeyReportFrame, type RoutingComparison } from "../channel-key-report";
 import { ChannelKeyComparisonPanel } from "../panels/channel-key-comparison";
+
+// Drive the native chart's render slot at a shared cursor. Exercise the real
+// field transforms, account selection, and tooltip without a canvas in jsdom.
+const chart = vi.hoisted(() => ({ frames: [] as DataFrame[], at: 2000 }));
+vi.mock("app/core/components/TimeSeries/TimeSeries", () => ({
+  TimeSeries: ({
+    frames,
+    children,
+  }: {
+    frames: DataFrame[];
+    children: (config: object, frame: DataFrame) => ReactNode;
+  }) => {
+    chart.frames = frames;
+    return children({}, frames[0]);
+  },
+}));
+vi.mock("@grafana/ui/internal", () => ({
+  KeyboardPlugin: () => null,
+  EventBusPlugin: () => null,
+  XAxisInteractionAreaPlugin: () => null,
+  TooltipHoverMode: { xAll: "xAll" },
+  TooltipPlugin2: ({
+    render,
+  }: {
+    render: (config: object, indices: number[], series: number, pinned: boolean) => ReactNode;
+  }) => render({}, [chart.frames[0].fields[0].values.indexOf(chart.at)], 1, false),
+}));
 
 vi.hoisted(() => {
   vi.stubGlobal("matchMedia", (media: string) => ({
@@ -32,6 +59,94 @@ beforeAll(async () => {
 });
 afterAll(() => {
   vi.unstubAllGlobals();
+});
+
+it("plots confirmed spend against the target at the cursor and leaves empty intervals blank", async () => {
+  const el = document.createElement("div");
+  document.body.append(el);
+  const root = createRoot(el);
+  const group: RoutingComparison = {
+    channel: "DeepSeek",
+    unconfirmed: 0,
+    classification: "",
+    upperBound: false,
+    items: [
+      {
+        name: "Key #1,3",
+        target: 90,
+        actual: 47,
+        decrease: 30,
+        external: 35,
+        delta: -43,
+        history: [
+          [1000, 30],
+          [2000, 40],
+          [3000, 55],
+          [4000, 80],
+        ],
+        actualHistory: [
+          [1000, 3000, 42.5],
+          [4000, 5000, 0],
+        ],
+      },
+    ],
+  };
+  const show = async () =>
+    act(async () =>
+      root.render(
+        createElement(
+          I18nextProvider,
+          { i18n },
+          createElement(ChannelKeyComparisonPanel, {
+            groups: [group],
+            native: () => null,
+            trend: { panel: () => null } as unknown as PanelPlugin,
+            options: {
+              width: 1122,
+              height: 246,
+              timeZone: "utc",
+              replaceVariables: (s: string) => s,
+            } as PanelProps,
+          }),
+        ),
+      ),
+    );
+  try {
+    await show();
+    await act(async () =>
+      [...el.querySelectorAll("button")].find((n) => n.textContent === "Target history")!.click(),
+    );
+    const [, actual, target] = chart.frames[0].fields;
+    expect(actual.config.color).toEqual(target.config.color);
+    expect(target.config.custom.lineStyle.fill).toBe("dash");
+    expect(actual.config.custom.lineStyle.fill).toBe("solid");
+    expect([...el.querySelectorAll("tbody td")].map((n) => n.textContent)).toEqual([
+      "Key #1,3",
+      "42.5%",
+      "40%",
+      "+2.5",
+    ]);
+    chart.at = 3000;
+    await show();
+    expect(el.querySelector("tbody")?.textContent).not.toContain("42.5%");
+    expect(el.querySelector("tbody")?.textContent).toContain("55%");
+    chart.at = 4000;
+    await show();
+    expect([...el.querySelectorAll("tbody td")].map((n) => n.textContent)).toEqual([
+      "Key #1,3",
+      "0%",
+      "80%",
+      "−80",
+    ]);
+    await act(async () =>
+      el.querySelector<HTMLButtonElement>('[aria-pressed="true"][data-slot="toggle"]')!.click(),
+    );
+    expect(chart.frames[0].fields).toHaveLength(2);
+    expect(chart.frames[0].fields[1].values).toEqual([30, 40, 55, 80]);
+  } finally {
+    await act(async () => root.unmount());
+    el.remove();
+  }
 });
 
 it("keeps four accounts and their total in the compact detail view without wrapping notes or tall gauges", () => {

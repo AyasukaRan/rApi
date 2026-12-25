@@ -736,6 +736,7 @@ describe("retained Grafana runRequest", () => {
           refId: "C",
           metric: official,
           labels: { ...third, target_weight: "200" },
+          actual_history: [[1000, 2000, 10]],
           target_history: [
             [1000, 16],
             [2000, 15],
@@ -747,6 +748,10 @@ describe("retained Grafana runRequest", () => {
           refId: "C",
           metric: official,
           labels: { ...second, target_weight: "700" },
+          actual_history: [
+            [1000, 2000, 65],
+            [3000, 4000, 85],
+          ],
           target_history: [
             [1000, 72],
             [3000, 70],
@@ -757,6 +762,10 @@ describe("retained Grafana runRequest", () => {
           refId: "C",
           metric: official,
           labels: { ...first, target_weight: "100" },
+          actual_history: [
+            [1000, 2000, 25],
+            [3000, 4000, 15],
+          ],
           target_history: [
             [1000, 12],
             [3000, 10],
@@ -836,6 +845,10 @@ describe("retained Grafana runRequest", () => {
             target: 30,
             decrease: 75,
             external: 80,
+            actualHistory: [
+              [1000, 2000, 35],
+              [3000, 4000, 15],
+            ],
             history: [
               [1000, 28],
               [3000, 30],
@@ -847,6 +860,10 @@ describe("retained Grafana runRequest", () => {
             name: "Key #2",
             target: 70,
             external: 20,
+            actualHistory: [
+              [1000, 2000, 65],
+              [3000, 4000, 85],
+            ],
             actual: expect.closeTo(93.827, 3),
             delta: expect.closeTo(23.827, 3),
           }),

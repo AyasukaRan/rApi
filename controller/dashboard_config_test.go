@@ -95,6 +95,17 @@ func TestDashboardDataDeltaUnconfirmedAmounts(t *testing.T) {
 	}
 }
 
+func TestDashboardDataDeltaActualHistory(t *testing.T) {
+	series := model.DashboardSeries{RefID: "C", Metric: "channel_key_official_cost", Points: []model.DashboardPoint{{Ts: 1000}},
+		ActualHistory: [][3]float64{{1000, 2000, 20}, {2000, 3000, 80}}}
+	before := &model.DashboardQueryResult{From: 1000, To: 3000, Series: []model.DashboardSeries{series}}
+	assert.Empty(t, dashboardDataDelta(before, before, true).Series)
+	series.ActualHistory = [][3]float64{{1000, 2000, 70}, {2000, 3000, 30}}
+	after := &model.DashboardQueryResult{From: 1000, To: 3000, Series: []model.DashboardSeries{series}}
+	assert.Equal(t, after.Series, dashboardDataDelta(before, after, true).Series)
+	assert.Equal(t, after.Series, dashboardDataDelta(before, after, false).Series)
+}
+
 func TestDashboardDataDeltaPointRemovals(t *testing.T) {
 	one, firstPeak, secondPeak, correctedPeak := 1.0, 40.0, 70.0, 75.0
 	points := []model.DashboardPoint{{Ts: 1000, Value: &one}, {Ts: 2000, Value: &firstPeak}, {Ts: 3000, Value: &one}, {Ts: 4000}, {Ts: 5000, Value: &one}, {Ts: 6000, Value: &secondPeak}, {Ts: 7000, Value: &one}, {Ts: 8000, Value: &one}}

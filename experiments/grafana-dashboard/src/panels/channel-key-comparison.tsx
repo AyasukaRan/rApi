@@ -1,15 +1,8 @@
-import { createElement, useMemo, useState } from "react";
+import { createElement, useState } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  applyFieldOverrides,
-  FieldType,
-  type DataFrame,
-  type PanelPlugin,
-  type PanelProps,
-} from "@grafana/data";
-import { useTheme2 } from "@grafana/ui";
+import type { PanelPlugin, PanelProps } from "@grafana/data";
+import { Toggle } from "@/components/ui/toggle";
 import { ChartLine, ChartNoAxesColumn, Info, Table2 } from "lucide-react";
-import { EmptyState } from "@/components/empty-state";
 import {
   StaticDataTable,
   type StaticDataTableColumn,
@@ -19,97 +12,10 @@ import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/compone
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { formatNumber } from "@/lib/format";
 import { toIntlLocale } from "@/i18n/languages";
-import type { RoutingComparison } from "../channel-key-report";
+import { RoutingHistory } from "./routing-history";
+import { formatShareGap, type RoutingComparison } from "../channel-key-report";
 
 type Row = RoutingComparison["items"][number];
-
-// Reuse the native dashboard axes, timezone, tooltip and legend. Local view
-// overrides must not leak into the saved table when isolating a series.
-function TargetHistory({
-  groups,
-  trend,
-  options,
-}: {
-  groups: RoutingComparison[];
-  trend?: PanelPlugin;
-  options: PanelProps;
-}) {
-  const theme = useTheme2();
-  const { t, i18n } = useTranslation();
-  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language);
-  const [fieldConfig, setFieldConfig] = useState<PanelProps["fieldConfig"]>({
-    defaults: {
-      custom: {
-        drawStyle: "line",
-        lineInterpolation: "stepAfter",
-        lineWidth: 2,
-        fillOpacity: 0,
-        spanNulls: false,
-      },
-    },
-    overrides: [],
-  });
-  const [plot, setPlot] = useState<PanelProps["options"]>({
-    legend: { displayMode: "list", placement: "bottom", showLegend: true, calcs: [] },
-    tooltip: { mode: "multi", sort: "desc" },
-  });
-  const series = useMemo(() => {
-    const frames: DataFrame[] = [];
-    const byAccount = new Intl.Collator(locale, { numeric: true });
-    // Comparing ranks should not cause the legend to swap account colors.
-    for (const group of groups) {
-      for (const row of [...group.items].sort((a, b) => byAccount.compare(a.name, b.name))) {
-        if (!row.history.length) continue;
-        const name = groups.length > 1 ? group.channel + " · " + row.name : row.name;
-        const palette = theme.visualization.palette;
-        frames.push({
-          name,
-          length: row.history.length,
-          fields: [
-            {
-              name: "Time",
-              type: FieldType.time,
-              config: {},
-              values: row.history.map(([at]) => at),
-            },
-            {
-              name,
-              type: FieldType.number,
-              config: {
-                displayName: name,
-                unit: "percent",
-                min: 0,
-                max: 100,
-                decimals: 2,
-                custom: { showPoints: row.history.length < 3 ? "always" : "auto", pointSize: 6 },
-                color: { mode: "fixed", fixedColor: palette[frames.length % palette.length] },
-              },
-              values: row.history.map(([, v]) => v),
-            },
-          ],
-        });
-      }
-    }
-    return applyFieldOverrides({
-      data: frames,
-      theme,
-      fieldConfig,
-      fieldConfigRegistry: trend?.fieldConfigRegistry,
-      timeZone: options.timeZone,
-      replaceVariables: options.replaceVariables,
-    });
-  }, [groups, locale, theme, fieldConfig, trend, options.timeZone, options.replaceVariables]);
-  if (!trend?.panel || !series.length)
-    return <EmptyState title={t("No targets recorded in this range")} className="min-h-0 p-3" />;
-  return createElement(trend.panel, {
-    ...options,
-    data: { ...options.data, series },
-    fieldConfig,
-    options: plot,
-    onFieldConfigChange: setFieldConfig,
-    onOptionsChange: setPlot,
-  });
-}
 
 function AccountComparison({ group, narrow }: { group: RoutingComparison; narrow: boolean }) {
   const { t, i18n } = useTranslation();
@@ -151,14 +57,10 @@ function AccountComparison({ group, narrow }: { group: RoutingComparison; narrow
     cellClassName: "routing-share-value",
     cell: ({ delta }) => {
       if (delta === null) return "—";
-      const absolute = Math.abs(delta);
-      if (absolute < 1e-9) return "0";
-      const sign = delta > 0 ? "+" : "−";
-      const text =
-        absolute < 0.005
-          ? (delta > 0 ? "<+" : ">−") + formatNumber(0.01, locale)
-          : sign + formatNumber(absolute, locale);
-      return <span data-direction={delta > 0 ? "over" : "under"}>{text}</span>;
+      if (Math.abs(delta) < 1e-9) return "0";
+      return (
+        <span data-direction={delta > 0 ? "over" : "under"}>{formatShareGap(delta, locale)}</span>
+      );
     },
   });
   // The compact layout keeps the question this view answers visible:
@@ -191,7 +93,7 @@ function AccountComparison({ group, narrow }: { group: RoutingComparison; narrow
   );
 }
 
-function ShareHelp({ groups, width }: { groups: RoutingComparison[]; width: number }) {
+function ShareHelp({ groups, showCount }: { groups: RoutingComparison[]; showCount: boolean }) {
   const { t, i18n } = useTranslation();
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language);
   const unconfirmed = groups.reduce((sum, group) => sum + group.unconfirmed, 0);
@@ -209,7 +111,7 @@ function ShareHelp({ groups, width }: { groups: RoutingComparison[]; width: numb
         }
       >
         {unconfirmed > 0 &&
-          width >= 480 &&
+          showCount &&
           t("Unconfirmed: {{requests}}", { requests: formatNumber(unconfirmed, locale) })}
         <Info aria-hidden />
       </PopoverTrigger>
@@ -223,6 +125,11 @@ function ShareHelp({ groups, width }: { groups: RoutingComparison[]; width: numb
         <p>
           {t(
             "External share uses balance drops less confirmed gateway cost over matching intervals. Targets adjust gradually using 1h, 6h and 24h shares.",
+          )}
+        </p>
+        <p>
+          {t(
+            "Site share uses confirmed official cost in each interval. Gaps show no confirmed spend. The chart compares with the target at the cursor.",
           )}
         </p>
         {groups.map((group, index) => {
@@ -256,11 +163,22 @@ export function ChannelKeyComparisonPanel({
 }) {
   const { t } = useTranslation();
   const [view, setView] = useState("comparison");
+  const [showSite, setShowSite] = useState(true);
+  const canCompare =
+    view === "history" &&
+    groups.some((group) => group.items.some((row) => row.actualHistory?.length));
   const toolbarHeight = 28;
   const panel = { ...options, height: Math.max(1, options.height - toolbarHeight) };
   let content;
   if (view === "history") {
-    content = <TargetHistory groups={groups} trend={trend} options={panel} />;
+    content = (
+      <RoutingHistory
+        showSite={canCompare && showSite}
+        groups={groups}
+        trend={trend}
+        options={panel}
+      />
+    );
   } else if (view === "table") {
     content = createElement(native, panel);
   } else {
@@ -299,10 +217,24 @@ export function ChannelKeyComparisonPanel({
             {t("Details")}
           </ToggleGroupItem>
         </ToggleGroup>
-        {groups.length === 1 && options.width > 580 && (
+        {groups.length === 1 && options.width > (canCompare ? 760 : 580) && (
           <span className="routing-channel">{groups[0].channel}</span>
         )}
-        <ShareHelp groups={groups} width={options.width} />
+        {canCompare && (
+          <div className="routing-fit-key">
+            {showSite && (
+              <span>
+                <i aria-hidden />
+                {t("Recorded target")}
+              </span>
+            )}
+            <Toggle size="sm" pressed={showSite} onPressedChange={setShowSite}>
+              <i aria-hidden />
+              {t("Site share")}
+            </Toggle>
+          </div>
+        )}
+        <ShareHelp groups={groups} showCount={options.width >= (canCompare ? 760 : 480)} />
       </div>
       {content}
     </div>

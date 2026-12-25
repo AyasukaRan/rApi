@@ -523,7 +523,7 @@ func dashboardDataDelta(previous, next *model.DashboardQueryResult, pointDeltas 
 			slices.Sort(removed)
 			update.RemovedPoints = append(update.RemovedPoints, dashboardPointRemoval{dashboardSeriesIdentity: identity, Timestamps: removed})
 		}
-		if !slices.Equal(old.TargetHistory, series.TargetHistory) {
+		if !slices.Equal(old.TargetHistory, series.TargetHistory) || !slices.Equal(old.ActualHistory, series.ActualHistory) {
 			changed = series
 		}
 		if len(changed.Points) > 0 {

@@ -16,6 +16,7 @@ export interface MetricSeries {
   labels: Record<string, string>;
   points: MetricPoint[];
   target_history?: Array<[number, number]>;
+  actual_history?: Array<[from: number, to: number, share: number]>;
 }
 export interface MetricCoverage {
   refId: string;
@@ -176,6 +177,33 @@ function parseSeries(value: unknown, removed = false): MetricSeries {
       last = row[0];
     }
   }
+  let actual: MetricSeries["actual_history"];
+  if (value.actual_history !== undefined) {
+    if (
+      value.metric !== "channel_key_official_cost" ||
+      !Array.isArray(value.actual_history) ||
+      value.actual_history.length > 10000
+    )
+      throw new Error("Invalid site share history");
+    actual = [];
+    let until = 0;
+    for (const row of value.actual_history) {
+      if (
+        !Array.isArray(row) ||
+        row.length !== 3 ||
+        !Number.isSafeInteger(row[0]) ||
+        !Number.isSafeInteger(row[1]) ||
+        row[0] < until ||
+        row[0] >= row[1] ||
+        !Number.isFinite(row[2]) ||
+        row[2] < 0 ||
+        row[2] > 100
+      )
+        throw new Error("Invalid site share history");
+      actual.push([row[0], row[1], row[2]]);
+      until = row[1];
+    }
+  }
   for (const point of points) {
     if (
       !isRecord(point) ||
@@ -240,6 +268,7 @@ function parseSeries(value: unknown, removed = false): MetricSeries {
     metric: value.metric as MetricName,
     labels: value.labels as Record<string, string>,
     ...(history ? { target_history: history } : {}),
+    ...(actual ? { actual_history: actual } : {}),
     points: [...unique.values()].sort((a, b) => a.ts - b.ts),
   };
 }
@@ -416,6 +445,13 @@ export function mergeMetricBatch(
         ? {
             target_history: entry.target_history.filter(
               ([ts]) => ts >= incoming.from && ts < incoming.to,
+            ),
+          }
+        : {}),
+      ...(entry.actual_history
+        ? {
+            actual_history: entry.actual_history.filter(
+              ([from, to]) => from >= incoming.from && to <= incoming.to,
             ),
           }
         : {}),

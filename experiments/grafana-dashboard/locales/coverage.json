@@ -315,6 +315,7 @@
     "host/src/metric-datasource.ts",
     "host/src/metrics.ts",
     "host/src/panels/channel-key-comparison.tsx",
+    "host/src/panels/routing-history.tsx",
     "host/src/panels/sankey.tsx",
     "host/src/runtime.ts",
     "host/src/shared-metrics.ts",

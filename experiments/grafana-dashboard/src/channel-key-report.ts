@@ -8,7 +8,7 @@ import {
 import i18n from "i18next";
 import { formatNumber } from "@/lib/format";
 import { toIntlLocale } from "@/i18n/languages";
-import type { MetricCoverage } from "./metrics";
+import type { MetricCoverage, MetricSeries } from "./metrics";
 
 export interface KeySummaryRow extends Amount {
   channel: string;
@@ -44,6 +44,7 @@ interface Amount {
   estimated?: number;
   free?: number;
   history?: Array<[number, number]>;
+  actualHistory?: MetricSeries["actual_history"];
   external?: number;
   upperBound?: boolean;
 }
@@ -72,6 +73,7 @@ export interface RoutingComparison {
     decrease: number | null;
     external: number | null;
     history: Array<[number, number]>;
+    actualHistory?: MetricSeries["actual_history"];
     delta: number | null;
   }>;
 }
@@ -80,6 +82,13 @@ interface ChannelRows {
   total: ReportRow;
   keys: Map<string, ReportRow>;
   accounts: KeySummaryRow[];
+}
+
+export function formatShareGap(delta: number, locale?: string) {
+  const absolute = Math.abs(delta);
+  if (absolute < 1e-9) return "0";
+  if (absolute < 0.005) return (delta > 0 ? "<+" : ">−") + formatNumber(0.01, locale);
+  return (delta > 0 ? "+" : "−") + formatNumber(absolute, locale);
 }
 
 export function unconfirmedCostNote(value: number | null, count: number): string {
@@ -109,6 +118,7 @@ function accountAmount(members: Array<Amount | undefined>, total?: Amount): Amou
     free = 0,
     external: number | undefined = 0;
   const history = new Map<number, { count: number; share: number }>();
+  const actual = new Map<number, { to: number; share: number }>();
   let sum: number | null = null;
   for (const member of members) {
     if (!member || (member.usage === null && !member.unconfirmed)) {
@@ -127,6 +137,13 @@ function accountAmount(members: Array<Amount | undefined>, total?: Amount): Amou
       row.share += share;
       history.set(at, row);
     }
+    // Confirmed contributions share a channel denominator. An unconfirmed
+    // member contributes nothing, just as in the period's partial subtotal.
+    for (const [from, to, part] of member.actualHistory ?? []) {
+      const row = actual.get(from) ?? { to, share: 0 };
+      row.share = row.to === to ? row.share + part : NaN;
+      actual.set(from, row);
+    }
     if (member.usage !== null) sum = (sum ?? 0) + member.usage;
   }
   const share = sum !== null && total?.usage && total.usage > 0 ? (sum / total.usage) * 100 : null;
@@ -144,6 +161,10 @@ function accountAmount(members: Array<Amount | undefined>, total?: Amount): Amou
       .filter(([, v]) => v.count === members.length)
       .sort(([a], [b]) => a - b)
       .map(([ts, v]) => [ts, v.share]),
+    actualHistory: [...actual]
+      .filter(([, v]) => Number.isFinite(v.share))
+      .sort(([a], [b]) => a - b)
+      .map(([from, v]) => [from, v.to, Math.min(100, v.share)]),
   };
 }
 
@@ -324,6 +345,7 @@ export function channelKeyReportFrame(
               actual,
               decrease: row.balance?.share ?? null,
               history: row.cost?.history ?? [],
+              actualHistory: row.cost?.actualHistory ?? [],
               external: row.external?.share ?? null,
               delta: actual !== null && target !== null ? actual - target : null,
             };

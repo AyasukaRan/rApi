@@ -173,6 +173,7 @@ function summarizeKeys(
         external: points[index]?.external_usage,
         upperBound: points[index]?.external_upper_bound,
         history: member.target_history,
+        actualHistory: member.actual_history,
         note: memberNote,
         labels: member.labels,
       });

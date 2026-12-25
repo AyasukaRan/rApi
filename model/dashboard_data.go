@@ -51,6 +51,8 @@ type DashboardSeries struct {
 	Points []DashboardPoint  `json:"points"`
 	// Recorded shares at balance checks, never today's target projected backwards.
 	TargetHistory [][2]float64 `json:"target_history,omitempty"`
+	// [inclusive start in ms, exclusive end in ms, confirmed site cost share in percent].
+	ActualHistory [][3]float64 `json:"actual_history,omitempty"`
 }
 
 type DashboardCoverage struct {

@@ -555,6 +555,80 @@ func TestRollingTargetHistoryDuringReconciliation(t *testing.T) {
 	assert.Equal(t, [][2]float64{{1000000, 7}, {1301000, 10}, {1601000, 12}, {1901000, 12}, {1920000, 25}}, history["a"])
 }
 
+func TestRoutingActualShareUsesConfirmedCostInEachWindow(t *testing.T) {
+	const hour = int64(3600)
+	data := &channelKeyDashboardHour{
+		channelType:   constant.ChannelTypeDeepSeek,
+		labels:        map[string]string{"a": "Key #1", "b": "Key #2"},
+		targetWeights: map[string]int{"a": 400, "b": 600}, appliedAt: hour + 15,
+		amounts: map[string]channelKeyDashboardAmount{
+			"a": {Cost: 5, KnownCost: 2, UnknownCost: 1},
+			"b": {Cost: 7, KnownCost: 2},
+		},
+		spend: balanceSpendHour{Currency: "CNY", Cuts: []int64{3900, 3901, 4200, 4500}, ByKey: map[string][]balanceSpend{
+			"a": {{Requests: 1, Amount: decimal.NewFromInt(3)}, {Requests: 1, Unknown: 1}, {Requests: 1, Amount: decimal.NewFromInt(2)}, {}, {}},
+			"b": {{Requests: 1, Amount: decimal.NewFromInt(1)}, {}, {Requests: 1, Amount: decimal.NewFromInt(6)}, {}, {}},
+		}},
+	}
+	target := model.DashboardTarget{Metric: "channel_key_official_cost", Instant: true}
+	hours := map[int64]*channelKeyDashboardHour{hour: data}
+	get := func(from, to int64) []model.DashboardSeries {
+		return channelKeyDashboardSeries(model.DashboardQuery{From: from, To: to}, target, hours, &model.DashboardCoverage{EffectiveIntervalMS: to - from})
+	}
+	series := get(3600000, 7200000)
+	require.Len(t, series, 2)
+	assert.Equal(t, [][3]float64{{3600000, 3900000, 75}, {3900000, 4200000, 25}}, series[0].ActualHistory)
+	assert.Equal(t, [][3]float64{{3600000, 3900000, 25}, {3900000, 4200000, 75}}, series[1].ActualHistory)
+	assert.Equal(t, [][2]float64{{3615000, 40}}, series[0].TargetHistory)
+	assert.EqualValues(t, 1, series[0].Points[0].UnconfirmedCount)
+	require.NotNil(t, series[0].Points[0].PartialValue)
+	assert.Equal(t, 5.0, *series[0].Points[0].PartialValue)
+	// USD, test calls or legacy hours use their confirmed CNY subtotal only.
+	data.spend.Currency = "USD"
+	for _, variant := range []string{"currency", "probe", "legacy"} {
+		switch variant {
+		case "probe":
+			data.spend.Currency = "CNY"
+			data.probes = 1
+		case "legacy":
+			data.probes = 0
+			data.spend.ByKey = nil
+		}
+		actual := get(3600000, 7200000)[0].ActualHistory
+		require.Len(t, actual, 1, variant)
+		assert.Equal(t, []float64{3600000, 7200000}, actual[0][:2])
+		assert.InDelta(t, 100.0*5/12, actual[0][2], 0.000001, variant)
+	}
+	// Only the in-range, non-probe seconds are eligible on a partial hour.
+	data.detailed = true
+	data.seconds = map[channelKeyDashboardSecond]channelKeyDashboardAmount{
+		{at: 4000, key: "a"}:              {Cost: 10, KnownCost: 1},
+		{at: 4001, key: "a"}:              {Cost: 1, KnownCost: 1},
+		{at: 4001, key: "b"}:              {Cost: 4, KnownCost: 1},
+		{at: 4002, key: "a", probe: true}: {Cost: 100, KnownCost: 1},
+		{at: 4061, key: "a"}:              {UnknownCost: 1, Estimated: 1},
+		{at: 4061, key: "b"}:              {Cost: 2, KnownCost: 1},
+		{at: 4121, key: "a"}:              {Cost: 9, KnownCost: 1},
+		{at: 4181, key: "b"}:              {Cost: 9, KnownCost: 1},
+	}
+	series = get(4000500, 4181000)
+	assert.Equal(t, [][3]float64{{4001000, 4061000, 20}, {4121000, 4181000, 100}}, series[0].ActualHistory)
+	assert.Equal(t, [][3]float64{{4001000, 4061000, 80}, {4061000, 4121000, 100}, {4121000, 4181000, 0}}, series[1].ActualHistory)
+	target.Instant = false
+	assert.Empty(t, get(4000500, 4181000)[0].ActualHistory)
+	target.Instant = true
+	target.Metric = "channel_key_tokens"
+	assert.Empty(t, get(4000500, 4181000)[0].ActualHistory)
+
+	// A long range combines monetary amounts, never the two percentages.
+	coarse := routingActualHistory([]routingCostWindow{
+		{hour, hour + 3600, map[string]channelKeyDashboardAmount{"a": {Cost: 1}, "b": {Cost: 1}}},
+		{hour + 3600, hour + 7200, map[string]channelKeyDashboardAmount{"b": {Cost: 8}}},
+	}, []string{"a", "b"}, 1, 10799999)
+	assert.Equal(t, [][3]float64{{3600000, 10799999, 10}}, coarse["a"])
+	assert.Equal(t, [][3]float64{{3600000, 10799999, 90}}, coarse["b"])
+}
+
 func TestRollingAccountShareLimits(t *testing.T) {
 	accounts := []model.ChannelDailyAccountUsage{
 		{KeyIdentities: []string{"disabled", "a", "b"}},
@@ -673,6 +747,10 @@ func runRollingBalanceCases(t *testing.T, db, logs *gorm.DB) {
 			assert.EqualValues(t, 1, point.EstimatedCount)
 			require.Len(t, series.TargetHistory, 25)
 			assert.InDelta(t, 100.0/3, series.TargetHistory[0][1], 1e-9)
+			require.NotEmpty(t, series.ActualHistory)
+			for _, row := range series.ActualHistory {
+				assert.Equal(t, 100.0, row[2], "only this Key has confirmed paid site calls")
+			}
 		case series.Labels["key_identity"] == b:
 			assert.EqualValues(t, 1, point.ConfirmedFreeCount)
 			assert.Zero(t, point.UnconfirmedCount)

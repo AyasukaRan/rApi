@@ -885,8 +885,18 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 	}
 	slices.Sort(ordered)
 	var history map[string][][2]float64
+	var windows []routingCostWindow
+	var width int64
+	limit := min(10000, 16000/max(1, len(identitiesInRange)))
 	if target.Instant && target.Metric == "channel_key_official_cost" && len(ordered) > 0 {
 		history = routingTargetHistory(hours, ordered, from, to)
+		if len(hours[ordered[len(ordered)-1]].targetWeights) > 0 && limit > 0 {
+			width = 300
+			if to-from <= 3600 {
+				width = 60
+			}
+			width = max(width, (to-from+int64(limit)-1)/int64(limit))
+		}
 	}
 	for _, hour := range ordered {
 		data := hours[hour]
@@ -895,11 +905,21 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 		}
 		officialSupported = officialSupported && data.channelType == constant.ChannelTypeDeepSeek
 		amounts := data.amounts
+		start := max(hour, from)
+		var parts []routingCostWindow
+		if width > 0 {
+			parts = routingCostWindows(data, hour, start, min(to, hour+3600), width)
+			windows = append(windows, parts...)
+		}
 		if hour < from || hour+3600 > to {
 			amounts = map[string]channelKeyDashboardAmount{}
 			for second, amount := range data.seconds {
 				if !second.probe && second.at >= from && second.at < to {
 					amounts[second.key] = amounts[second.key].add(amount)
+					if len(parts) > 0 {
+						cost := parts[(second.at-start)/width].amounts
+						cost[second.key] = cost[second.key].add(amount)
+					}
 				}
 			}
 		}
@@ -930,6 +950,10 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 		identities = append(identities, id)
 	}
 	slices.Sort(identities)
+	var actual map[string][][3]float64
+	if officialSupported && len(windows) > 0 {
+		actual = routingActualHistory(windows, identities, limit, query.To)
+	}
 	series := make([]model.DashboardSeries, 0, len(identities))
 	for _, id := range identities {
 		label := labels[id]
@@ -946,6 +970,7 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 				item.Labels["target_weight"] = strconv.Itoa(weight)
 			}
 			item.TargetHistory = history[id]
+			item.ActualHistory = actual[id]
 			if group := latest.sharedAccounts[id]; group != "" && latest.labels[id] != "" {
 				item.Labels["shared_account"] = group
 			}
@@ -985,6 +1010,96 @@ func channelKeyDashboardSeries(query model.DashboardQuery, target model.Dashboar
 		series = append(series, item)
 	}
 	return series
+}
+
+// Cost windows use the same confirmed CNY numerator as the Key table. A
+// balance read provides a time boundary only, never the amount or a weight.
+type routingCostWindow struct {
+	from, to int64
+	amounts  map[string]channelKeyDashboardAmount
+}
+
+func routingCostWindows(data *channelKeyDashboardHour, hour, start, end, width int64) []routingCostWindow {
+	partial := start != hour || end != hour+3600
+	if partial {
+		// Only boundary hours retain seconds. The caller fills these windows
+		// in the same pass used to restrict the table to the selected range.
+		var windows []routingCostWindow
+		for at := start; at < end; at += width {
+			windows = append(windows, routingCostWindow{at, min(end, at+width), make(map[string]channelKeyDashboardAmount)})
+		}
+		return windows
+	}
+	whole := []routingCostWindow{{start, end, data.amounts}}
+	s := &data.spend
+	// Native slices include probes and can be USD. Fall back to the verified
+	// user-only hourly CNY total if they aren't interchangeable.
+	if width >= 3600 || data.probes != 0 || s.Currency != "CNY" || s.ByKey == nil || len(s.Cuts) == 0 || len(s.ByKey) != len(data.amounts) {
+		return whole
+	}
+	var windows []routingCostWindow
+	for i := 0; i <= len(s.Cuts); i++ {
+		until := end
+		if i < len(s.Cuts) {
+			until = s.Cuts[i]
+			// Several Keys may have been read a second apart in the same round.
+			if until-start < width*4/5 || end-until < width/2 {
+				continue
+			}
+		}
+		amounts := make(map[string]channelKeyDashboardAmount, len(data.amounts))
+		for id := range data.amounts {
+			if s.ByKey[id] == nil {
+				return whole
+			}
+			v, ok := s.span(hour, start, until, id, "CNY")
+			if !ok {
+				return whole
+			}
+			amounts[id] = channelKeyDashboardAmount{Cost: v.Amount.InexactFloat64(), KnownCost: v.Requests - v.Unknown, UnknownCost: v.Unknown}
+		}
+		windows = append(windows, routingCostWindow{start, until, amounts})
+		start = until
+	}
+	return windows
+}
+
+// Bound the entire channel, combining money before dividing. Missing cost
+// and a real zero are different. Never extrapolate across an empty window.
+func routingActualHistory(windows []routingCostWindow, ids []string, limit int, untilMS int64) map[string][][3]float64 {
+	if len(windows) == 0 {
+		return nil
+	}
+	result := make(map[string][][3]float64, len(ids))
+	stride := (len(windows) + limit - 1) / limit
+	for batch := range slices.Chunk(windows, stride) {
+		amounts := batch[0].amounts
+		if len(batch) > 1 {
+			amounts = make(map[string]channelKeyDashboardAmount)
+			for _, w := range batch {
+				for id, v := range w.amounts {
+					amounts[id] = amounts[id].add(v)
+				}
+			}
+		}
+		var total float64
+		for _, id := range ids {
+			total += amounts[id].Cost
+		}
+		if total <= 0 {
+			continue
+		}
+		start, end := batch[0].from*1000, min(untilMS, batch[len(batch)-1].to*1000)
+		for _, id := range ids {
+			v := amounts[id]
+			if v.UnknownCost > 0 && v.KnownCost == 0 {
+				continue
+			}
+			share := math.Round(v.Cost/total*1e8) / 1e6
+			result[id] = append(result[id], [3]float64{float64(start), float64(end), share})
+		}
+	}
+	return result
 }
 
 // Only record targets actually observed with a complete denominator. Keep the

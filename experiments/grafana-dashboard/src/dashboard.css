@@ -70,6 +70,8 @@
 .routing-comparison-toolbar {
   display: flex;
   align-items: center;
+  overflow-x: auto;
+  scrollbar-width: none;
   flex: none;
   gap: 10px;
   padding-inline: 4px;
@@ -87,6 +89,89 @@
 }
 .routing-comparison-toolbar > :last-child {
   margin-inline-start: auto;
+}
+.routing-fit-key,
+.routing-fit-key > span {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.routing-fit-key [data-slot="toggle"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 5px;
+  height: 23px;
+  min-height: 0;
+  padding: 0 6px;
+  font-size: inherit;
+}
+.routing-fit-key [aria-pressed="true"] {
+  background: var(--muted);
+  color: var(--foreground);
+}
+.routing-fit-key [aria-pressed="false"] {
+  opacity: 0.65;
+}
+.routing-fit-key i {
+  display: inline-block;
+  width: 19px;
+  border-top: 2px solid currentColor;
+}
+.routing-fit-key > span i {
+  border-top-style: dashed;
+}
+.routing-fit-tooltip {
+  max-width: min(92vw, 430px);
+  font-variant-numeric: tabular-nums;
+}
+.routing-fit-tooltip > div:last-child {
+  max-height: min(52vh, 245px);
+  overflow: auto;
+  border: 0;
+}
+.routing-fit-tooltip :is(th, td) {
+  font-size: 12px;
+  line-height: 20px;
+  height: auto;
+  padding: 2px 6px;
+  white-space: nowrap;
+  text-align: right;
+}
+.routing-fit-tooltip :is(th, td):first-child {
+  text-align: left;
+}
+.routing-fit-tooltip td i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  margin-inline-end: 5px;
+}
+/* There is no room to flip a four-column tooltip beside the pointer on a phone. */
+@media (max-width: 720px) {
+  [aria-live="polite"]:has(> .routing-fit-tooltip) {
+    inset: auto auto 12px 50%;
+    transform: translateX(-50%) !important;
+  }
+}
+@container (max-width: 670px) {
+  .routing-fit-key > span {
+    display: none;
+  }
+  .routing-comparison-toolbar:has(.routing-fit-key) [data-slot="toggle-group-item"] svg {
+    display: none;
+  }
+}
+@container (max-width: 395px) {
+  .routing-fit-key i {
+    display: none;
+  }
+  .routing-comparison-toolbar:has(.routing-fit-key) [data-slot="toggle-group-item"] {
+    padding-inline: 4px;
+  }
 }
 .routing-comparison-toolbar svg {
   width: 14px;
