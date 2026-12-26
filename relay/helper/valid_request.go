@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/samber/lo"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 )
 
@@ -202,6 +203,14 @@ func GetAndValidateDeepSeekToolsRequest(c *gin.Context) (*dto.DeepSeekToolsReque
 		return nil, errors.New("request body is empty")
 	}
 	request.RawBody = rawBody
+	if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeToolsSearch {
+		// Keep the original JSON, including explicit zero crop coordinates and
+		// optional fields. DeepSeek validates and retrieves the source image.
+		switch ojson.GetBytesNoCopy(rawBody, "type").Str {
+		case "text_to_image", "image_to_image":
+			request.ImageSearch = true
+		}
+	}
 	return request, nil
 }
 

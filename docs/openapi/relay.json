@@ -16,6 +16,9 @@
       "name": "OpenAI格式(Responses)"
     },
     {
+      "name": "DeepSeek 工具"
+    },
+    {
       "name": "图片生成"
     },
     {
@@ -316,6 +319,79 @@
               }
             },
             "headers": {}
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/tools/search": {
+      "post": {
+        "summary": "DeepSeek 网页和图片搜索",
+        "operationId": "deepSeekSearch",
+        "tags": [
+          "DeepSeek 工具"
+        ],
+        "description": "按 deepseek-search 路由，无需指定模型。请求体上限 48 MiB。只有 HTTP 200 且 results 非空时按次计费，返回条数不改变价格。",
+        "externalDocs": {
+          "url": "https://api-docs.deepseek.com/zh-cn/guides/search/#image-search"
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeepSeekSearchRequest"
+              },
+              "examples": {
+                "text": {
+                  "value": {
+                    "query": "拱桥的结构"
+                  }
+                },
+                "text_to_image": {
+                  "value": {
+                    "type": "text_to_image",
+                    "query": "江南石拱桥",
+                    "count": 3,
+                    "need_content": true
+                  }
+                },
+                "image_to_image": {
+                  "value": {
+                    "type": "image_to_image",
+                    "image": {
+                      "url": "https://api-docs.deepseek.com/img/chatbot_response_blocks_cn.webp",
+                      "region": {
+                        "x_min": 0,
+                        "x_max": 0.8
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "搜索完成，无匹配时 results 为空数组。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeepSeekSearchResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "搜索参数或图片无效。"
+          },
+          "429": {
+            "description": "同一账号的文本和图片搜索共用限额。"
           }
         },
         "security": [
@@ -3637,6 +3713,230 @@
               },
               "total_tokens": {
                 "type": "integer"
+              }
+            }
+          }
+        }
+      },
+      "DeepSeekSearchRequest": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "text",
+              "text_to_image",
+              "image_to_image"
+            ],
+            "default": "text"
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 10000,
+            "pattern": "\\S",
+            "description": "文本搜索和以文搜图必填，以图搜图时可作辅助描述。"
+          },
+          "image": {
+            "$ref": "#/components/schemas/DeepSeekSearchImage"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 10
+          },
+          "need_content": {
+            "type": "boolean",
+            "default": false,
+            "description": "返回正文。图片搜索使用有序图文数组，文本搜索使用字符串。"
+          },
+          "ori_question": {
+            "type": "string",
+            "nullable": true,
+            "minLength": 1,
+            "maxLength": 10000
+          },
+          "localization": {
+            "type": "string",
+            "description": "用于搜索结果本地化的 IP 地址。"
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "query"
+            ],
+            "properties": {
+              "type": {
+                "enum": [
+                  "text",
+                  "text_to_image"
+                ]
+              }
+            },
+            "not": {
+              "required": [
+                "image"
+              ]
+            }
+          },
+          {
+            "required": [
+              "type",
+              "image"
+            ],
+            "properties": {
+              "type": {
+                "enum": [
+                  "image_to_image"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "DeepSeekSearchImage": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 8192,
+            "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^/@?#\\s]+(?:[/?#]|$)",
+            "description": "HTTP 或 HTTPS 图片地址，不支持用户名和密码。"
+          },
+          "base64": {
+            "type": "string",
+            "format": "byte",
+            "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+            "minLength": 4,
+            "description": "标准 Base64 编码的图片数据，省略 data: 前缀。"
+          },
+          "region": {
+            "type": "object",
+            "properties": {
+              "x_min": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0
+              },
+              "y_min": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0
+              },
+              "x_max": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 1
+              },
+              "y_max": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 1
+              }
+            },
+            "description": "裁剪区域使用相对坐标，每个方向的最大值须大于最小值。"
+          }
+        },
+        "description": "图片地址和 Base64 二选一。JPEG、PNG、GIF 首帧或 WebP，最大 32 MiB，宽和高各为 10 到 8192 像素。",
+        "oneOf": [
+          {
+            "required": [
+              "url"
+            ]
+          },
+          {
+            "required": [
+              "base64"
+            ]
+          }
+        ]
+      },
+      "DeepSeekSearchResponse": {
+        "type": "object",
+        "required": [
+          "results"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "text",
+              "text_to_image",
+              "image_to_image"
+            ]
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "url": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "image": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "thumbnail_url": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "originurl": {
+                      "type": "string"
+                    },
+                    "image_alt": {
+                      "type": "string"
+                    }
+                  },
+                  "description": "图片搜索专用。原图和缩略图的临时链接可能为 null。"
+                },
+                "content": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "type"
+                        ],
+                        "properties": {
+                          "type": {
+                            "type": "string",
+                            "enum": [
+                              "text",
+                              "image"
+                            ]
+                          },
+                          "text": {
+                            "type": "string"
+                          },
+                          "img_url": {
+                            "type": "string"
+                          },
+                          "img_alt": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
               }
             }
           }

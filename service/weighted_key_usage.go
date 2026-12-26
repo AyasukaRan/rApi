@@ -78,9 +78,12 @@ func EstimateKeyRoutingUsage(c *gin.Context, info *relaycommon.RelayInfo, reques
 		if meta.MaxTokens > 0 {
 			tokens.OutputTokens = min(tokens.OutputTokens, int64(meta.MaxTokens))
 		}
-		// Embeddings and rerank requests do not generate completion tokens.
 		var outputLimits []*uint
 		switch typed := request.(type) {
+		case *dto.DeepSeekToolsRequest:
+			if typed.ImageSearch {
+				tokens.OutputTokens = 0
+			}
 		case *dto.EmbeddingRequest, *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest, *dto.RerankRequest:
 			tokens.OutputTokens = 0
 		case *dto.GeneralOpenAIRequest:

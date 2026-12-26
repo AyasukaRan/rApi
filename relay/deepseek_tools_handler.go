@@ -78,7 +78,10 @@ func DeepSeekToolsHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIErr
 		return newAPIError
 	}
 
-	logger.LogDebug(c, "requestBody: %s", jsonData)
+	// A query can contain an entire image or a signed URL.
+	if !request.ImageSearch {
+		logger.LogDebug(c, "requestBody: %s", jsonData)
+	}
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())

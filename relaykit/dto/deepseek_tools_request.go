@@ -14,9 +14,16 @@ import (
 type DeepSeekToolsRequest struct {
 	Model   string          `json:"model,omitempty"`
 	RawBody json.RawMessage `json:"-"`
+	// ImageSearch is derived from the Search endpoint and its top-level type.
+	ImageSearch bool `json:"-"`
 }
 
 func (r *DeepSeekToolsRequest) GetTokenCountMeta() *types.TokenCountMeta {
+	// Image searches are priced per successful call. Never tokenize the
+	// serialized image or fetch a URL to estimate generation tokens.
+	if r.ImageSearch {
+		return &types.TokenCountMeta{TokenType: types.TokenTypeTokenizer}
+	}
 	return &types.TokenCountMeta{
 		CombineText: string(r.RawBody),
 		TokenType:   types.TokenTypeTokenizer,

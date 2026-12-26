@@ -303,7 +303,28 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 		invalidResponse            bool
 		missingTarget              bool
 		mapTo404                   bool
+		imageSearch                bool
 	}{
+		{name: "image search by text bills once for multiple image results", path: search, imageSearch: true,
+			body:        `{"type":"text_to_image","query":"古桥","count":50,"need_content":true,"ori_question":null}`,
+			response:    `{"type":"text_to_image","results":[{"url":"https://example.org/bridge","image":{"url":null,"thumbnail_url":"https://images.example.org/tn?sig=test","image_alt":"bridge"},"content":[{"type":"text","text":"arch"},{"type":"image","img_url":"https://images.example.org/arch","img_alt":"arch"}]},{"url":"https://example.org/other","image":{"originurl":"https://images.example.org/other","url":"https://images.example.org/full","thumbnail_url":null,"image_alt":""},"content":[]}]}`,
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusOK, settled: []int{375}},
+		{name: "image search by URL with crop and no query", path: search, imageSearch: true,
+			body:        `{"type":"image_to_image","image":{"url":"https://example.invalid/source.png","region":{"x_min":0,"x_max":0.8,"y_min":0.2,"y_max":1}},"count":1,"need_content":false,"extra":{"flag":false}}`,
+			response:    `{"type":"image_to_image","results":[{"image":{"url":"https://images.example.org/full","thumbnail_url":null,"image_alt":"bridge"},"content":[]}]}`,
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusOK, settled: []int{375}},
+		{name: "image search by base64 with auxiliary query", path: search, imageSearch: true,
+			body:        `{"type":"image_to_image","image":{"base64":"iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAAAAACoWZBhAAAAI0lEQVR4nATAAQkAAACAIOn/6AyAAAiAAAiAAAiAAAiAAHgABSgAFYp2aqUAAAAASUVORK5CYII="},"query":"same style"}`,
+			response:    `{"type":"image_to_image","results":[{"image":{"image_alt":"","url":null,"thumbnail_url":null},"content":[]}]}`,
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusOK, settled: []int{375}},
+		{name: "image search with no matches releases the reservation", path: search, imageSearch: true,
+			body:        `{"type":"image_to_image","image":{"url":"https://example.invalid/query.webp"}}`,
+			response:    `{"type":"image_to_image","results":[]}`,
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusOK, refunded: true},
+		{name: "image search rejection keeps upstream status", path: search, imageSearch: true,
+			body:        `{"type":"image_to_image","image":{"base64":"not-valid"}}`,
+			response:    `{"error":{"message":"invalid image","code":"invalid_request_error","type":"invalid_request_error"}}`,
+			channelType: constant.ChannelTypeDeepSeek, status: http.StatusBadRequest},
 		{name: "search with results", path: search, body: `{"query":"deepseek","count":2,"future_field":{"nested":true}}`,
 			response: results, channelType: constant.ChannelTypeDeepSeek, status: http.StatusOK, settled: []int{375}},
 		{name: "search without results", path: search, body: `{"query":"site:none.invalid deepseek"}`,
@@ -381,6 +402,17 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 			info.BillingRequestInput = &billingexpr.RequestInput{Body: []byte(tc.body)}
 			_, err = helper.ModelPriceHelper(c, info, 0, request.GetTokenCountMeta())
 			require.NoError(t, err, "the routing name is priced out of the box")
+			if tc.imageSearch {
+				meta := request.GetTokenCountMeta()
+				assert.Empty(t, meta.CombineText, "search images must not be tokenized")
+				assert.Empty(t, meta.Files, "the gateway must not download the query image")
+				estimate, err := service.EstimateKeyRoutingUsage(c, info, request)
+				require.NoError(t, err)
+				assert.Zero(t, estimate.InputTokens)
+				assert.Zero(t, estimate.OutputTokens)
+				require.NotNil(t, estimate.BaseCostUSD)
+				assert.InDelta(t, 0.00075, *estimate.BaseCostUSD, 1e-12)
+			}
 			settlement := &recordedSettlement{}
 			info.Billing = settlement
 
@@ -422,7 +454,12 @@ func TestDeepSeekToolsHelper(t *testing.T) {
 					assert.True(t, types.IsSkipRetryError(apiErr))
 				}
 				observation := perfmetrics.RelayObservation(c.Request.Context(), info, apiErr)
-				if tc.missingTarget {
+				if tc.status == http.StatusBadRequest {
+					assert.Nil(t, observation)
+					assert.Equal(t, perfmetrics.OutcomeIgnored, perfmetrics.ClassifyRelayOutcome(c.Request.Context(), info, apiErr))
+					require.NotNil(t, RefundFailedRequestBilling(c, info, apiErr))
+					assert.True(t, settlement.refunded)
+				} else if tc.missingTarget {
 					assert.Nil(t, observation)
 					assert.Equal(t, perfmetrics.OutcomeFetch404, perfmetrics.ClassifyRelayOutcome(c.Request.Context(), info, apiErr))
 					want := "failed to fetch URL"
