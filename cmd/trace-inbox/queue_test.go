@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -880,6 +881,148 @@ func TestTraceEgressSmallReceiptWhileLargeUploadIsBlocked(t *testing.T) {
 	require.NotNil(t, batch)
 	assert.Equal(t, small, batch.Raw)
 	require.NoError(t, q.complete(t.Context(), batch.ID))
+}
+
+func TestTraceLargeDeltaOnBoundedLinks(t *testing.T) {
+	// A link that can deliver small requests but never a whole attachment.
+	q, err := newDiskQueue(t.TempDir(), 64<<20, 4)
+	require.NoError(t, err)
+	defer q.Close()
+	peers := map[string]string{"node": testInboxSecret}
+	receiver := &inbox{peers: peers, q: q, slots: make(chan struct{}, 12), large: make(chan struct{}, 2),
+		codec: make(chan struct{}, 1), cache: newDeltaCache(16 << 20), parts: &deltaAssemblies{}}
+	var tooBig, parts, receipts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > 3<<20 {
+			tooBig.Add(1)
+			w.WriteHeader(http.StatusRequestTimeout)
+			return
+		}
+		if r.Header.Get("X-Satellite-Delta-Part") != "" {
+			parts.Add(1)
+		}
+		receiver.ServeHTTP(w, r)
+		if w.Header().Get("X-Satellite-Signature") != "" {
+			receipts.Add(1)
+		}
+	}))
+	defer server.Close()
+	sender := &inbox{sending: true, peers: peers, target: server.URL + service.SatelliteSyncPath,
+		client: server.Client(), cache: newDeltaCache(16 << 20), slots: make(chan struct{}, 12),
+		large: make(chan struct{}, 2), codec: make(chan struct{}, 1)}
+	// Negotiate with an ordinary signed receipt. Small messages stay single.
+	w := httptest.NewRecorder()
+	sender.ServeHTTP(w, testInboxRequest(testQueueGzip(t), strings.Repeat("aa", 24), time.Now().Unix()))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Zero(t, parts.Load())
+	first, err := q.next(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	require.NoError(t, q.complete(t.Context(), first.ID))
+
+	var plain bytes.Buffer
+	plain.WriteString(`{"version":1,"mode":"traces","events":[{"kind":"trace","body":"`)
+	enc := base64.NewEncoder(base64.StdEncoding, &plain)
+	_, err = io.CopyN(enc, sha3.NewSHAKE128(), 10<<20)
+	require.NoError(t, err)
+	require.NoError(t, enc.Close())
+	plain.WriteString(`"}]}`)
+	raw, err := service.EncodeSatelliteSyncBody(plain.Bytes())
+	require.NoError(t, err)
+	r := testInboxRequest(raw, strings.Repeat("bb", 24), time.Now().Unix())
+	w = httptest.NewRecorder()
+	sender.ServeHTTP(w, r)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Zero(t, tooBig.Load())
+	assert.Greater(t, parts.Load(), int32(1))
+	assert.EqualValues(t, 2, receipts.Load())
+	assert.Equal(t, service.SatelliteSyncSignature(testInboxSecret, "trace-receipt", "node",
+		r.Header.Get("X-Satellite-Time"), r.Header.Get("X-Satellite-Nonce"), w.Body.Bytes()), w.Header().Get("X-Satellite-Signature"))
+	var ack traceReceipt
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &ack))
+	assert.Equal(t, fmt.Sprintf("%x", sha256.Sum256(raw)), ack.Stored)
+	files, _, _, err := q.backlog()
+	require.NoError(t, err)
+	require.Equal(t, 1, files)
+	batch, err := q.next(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, batch)
+	assert.True(t, bytes.Equal(batch.Raw, raw))
+}
+
+func TestTraceIncompleteDeltaNeverCommits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q, err := newDiskQueue(t.TempDir(), 32<<20, 4)
+		require.NoError(t, err)
+		defer q.Close()
+		receiver := &inbox{q: q, peers: map[string]string{"node": testInboxSecret}, slots: make(chan struct{}, 6),
+			cache: newDeltaCache(1 << 20), parts: &deltaAssemblies{}, large: make(chan struct{}, 1)}
+		data := make([]byte, 2<<20)
+		send := func(nonce, position string, tamper bool, want int) {
+			t.Helper()
+			r := testInboxRequest(data, strings.Repeat(nonce, 24), time.Now().Unix())
+			h := r.Header
+			h.Set("Content-Type", "application/octet-stream")
+			h.Del("Content-Encoding")
+			h.Set("X-Satellite-Inbox", "2")
+			h.Set("X-Satellite-Delta-Signature", strings.Repeat(nonce, 32))
+			h.Set("X-Satellite-Delta-Part", position)
+			h.Set("X-Satellite-Part-Signature", deltaPartSignature(testInboxSecret, h, data))
+			if tamper {
+				h.Set("X-Satellite-Delta-Part", "1/8388608")
+			}
+			w := httptest.NewRecorder()
+			receiver.ServeHTTP(w, r)
+			require.Equal(t, want, w.Code)
+			assert.Empty(t, w.Header().Get("X-Satellite-Signature"))
+			assert.Empty(t, w.Body.Bytes())
+		}
+		send("11", "0/8388608", true, http.StatusUnauthorized)
+		send("11", "4/8388608", false, http.StatusBadRequest)
+		send("11", "0/33554433", false, http.StatusBadRequest)
+		send("22", "3/8388608", false, http.StatusAccepted)
+		send("22", "3/8388608", false, http.StatusConflict)
+		send("33", "0/8388608", false, http.StatusAccepted)
+		send("44", "0/8388608", false, http.StatusServiceUnavailable)
+		// The two abandoned transfers cannot hold the receiver indefinitely.
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		send("44", "3/8388608", false, http.StatusAccepted)
+		send("44", "0/8388608", false, http.StatusAccepted)
+		send("44", "2/8388608", false, http.StatusAccepted)
+		// Individually signed parts are insufficient without the full signature.
+		send("44", "1/8388608", false, http.StatusUnauthorized)
+		files, size, _, err := q.backlog()
+		require.NoError(t, err)
+		assert.Zero(t, files)
+		assert.Zero(t, size)
+	})
+}
+
+func TestTracePartsNeedExactlyOneFinalResponse(t *testing.T) {
+	body := make([]byte, 8<<20)
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"all pieces accepted without a receipt", http.StatusAccepted},
+		{"receiver rolled back", http.StatusUnsupportedMediaType},
+		{"multiple peers claim completion", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &inbox{slots: make(chan struct{}, 6), client: &http.Client{Transport: importTransport(func(req *http.Request) (*http.Response, error) {
+				defer req.Body.Close()
+				w := httptest.NewRecorder()
+				w.WriteHeader(tc.status)
+				return w.Result(), nil
+			})}}
+			r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1"+service.SatelliteSyncPath, bytes.NewReader(body))
+			require.NoError(t, err)
+			resp, err := sender.sendDeltaParts(r, testInboxSecret, body)
+			require.Error(t, err)
+			assert.Nil(t, resp)
+		})
+	}
 }
 
 func TestTraceConcurrentLargeRequestsShareOnlyReceiptedChunks(t *testing.T) {

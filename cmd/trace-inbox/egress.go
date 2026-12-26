@@ -203,7 +203,22 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 			req.Header.Set("Content-Encoding", "gzip")
 		}
 		sent += len(body)
-		resp, err := s.client.Do(req)
+		var resp *http.Response
+		split := encoded != nil && format == deltaMagicV2 && len(body) >= deltaSplitMin && len(body) <= deltaSplitMax &&
+			time.Now().Unix() < s.partsUntil.Load()
+		var splitStart time.Time
+		if split {
+			splitStart = time.Now()
+			resp, err = s.sendDeltaParts(req, secret, body)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				// A rollback or an interrupted upload cannot enable the
+				// extension. Wait for another signed capability.
+				s.partsUntil.Store(0)
+				log.Printf("trace parts deferred wire_bytes=%d", len(body))
+			}
+		} else {
+			resp, err = s.client.Do(req)
+		}
 		if err != nil {
 			log.Printf("trace upload interrupted wire_bytes=%d", sent)
 			w.WriteHeader(http.StatusBadGateway)
@@ -243,8 +258,14 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
+		until := time.Now().Add(5 * time.Minute).Unix()
+		if ack.DeltaFormat == deltaMagicV2 && ack.DeltaParts {
+			s.partsUntil.Store(until)
+		} else {
+			s.partsUntil.Store(0)
+		}
 		if ack.DeltaFormat == deltaMagicV2 {
-			s.deltaV2Until.Store(time.Now().Add(5 * time.Minute).Unix())
+			s.deltaV2Until.Store(until)
 		} else {
 			s.deltaV2Until.Store(0)
 			ack.HistoryMiB = 0
@@ -263,6 +284,9 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Satellite-Signature", sig)
 		_, _ = w.Write(receipt)
+		if split {
+			log.Printf("trace parts confirmed wire_bytes=%d elapsed_ms=%d", len(body), time.Since(splitStart).Milliseconds())
+		}
 		if encoded != nil && originalWireBytes > sent {
 			log.Printf("trace delta reuse old_wire_bytes=%d new_wire_bytes=%d wait_ms=%d", originalWireBytes, sent, receiptWait.Milliseconds())
 		}

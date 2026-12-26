@@ -41,6 +41,8 @@ type inbox struct {
 	codec        chan struct{}
 	deltaRetryAt atomic.Int64
 	deltaV2Until atomic.Int64
+	partsUntil   atomic.Int64
+	parts        *deltaAssemblies
 	uploadMu     sync.Mutex
 	uploads      map[*pendingDelta]struct{}
 	waiters      int
@@ -53,6 +55,7 @@ type traceReceipt struct {
 	Stored      string `json:"stored_sha256"`
 	DeltaFormat string `json:"trace_delta_format,omitempty"`
 	HistoryMiB  int    `json:"trace_history_mib,omitempty"`
+	DeltaParts  bool   `json:"trace_delta_parts,omitempty"`
 }
 
 func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -77,6 +80,11 @@ func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	secret, authorized := service.SatelliteAdmissionKey(secret, purpose, service.SatelliteSyncPath, node, stamp, nonce, r.Header.Get("X-Satellite-Authorization"))
 	if !authorized {
 		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	part := r.Header.Get(deltaPartHeader) != "" || r.Header.Get(deltaPartProof) != ""
+	if part && (mode != "2" || s.parts == nil || s.sending) {
+		w.WriteHeader(http.StatusUnsupportedMediaType)
 		return
 	}
 	if mode == "2" {
@@ -111,7 +119,23 @@ func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// the receiver's 8 MiB limit to the entire WAN round trip.
 		smallLimit = service.TraceEgressSmallGzipLimit
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, int64(smallLimit)+1))
+	readLimit := smallLimit
+	if part {
+		readLimit = deltaPartSize
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, int64(readLimit)+1))
+	if part {
+		if err != nil || len(raw) > deltaPartSize {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		var status int
+		raw, status = s.parts.accept(secret, r.Header, raw)
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			return
+		}
+	}
 	if err == nil && len(raw) > smallLimit {
 		if s.sending {
 			select {
@@ -132,9 +156,11 @@ func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		defer func() { <-s.large }()
-		buf := bytes.NewBuffer(raw)
-		_, err = buf.ReadFrom(r.Body)
-		raw = buf.Bytes()
+		if !part {
+			buf := bytes.NewBuffer(raw)
+			_, err = buf.ReadFrom(r.Body)
+			raw = buf.Bytes()
+		}
 	}
 	if err != nil {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -230,6 +256,7 @@ func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.cache != nil {
 		ack.DeltaFormat = deltaMagicV2
 		ack.HistoryMiB = s.historyMiB
+		ack.DeltaParts = s.parts != nil
 	}
 	receipt, err := common.Marshal(ack)
 	if err != nil {
@@ -423,6 +450,9 @@ func main() {
 		} else {
 			s.cache = newDeltaCache(max(defaultReceiverMiB, s.historyMiB) << 20)
 			s.cache.maxEntries = max(deltaCacheEntries, s.historyMiB*128)
+			if os.Getenv("TRACE_DELTA_PARTS") == "true" {
+				s.parts = &deltaAssemblies{}
+			}
 		}
 	}
 	listen, err := strconv.ParseUint(os.Getenv("TRACE_RECEIVE_PORT"), 10, 16)
