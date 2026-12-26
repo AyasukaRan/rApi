@@ -632,6 +632,31 @@ func TestRoutingActualShareUsesConfirmedCostInEachWindow(t *testing.T) {
 	assert.Equal(t, [][3]float64{{3600000, 10799999, 90}}, coarse["b"])
 }
 
+func TestSharedBalanceSameSecondDelivery(t *testing.T) {
+	// In a shared wallet the second key responds first. Identical response
+	// seconds must not turn a small debit into an apparent top-up.
+	keys := []model.ChannelKeyBalance{
+		{Index: 0, HistoryIdentity: "a", RawBalance: "999.50", RawCurrency: "CNY", ObservedAt: 1000, ObservedNanos: 210000000},
+		{Index: 1, HistoryIdentity: "b", RawBalance: "1000.00", RawCurrency: "CNY", ObservedAt: 1000, ObservedNanos: 70000000},
+	}
+	known := map[string]string{"a": "shared", "b": "shared"}
+	samples := []model.ChannelBalanceSample{{KeyBalances: keys}}
+	alignSharedBalances(samples, known)
+	for _, key := range samples[0].KeyBalances {
+		assert.Empty(t, key.Error)
+		assert.Equal(t, "999.50", key.RawBalance)
+	}
+	assert.Equal(t, "1000.00", keys[1].RawBalance, "stored evidence is unchanged")
+	// Legacy observations have no subsecond component and retain index
+	// order. A possible recharge still breaks continuity.
+	keys[0].ObservedNanos, keys[1].ObservedNanos = 0, 0
+	samples[0].KeyBalances = keys
+	alignSharedBalances(samples, known)
+	for _, key := range samples[0].KeyBalances {
+		assert.Equal(t, "shared_balance_uncertain", key.Error)
+	}
+}
+
 func TestRollingAccountShareLimits(t *testing.T) {
 	accounts := []model.ChannelDailyAccountUsage{
 		{KeyIdentities: []string{"disabled", "a", "b"}},

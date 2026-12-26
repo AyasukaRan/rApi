@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1515,11 +1516,29 @@ func TestChannelDailyBalanceBoundaryDatabaseMatrix(t *testing.T) {
 			originalTransport, originalRate := client.Transport, operation_setting.USDExchangeRate
 			t.Cleanup(func() { client.Transport, operation_setting.USDExchangeRate = originalTransport, originalRate })
 			operation_setting.USDExchangeRate = 7
+			var mu sync.Mutex
 			queries := map[string]int{}
+			arrived := make(chan struct{})
+			var failUSD atomic.Bool
 			client.Transport = emailHTTPTransport(func(request *http.Request) (*http.Response, error) {
 				assert.Equal(t, "https://api.deepseek.com/user/balance", request.URL.String())
 				key := strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer ")
+				mu.Lock()
 				queries[key]++
+				if len(queries) == 3 && queries[key] == 1 {
+					close(arrived)
+				}
+				mu.Unlock()
+				// A provider may settle another debit between two requests. Every
+				// credential in this round must start before any response is ready.
+				select {
+				case <-arrived:
+				case <-request.Context().Done():
+					return nil, request.Context().Err()
+				}
+				if key == "fixture-usd" && failUSD.Load() {
+					return nil, context.DeadlineExceeded
+				}
 				response := `{"balance_infos":[{"currency":"CNY","total_balance":"90.01234567890123456789"}]}`
 				if key == "fixture-usd" {
 					response = `{"balance_infos":[{"currency":"USD","total_balance":"12.34567890123456789"}]}`
@@ -1527,7 +1546,9 @@ func TestChannelDailyBalanceBoundaryDatabaseMatrix(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(response))}, nil
 			})
 			before := common.GetTimestamp()
-			result, err := updateChannelBalance(channel)
+			probes, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stop()
+			result, err := updateChannelBalanceWithContext(probes, channel)
 			require.NoError(t, err)
 			require.Len(t, result.KeyBalances, 3)
 			assert.Equal(t, map[string]int{"fixture-cny": 1, "fixture-usd": 1, "fixture-cny-shared": 1}, queries, "equal balances must not deduplicate different credentials")
@@ -1627,6 +1648,22 @@ func TestChannelDailyBalanceBoundaryDatabaseMatrix(t *testing.T) {
 				require.NoError(t, err)
 				assert.False(t, claimed)
 			}
+			failUSD.Store(true)
+			partial, err := updateChannelBalance(channel)
+			require.NoError(t, err)
+			require.True(t, partial.Partial)
+			require.Len(t, partial.KeyBalances, 3)
+			for i, reading := range partial.KeyBalances {
+				assert.Equal(t, i, reading.Index)
+				if i == 1 {
+					assert.Nil(t, reading.Balance)
+					assert.Equal(t, "balance_query_failed", reading.Error)
+					assert.Empty(t, reading.RawBalance)
+					continue
+				}
+				assert.Equal(t, "CNY", reading.RawCurrency)
+				assert.Equal(t, "90.01234567890123456789", reading.RawBalance)
+			}
 			channel.ChannelInfo.DailyBalanceWeighting.Enabled = false
 			require.NoError(t, database.Model(channel).Update("channel_info", channel.ChannelInfo).Error)
 			due, err = rolling.ShouldSchedule(at, nil)
@@ -1642,7 +1679,7 @@ func TestChannelDailyBalanceBoundaryDatabaseMatrix(t *testing.T) {
 			assert.False(t, due)
 			_, err = snapshotChannelDailyBalances(context.Background(), boundaryAt, nil)
 			require.Error(t, err)
-			assert.Equal(t, map[string]int{"fixture-cny": 2, "fixture-usd": 2, "fixture-cny-shared": 2}, queries)
+			assert.Equal(t, map[string]int{"fixture-cny": 3, "fixture-usd": 3, "fixture-cny-shared": 3}, queries)
 		})
 	}
 }

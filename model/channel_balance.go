@@ -24,7 +24,10 @@ type ChannelKeyBalance struct {
 	RawBalance      string   `json:"raw_balance,omitempty"`
 	RawCurrency     string   `json:"raw_currency,omitempty"`
 	ObservedAt      int64    `json:"observed_at,omitempty"`
-	BoundaryAt      int64    `json:"boundary_at,omitempty"`
+	// Fraction of ObservedAt. Parallel provider responses frequently arrive
+	// within one second, in a different order from the configured keys.
+	ObservedNanos int   `json:"observed_nanos,omitempty"`
+	BoundaryAt    int64 `json:"boundary_at,omitempty"`
 	// Snapshot the effective weight at this check. A missing weight predates
 	// history recording, whereas zero explicitly marks a disabled Key.
 	TargetWeight     *int     `json:"target_weight,omitempty"`

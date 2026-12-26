@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -58,16 +59,17 @@ type OpenAICreditGrants struct {
 const maxAdvancedCustomBalanceResponseBytes = 256 << 10
 
 type channelBalanceResult struct {
-	Detail      *model.ChannelBalanceDetail
-	Balance     float64
-	RawBalance  string
-	RawCurrency string
-	ObservedAt  int64
-	RawResponse string
-	KeyBalances []model.ChannelKeyBalance
-	Partial     bool
-	Monitor     *model.ChannelBalanceMonitor
-	sample      *model.ChannelBalanceSample
+	Detail        *model.ChannelBalanceDetail
+	Balance       float64
+	RawBalance    string
+	RawCurrency   string
+	ObservedAt    int64
+	ObservedNanos int
+	RawResponse   string
+	KeyBalances   []model.ChannelKeyBalance
+	Partial       bool
+	Monitor       *model.ChannelBalanceMonitor
+	sample        *model.ChannelBalanceSample
 }
 
 type OpenAIUsageResponse struct {
@@ -352,7 +354,7 @@ func updateChannelDeepSeekBalance(ctx context.Context, channel *model.Channel) (
 func queryChannelDeepSeekBalance(ctx context.Context, channel *model.Channel) (channelBalanceResult, error) {
 	url := "https://api.deepseek.com/user/balance"
 	body, err := GetResponseBody(ctx, "GET", url, channel, GetAuthHeader(channel.Key))
-	observedAt := common.GetTimestamp()
+	observedAt := time.Now()
 	if err != nil {
 		return channelBalanceResult{}, err
 	}
@@ -365,7 +367,7 @@ func queryChannelDeepSeekBalance(ctx context.Context, channel *model.Channel) (c
 	if err != nil {
 		return channelBalanceResult{}, err
 	}
-	result.ObservedAt = observedAt
+	result.ObservedAt, result.ObservedNanos = observedAt.Unix(), observedAt.Nanosecond()
 	return result, nil
 }
 
@@ -643,6 +645,25 @@ func queryChannelBalanceKeys(ctx context.Context, channel *model.Channel, schedu
 	return queryChannelBalanceKeysAtBoundary(ctx, channel, scheduled, sweep, 0)
 }
 
+func balanceObservation(index int, boundaryAt int64, value channelBalanceResult, numeric bool, err error) model.ChannelKeyBalance {
+	entry := model.ChannelKeyBalance{Index: index, BoundaryAt: boundaryAt}
+	switch {
+	case err != nil:
+		// Never expose an upstream error that could contain credentials.
+		entry.Error = "balance_query_failed"
+	case !numeric || value.RawResponse != "":
+		entry.Error = "non_numeric_balance"
+	case math.IsNaN(value.Balance) || math.IsInf(value.Balance, 0):
+		entry.Error = "invalid_balance"
+	default:
+		balance := value.Balance
+		entry.Balance = &balance
+		entry.RawBalance, entry.RawCurrency, entry.ObservedAt = value.RawBalance, value.RawCurrency, value.ObservedAt
+		entry.ObservedNanos = value.ObservedNanos
+	}
+	return entry
+}
+
 func queryChannelBalanceKeysAtBoundary(ctx context.Context, channel *model.Channel, scheduled, sweep bool, boundaryAt int64) (channelBalanceResult, error) {
 	if boundaryAt != 0 && (common.IsSatellite() || boundaryAt <= 0 || model.DailyQuotaDay(boundaryAt) != boundaryAt || !dailyChannelBalanceEligible(channel)) {
 		return channelBalanceResult{}, errors.New("invalid daily balance boundary")
@@ -662,20 +683,37 @@ func queryChannelBalanceKeysAtBoundary(ctx context.Context, channel *model.Chann
 	if channel.ChannelInfo.IsMultiKey {
 		keys = channel.GetKeys()
 	}
-	result := channelBalanceResult{KeyBalances: make([]model.ChannelKeyBalance, 0, len(keys))}
-	succeeded := 0
+	result := channelBalanceResult{KeyBalances: make([]model.ChannelKeyBalance, len(keys))}
+	// Shared DeepSeek wallets can change between reads. Overlap only network
+	// calls, keeping the switch checks serial and the final snapshot ordered.
+	var probes sync.WaitGroup
+	parallel := false
+	if channel.Type == constant.ChannelTypeDeepSeek && len(keys) > 1 {
+		queryType, _ := resolveBalanceQuery(channel)
+		parallel = queryType == constant.ChannelTypeDeepSeek
+	}
+	if parallel {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer probes.Wait()
+		defer cancel()
+	}
 	pluginSucceeded := 0
 	var firstPluginError string
 	var currency string
 	mixedCurrencies := false
 	for index, key := range keys {
+		const deepSeekBalanceBatch = 16
+		if parallel && index > 0 && index%deepSeekBalanceBatch == 0 {
+			probes.Wait()
+		}
 		if err := ctx.Err(); err != nil {
 			return channelBalanceResult{}, err
 		}
 		// Missing the boundary never turns an old balance into a midnight reading.
 		now := common.GetTimestamp()
 		if boundaryAt != 0 && (now < boundaryAt || now-boundaryAt > channelDailyBalanceMaxSkewSeconds) {
-			result.KeyBalances = append(result.KeyBalances, model.ChannelKeyBalance{Index: index, BoundaryAt: boundaryAt, Error: "balance_boundary_missed"})
+			result.KeyBalances[index] = model.ChannelKeyBalance{Index: index, BoundaryAt: boundaryAt, Error: "balance_boundary_missed"}
 			continue
 		}
 		// A batch may hold an older snapshot, and an operator can stop checks
@@ -690,12 +728,23 @@ func queryChannelBalanceKeysAtBoundary(ctx context.Context, channel *model.Chann
 		if boundaryAt != 0 && !dailyChannelBalanceEligible(current) {
 			return channelBalanceResult{}, errors.New("daily balance snapshots disabled")
 		}
+		if parallel {
+			probe := *channel
+			probe.Key, probe.Keys, probe.ChannelInfo.IsMultiKey = key, nil, false
+			probes.Go(func() {
+				keyCtx, cancel := context.WithTimeout(ctx, balanceQueryTimeout)
+				defer cancel()
+				value, err := queryChannelDeepSeekBalance(keyCtx, &probe)
+				result.KeyBalances[index] = balanceObservation(index, boundaryAt, value, true, err)
+			})
+			continue
+		}
 		if plugin != nil && sweep {
 			if current.Status != common.ChannelStatusEnabled {
 				return channelBalanceResult{}, errNoEnabledPluginBalanceKeys
 			}
 			if status, ok := current.ChannelInfo.MultiKeyStatusList[index]; channel.ChannelInfo.IsMultiKey && ok && status != common.ChannelStatusEnabled {
-				result.KeyBalances = append(result.KeyBalances, model.ChannelKeyBalance{Index: index, Error: "balance_key_disabled"})
+				result.KeyBalances[index] = model.ChannelKeyBalance{Index: index, Error: "balance_key_disabled"}
 				continue
 			}
 		}
@@ -737,22 +786,14 @@ func queryChannelBalanceKeysAtBoundary(ctx context.Context, channel *model.Chann
 		if keyResult.RawResponse != "" && !channel.ChannelInfo.IsMultiKey {
 			result.RawResponse = keyResult.RawResponse
 		}
-		entry := model.ChannelKeyBalance{Index: index, BoundaryAt: boundaryAt}
-		if err != nil {
-			// Provider errors may echo authorization headers, query credentials,
-			// or proxy URLs. Monitoring stores and exposes only stable codes.
-			entry.Error = "balance_query_failed"
-		} else if !numeric || keyResult.RawResponse != "" {
-			entry.Error = "non_numeric_balance"
-		} else if math.IsNaN(keyResult.Balance) || math.IsInf(keyResult.Balance, 0) {
-			entry.Error = "invalid_balance"
-		} else {
-			balance := keyResult.Balance
-			entry.Balance = &balance
-			entry.RawBalance, entry.RawCurrency, entry.ObservedAt = keyResult.RawBalance, keyResult.RawCurrency, keyResult.ObservedAt
+		result.KeyBalances[index] = balanceObservation(index, boundaryAt, keyResult, numeric, err)
+	}
+	probes.Wait()
+	succeeded := 0
+	for _, entry := range result.KeyBalances {
+		if entry.Balance != nil {
 			succeeded++
 		}
-		result.KeyBalances = append(result.KeyBalances, entry)
 	}
 	if plugin != nil && sweep && len(reports) == 0 {
 		return channelBalanceResult{}, errNoEnabledPluginBalanceKeys

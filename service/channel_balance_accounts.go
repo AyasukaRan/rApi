@@ -74,7 +74,11 @@ func alignSharedBalances(samples []model.ChannelBalanceSample, known map[string]
 		for group, indices := range groups {
 			keys := sample.KeyBalances
 			slices.SortFunc(indices, func(a, b int) int {
-				return cmp.Or(cmp.Compare(keys[a].ObservedAt, keys[b].ObservedAt), cmp.Compare(keys[a].Index, keys[b].Index))
+				return cmp.Or(
+					cmp.Compare(keys[a].ObservedAt, keys[b].ObservedAt),
+					cmp.Compare(keys[a].ObservedNanos, keys[b].ObservedNanos),
+					cmp.Compare(keys[a].Index, keys[b].Index),
+				)
 			})
 			first, last := keys[indices[0]], keys[indices[len(indices)-1]]
 			before := current[first.HistoryIdentity]
