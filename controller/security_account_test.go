@@ -1055,9 +1055,10 @@ func TestSatelliteSyncRotationWindow(t *testing.T) {
 
 func TestSatelliteSyncCompressedQueues(t *testing.T) {
 	setupSecurityEnrollmentTest(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.SatelliteSyncNonce{}, &model.SystemInstance{}))
-	require.NoError(t, model.LOG_DB.AutoMigrate(&model.RequestTrace{}, &model.SatelliteLogReceipt{}))
 	t.Setenv("SATELLITE_ROLE", "primary")
+	require.NoError(t, model.DB.AutoMigrate(&model.SatelliteSyncNonce{}, &model.SystemInstance{}))
+	require.NoError(t, model.LOG_DB.AutoMigrate(&model.RequestTrace{}))
+	require.NoError(t, model.MigrateSatelliteLogSync())
 	secret := strings.Repeat("test-secret-", 4)
 	peers, err := common.Marshal(map[string]string{"test-us2": secret})
 	require.NoError(t, err)

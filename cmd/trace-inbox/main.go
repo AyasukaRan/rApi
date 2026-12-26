@@ -109,7 +109,7 @@ func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.sending {
 		// The original gzip can be much larger than its delta. Don't tie
 		// the receiver's 8 MiB limit to the entire WAN round trip.
-		smallLimit = 16 << 20
+		smallLimit = service.TraceEgressSmallGzipLimit
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, int64(smallLimit)+1))
 	if err == nil && len(raw) > smallLimit {
@@ -406,7 +406,7 @@ func main() {
 			log.Fatal("trace deltas require a dedicated peer")
 		}
 		s.codec = make(chan struct{}, 2)
-		s.large = make(chan struct{}, 2)
+		s.large = make(chan struct{}, service.TraceEgressLargeSlots)
 		if value := os.Getenv("TRACE_HISTORY_MIB"); value != "" {
 			n, err := strconv.Atoi(value)
 			if err != nil || n < defaultReceiverMiB || n > maxHistoryMiB || strconv.IntSize != 64 {

@@ -31,6 +31,14 @@ const SatelliteSyncPath = "/internal/satellite/sync"
 const SatelliteDailyQuotaPath = "/internal/satellite/daily-quota"
 const SatelliteSyncBodyLimit int64 = 80 << 20
 
+// Shared with the local trace egress. These limits never change the wire
+// format or the remote receiver's independent admission checks.
+const (
+	TraceEgressLargeSlots      = 2
+	TraceEgressSmallGzipLimit  = 16 << 20
+	TraceEgressSmallPlainLimit = 24 << 20
+)
+
 type SatelliteSyncRequest struct {
 	Version                     int                              `json:"version"`
 	Mode                        string                           `json:"mode,omitempty"`
@@ -248,7 +256,7 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 				return 0, err
 			}
 			recordSatelliteSyncProgress(mode, true, batch.started, 0, nil)
-			return batch.confirm(ctx, batch.send(ctx))
+			return batch.confirm(ctx, batch.send(ctx, nil))
 		}
 		if traceFIFO {
 			request.Events, err = model.PendingSatelliteTraceEventsFIFO(ctx, 128, 2<<20)
@@ -506,6 +514,7 @@ type traceUpload struct {
 	selection                      *model.SatelliteTraceReservation
 	reserved                       int
 	catchUp                        bool
+	large                          bool
 	selectTime, packTime, sendTime time.Duration
 }
 
@@ -555,15 +564,51 @@ func (p *SatelliteSyncProgress) traceFlightWindow(now int64, limit int) int {
 	return 6
 }
 
+func traceCatchUpHasHeadroom(now time.Time, load common.SystemStatus) bool {
+	age := now.Sub(load.SampledAt)
+	return age >= 0 && age < 30*time.Second && load.CPUUsage < 80 && load.MemoryUsage < 75 &&
+		!load.CPUOverloaded && !load.MemoryOverloaded
+}
+
+// The dispatcher owns the window. An encoding reservation counts at its
+// expanded size. Only a completed gzip waiting for a receipt can use the
+// additional allowance. Larger uploads keep counting toward the flight cap.
+type traceUploadWindow struct {
+	bytes  int
+	excess int
+}
+
+func (w *traceUploadWindow) packed(size int) {
+	w.bytes += size
+	w.excess += max(0, size-model.SatelliteTraceBatchBytes)
+}
+
+func (w *traceUploadWindow) finished(size int) {
+	w.bytes -= size
+	w.excess -= max(0, size-model.SatelliteTraceBatchBytes)
+}
+
+func (w traceUploadWindow) canPrepare(now time.Time, flights int, overlapping bool, load common.SystemStatus) bool {
+	budget := 32 << 20
+	if flights > 6 {
+		budget = 48 << 20
+	}
+	if flights == 12 && w.excess > 0 && traceCatchUpHasHeadroom(now, load) {
+		budget += min(w.excess, 32<<20)
+	}
+	if overlapping {
+		budget += 16 << 20
+	}
+	return w.bytes < budget
+}
+
 // The dedicated importer accepts eight starts per second. Leave headroom
 // for jitter and retries, and keep the existing rate without fresh telemetry.
 func (b traceUpload) startInterval(flights int, load common.SystemStatus) time.Duration {
 	if !b.catchUp || b.reserved > 16<<20 {
 		return 250 * time.Millisecond
 	}
-	age := b.started.Sub(load.SampledAt)
-	if flights == 12 && age >= 0 && age < 30*time.Second &&
-		load.CPUUsage < 80 && load.MemoryUsage < 75 && !load.CPUOverloaded && !load.MemoryOverloaded {
+	if flights == 12 && traceCatchUpHasHeadroom(b.started, load) {
 		return 143 * time.Millisecond
 	}
 	return 167 * time.Millisecond
@@ -604,6 +649,7 @@ func (b *traceUpload) compress(ctx context.Context) error {
 		return err
 	}
 	b.compressed, err = EncodeSatelliteTraceBody(body)
+	b.large = len(body) > TraceEgressSmallPlainLimit || len(b.compressed) > TraceEgressSmallGzipLimit
 	return err
 }
 
@@ -615,7 +661,17 @@ func prepareTraceUpload(ctx context.Context, fifo bool, inFlight []int64) (trace
 	return b, err
 }
 
-func (b traceUpload) send(ctx context.Context) error {
+func (b traceUpload) send(ctx context.Context, largeSlots chan struct{}) error {
+	// Wait before issuing the signed request. A third large batch must not
+	// trip the local egress's 503 and slow down unrelated small batches.
+	if b.large && largeSlots != nil {
+		select {
+		case largeSlots <- struct{}{}:
+			defer func() { <-largeSlots }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	response, err := postSatelliteBatch(ctx, SatelliteSyncModeTraces, nil, b.compressed, true)
 	if err != nil {
 		return err
@@ -665,6 +721,7 @@ func (b *traceUploadBackoff) record(started, finished time.Time, err error) {
 // unconfirmed IDs become eligible again, including batches already on the wire.
 func runTraceUploads(ctx context.Context) {
 	parallel := SatelliteTraceFlightLimit()
+	largeSlots := make(chan struct{}, TraceEgressLargeSlots)
 	const mode = SatelliteSyncModeTraces
 	// More batches may wait for a distant receipt without adding compressor
 	// workers or increasing the SQL parameter limit.
@@ -679,7 +736,8 @@ func runTraceUploads(ctx context.Context) {
 	if satelliteHeartbeatFollowsUploader() {
 		workers.Go(func() { runSatelliteSyncWorker(ctx, SatelliteSyncModeHeartbeat) })
 	}
-	pending, packing, bytesInFlight, turn := 0, 0, 0, 0
+	pending, packing, turn := 0, 0, 0
+	var memory traceUploadWindow
 	encoders := 1
 	var backoff traceUploadBackoff
 	var next time.Time
@@ -689,16 +747,11 @@ func runTraceUploads(ctx context.Context) {
 	for ctx.Err() == nil {
 		var ready <-chan time.Time
 		satelliteProgressMu.Lock()
-		flights := satelliteProgress.traceFlightWindow(time.Now().Unix(), parallel)
+		now := time.Now()
+		flights := satelliteProgress.traceFlightWindow(now.Unix(), parallel)
 		satelliteProgressMu.Unlock()
-		windowBytes := 32 << 20
-		if flights > 6 {
-			windowBytes = 48 << 20
-		}
-		if encoders > 1 && packing > 0 {
-			windowBytes += 16 << 20
-		}
-		if pending < flights && packing < encoders && bytesInFlight < windowBytes && len(reserved) <= model.SatelliteTraceReservedIDLimit {
+		if pending < flights && packing < encoders && len(reserved) <= model.SatelliteTraceReservedIDLimit &&
+			memory.canPrepare(now, flights, encoders > 1 && packing > 0, common.GetSystemStatus()) {
 			ready = time.After(max(time.Until(next), time.Until(backoff.until)))
 		}
 		select {
@@ -706,20 +759,21 @@ func runTraceUploads(ctx context.Context) {
 			return
 		case batch := <-prepared:
 			packing--
-			bytesInFlight += len(batch.compressed) - batch.reserved
+			memory.bytes -= batch.reserved
+			memory.packed(len(batch.compressed))
 			if batch.err != nil {
 				results <- batch
 				continue
 			}
 			workers.Go(func() {
 				sent := time.Now()
-				batch.err = batch.send(ctx)
+				batch.err = batch.send(ctx, largeSlots)
 				batch.sendTime = time.Since(sent)
 				results <- batch
 			})
 		case batch := <-results:
 			pending--
-			bytesInFlight -= len(batch.compressed)
+			memory.finished(len(batch.compressed))
 			ackStart := time.Now()
 			ackCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			count, err := batch.confirm(ackCtx, batch.err)
@@ -775,7 +829,7 @@ func runTraceUploads(ctx context.Context) {
 			}
 			pending++
 			packing++
-			bytesInFlight += batch.reserved
+			memory.bytes += batch.reserved
 			turn = (turn + 1) % 8
 			encoders = 1
 			next = batch.started.Add(batch.startInterval(flights, common.GetSystemStatus()))

@@ -123,7 +123,7 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 		// Large gzip bodies already hold a transfer slot. Include highly
 		// compressed batches in the same limit without tying either encoder
 		// to a WAN round trip or waiting for a slot with plaintext in memory.
-		if len(plain) > 24<<20 && !hasLargeSlot {
+		if len(plain) > service.TraceEgressSmallPlainLimit && !hasLargeSlot {
 			select {
 			case s.large <- struct{}{}:
 				hasLargeSlot = true

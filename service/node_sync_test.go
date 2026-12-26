@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -1872,6 +1873,52 @@ func TestSatelliteTraceConcurrentFailuresShareOneRetry(t *testing.T) {
 	assert.Equal(t, recovered.Add(2*time.Second), backoff.until)
 }
 
+func TestSatelliteLargeTraceWaitDoesNotAcknowledgeOrStallSmallTraces(t *testing.T) {
+	secret := strings.Repeat("s", 32)
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	t.Setenv("SATELLITE_NODE_ID", "test-us2")
+	t.Setenv("SATELLITE_SYNC_SECRET", secret)
+	t.Setenv("SATELLITE_TRACE_INBOX_ENABLED", "true")
+	t.Setenv("SATELLITE_SYNC_URL", "https://primary.invalid")
+	var accepted atomic.Int32
+	inbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wire, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		accepted.Add(1)
+		receipt, err := common.Marshal(map[string]any{"version": 1, "stored_sha256": fmt.Sprintf("%x", common.Sha256Raw(wire))})
+		assert.NoError(t, err)
+		w.Header().Set("X-Satellite-Signature", SatelliteSyncSignature(secret, "trace-receipt", "test-us2",
+			r.Header.Get("X-Satellite-Time"), r.Header.Get("X-Satellite-Nonce"), receipt))
+		_, _ = w.Write(receipt)
+	}))
+	t.Cleanup(inbox.Close)
+	t.Setenv("SATELLITE_TRACE_SYNC_URL", inbox.URL)
+	small, err := EncodeSatelliteTraceBody([]byte(`{"mode":"traces","version":1}`))
+	require.NoError(t, err)
+	full := make(chan struct{}, 1)
+	full <- struct{}{}
+	ordinary := traceUpload{compressed: small}
+	// An ordinary signed receipt succeeds even with no large slot available.
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, ordinary.send(ctx, full))
+	assert.Equal(t, int32(1), accepted.Load())
+	synctest.Test(t, func(t *testing.T) {
+		slots := make(chan struct{}, 1)
+		slots <- struct{}{}
+		work, stop := context.WithCancel(t.Context())
+		defer stop()
+		done := make(chan error, 1)
+		batch := traceUpload{compressed: small, large: true}
+		go func() { done <- batch.send(work, slots) }()
+		synctest.Wait()
+		require.Empty(t, done)
+		stop()
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+	assert.Equal(t, int32(1), accepted.Load())
+}
+
 func TestSatelliteTraceCatchUpGivesWayToBilling(t *testing.T) {
 	const now = int64(1000)
 	oldest, traces, logs := now-60, int64(9000), int64(0)
@@ -1895,8 +1942,31 @@ func TestSatelliteTraceCatchUpGivesWayToBilling(t *testing.T) {
 	pressure := healthy
 	pressure.CPUUsage = 90
 	assert.Equal(t, normal, batch.startInterval(limit, pressure))
+	// Two large attachments can hold most of the byte window until their
+	// individual remote receipts arrive. Unrelated uploads still fit when
+	// the dedicated sender has spare capacity.
+	var window traceUploadWindow
+	window.packed(23 << 20)
+	window.packed(22 << 20)
+	window.packed(6 << 20)
+	assert.True(t, window.canPrepare(batch.started, limit, false, healthy))
+	assert.False(t, window.canPrepare(batch.started, limit, false, pressure))
+	assert.False(t, window.canPrepare(batch.started, limit, false, common.SystemStatus{}))
+	assert.False(t, window.canPrepare(batch.started.Add(time.Minute), limit, false, healthy))
+	window.packed(32 << 20)
+	assert.False(t, window.canPrepare(batch.started, limit, false, healthy))
+	window.finished(32 << 20)
 	logs = 65
 	assert.Equal(t, 6, p.traceFlightWindow(now, limit))
+	assert.False(t, window.canPrepare(batch.started, p.traceFlightWindow(now, limit), false, healthy))
+	window.finished(22 << 20)
+	assert.True(t, window.canPrepare(batch.started, p.traceFlightWindow(now, limit), false, healthy))
+	window.finished(23 << 20)
+	window.finished(6 << 20)
+	for range 7 {
+		window.packed(7 << 20)
+	}
+	assert.False(t, window.canPrepare(batch.started, limit, false, healthy), "regular batches alone do not qualify for a larger window")
 	assert.Equal(t, normal, batch.startInterval(p.traceFlightWindow(now, limit), healthy))
 	logs = 0
 	p.Logs.LastFailureAt = now - 1
