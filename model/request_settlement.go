@@ -152,7 +152,9 @@ func enterSatelliteAccount(ctx context.Context, userID int) (func(), error) {
 		satelliteAccountsMu.Unlock()
 	}
 	if !account.slots.TryAcquire(1) {
-		budget := 800 * time.Millisecond
+		// Row-lock stalls can exceed a second. Keep that burst outside the
+		// shared SQL pool and wake each waiter as soon as a slot frees up.
+		budget := 2300 * time.Millisecond
 		if deadline, ok := ctx.Deadline(); ok {
 			budget = min(budget, time.Until(deadline)/2)
 		}

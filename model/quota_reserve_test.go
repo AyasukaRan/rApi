@@ -957,7 +957,7 @@ func TestSatelliteAccountLedgerAdmission(t *testing.T) {
 		b, err := enterSatelliteAccount(t.Context(), 7)
 		require.NoError(t, err)
 		defer b()
-		ctx, cancel := context.WithCancel(t.Context())
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		waiters := make(chan error, 3)
 		go func() {
@@ -977,9 +977,16 @@ func TestSatelliteAccountLedgerAdmission(t *testing.T) {
 		other, err := enterSatelliteAccount(t.Context(), 8)
 		require.NoError(t, err)
 		other()
-		// A short SQL lock wait on the same user must not put the whole
-		// queue into the connection pool. Advance only the virtual clock.
-		time.Sleep(100 * time.Millisecond)
+		// An active user can hold the row for well over a second during
+		// a burst. Advance only the virtual clock. A short independent
+		// deadline must still leave time for the database transaction.
+		short, release := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer release()
+		fast, err := enterSatelliteAccount(short, 7)
+		require.NoError(t, err)
+		fast()
+		assert.NoError(t, short.Err())
+		time.Sleep(1200 * time.Millisecond)
 		synctest.Wait()
 		require.Empty(t, waiters)
 		cancel()
