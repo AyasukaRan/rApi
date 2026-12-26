@@ -5,10 +5,12 @@ import (
 	"crypto/hmac"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/service"
@@ -96,6 +98,7 @@ func (a *deltaAssemblies) accept(secret string, h http.Header, data []byte) ([]b
 // piece to arrive can return a final HTTP response, regardless of its index.
 func (s *inbox) sendDeltaParts(req *http.Request, secret string, data []byte) (*http.Response, error) {
 	var g errgroup.Group
+	var retried atomic.Bool
 	g.SetLimit(max(1, min(4, cap(s.slots)/2)))
 	replies := make([]*http.Response, (len(data)+deltaPartSize-1)/deltaPartSize)
 	for i := range replies {
@@ -109,6 +112,19 @@ func (s *inbox) sendDeltaParts(req *http.Request, secret string, data []byte) (*
 			resp, err := s.client.Do(part)
 			if err != nil {
 				return err
+			}
+			// One retry for the entire frame, without renewing the nonce or
+			// extending the deadline. Never retry a capacity or admission denial.
+			if (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout) &&
+				part.Context().Err() == nil && retried.CompareAndSwap(false, true) {
+				resp.Body.Close()
+				log.Printf("trace part retry status=%d wire_bytes=%d", resp.StatusCode, len(piece))
+				retry := part.Clone(part.Context())
+				retry.Body = io.NopCloser(bytes.NewReader(piece))
+				resp, err = s.client.Do(retry)
+				if err != nil {
+					return err
+				}
 			}
 			if resp.StatusCode == http.StatusAccepted {
 				resp.Body.Close()

@@ -891,15 +891,20 @@ func TestTraceLargeDeltaOnBoundedLinks(t *testing.T) {
 	peers := map[string]string{"node": testInboxSecret}
 	receiver := &inbox{peers: peers, q: q, slots: make(chan struct{}, 12), large: make(chan struct{}, 2),
 		codec: make(chan struct{}, 1), cache: newDeltaCache(16 << 20), parts: &deltaAssemblies{}}
-	var tooBig, parts, receipts atomic.Int32
+	var tooBig, parts, retried, receipts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ContentLength > 3<<20 {
 			tooBig.Add(1)
 			w.WriteHeader(http.StatusRequestTimeout)
 			return
 		}
-		if r.Header.Get("X-Satellite-Delta-Part") != "" {
+		if part := r.Header.Get("X-Satellite-Delta-Part"); part != "" {
 			parts.Add(1)
+			if strings.HasPrefix(part, "1/") && retried.Add(1) == 1 {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 		}
 		receiver.ServeHTTP(w, r)
 		if w.Header().Get("X-Satellite-Signature") != "" {
@@ -935,6 +940,7 @@ func TestTraceLargeDeltaOnBoundedLinks(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Zero(t, tooBig.Load())
 	assert.Greater(t, parts.Load(), int32(1))
+	assert.EqualValues(t, 2, retried.Load())
 	assert.EqualValues(t, 2, receipts.Load())
 	assert.Equal(t, service.SatelliteSyncSignature(testInboxSecret, "trace-receipt", "node",
 		r.Header.Get("X-Satellite-Time"), r.Header.Get("X-Satellite-Nonce"), w.Body.Bytes()), w.Header().Get("X-Satellite-Signature"))
@@ -1004,14 +1010,19 @@ func TestTracePartsNeedExactlyOneFinalResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status int
+		calls  int32
 	}{
-		{"all pieces accepted without a receipt", http.StatusAccepted},
-		{"receiver rolled back", http.StatusUnsupportedMediaType},
-		{"multiple peers claim completion", http.StatusOK},
+		{"all pieces accepted without a receipt", http.StatusAccepted, 4},
+		{"receiver rolled back", http.StatusUnsupportedMediaType, 4},
+		{"multiple peers claim completion", http.StatusOK, 4},
+		{"receiver busy", http.StatusServiceUnavailable, 4},
+		{"all links failed", http.StatusBadGateway, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
 			sender := &inbox{slots: make(chan struct{}, 6), client: &http.Client{Transport: importTransport(func(req *http.Request) (*http.Response, error) {
 				defer req.Body.Close()
+				calls.Add(1)
 				w := httptest.NewRecorder()
 				w.WriteHeader(tc.status)
 				return w.Result(), nil
@@ -1021,6 +1032,7 @@ func TestTracePartsNeedExactlyOneFinalResponse(t *testing.T) {
 			resp, err := sender.sendDeltaParts(r, testInboxSecret, body)
 			require.Error(t, err)
 			assert.Nil(t, resp)
+			assert.Equal(t, tc.calls, calls.Load())
 		})
 	}
 }
@@ -1061,18 +1073,33 @@ func TestTraceConcurrentLargeRequestsShareOnlyReceiptedChunks(t *testing.T) {
 	partialCold, _, err := newDeltaCache(0).encodeV2(partial)
 	require.NoError(t, err)
 	require.Greater(t, len(partialCold), 4<<20)
+	// Some upstream adapters add a sizable section to an otherwise identical
+	// request. Only the section that is still missing needs to cross the link.
+	annotated := append(bytes.Clone(next[:len(next)-2]), `","extra":"`...)
+	annotated = append(annotated, bytes.ToLower(next[36:len(next)/4])...)
+	annotated = append(annotated, `"}`...)
+	annotatedRaw, err := service.EncodeSatelliteTraceBody(annotated)
+	require.NoError(t, err)
+	annotatedCold, _, err := newDeltaCache(0).encodeV2(annotated)
+	require.NoError(t, err)
+	annotatedWarm, _, err := baseline.encodeV2(annotated)
+	require.NoError(t, err)
+	require.Greater(t, len(annotatedCold), 8<<20)
+	require.Less(t, len(annotatedWarm), len(annotatedCold)/3)
 	for _, tc := range []struct {
 		name                   string
 		status                 int
 		legacy, mixed, stalled bool
 		followAfter, wait      time.Duration
 		wantBytes, wantFiles   int
+		annotated              bool
 	}{
 		{name: "slow signed receipt", status: http.StatusOK, wait: 18 * time.Second, wantBytes: len(warm), wantFiles: 3},
 		{name: "first failed", status: http.StatusServiceUnavailable, wantBytes: len(cold), wantFiles: 1},
 		{name: "late copy of stalled upload", status: http.StatusOK, stalled: true, followAfter: 14 * time.Second, wait: 19 * time.Second, wantBytes: len(cold), wantFiles: 2},
 		{name: "legacy receiver", status: http.StatusOK, legacy: true, wantBytes: len(nextRaw), wantFiles: 2},
 		{name: "partial overlap", status: http.StatusOK, mixed: true, wantBytes: len(partialCold), wantFiles: 2},
+		{name: "attachment with extra upstream fields", status: http.StatusOK, annotated: true, wait: 12 * time.Second, wantBytes: len(annotatedWarm), wantFiles: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1115,6 +1142,8 @@ func TestTraceConcurrentLargeRequestsShareOnlyReceiptedChunks(t *testing.T) {
 				body := nextRaw
 				if tc.mixed {
 					body = partialRaw
+				} else if tc.annotated {
+					body = annotatedRaw
 				}
 				follow := testInboxRequest(body, follower, time.Now().Unix())
 				follow.Header.Set("X-Satellite-Trace-Codec", service.TraceGzipCodec)

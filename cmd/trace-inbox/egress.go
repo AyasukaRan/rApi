@@ -28,7 +28,7 @@ type pendingDelta struct {
 
 // Count newly transmitted chunks once, by byte size. Local duplicates and
 // references to older batches cannot benefit from waiting for this receipt.
-func (s *inbox) matchDeltaUpload(records []deltaRecord) *pendingDelta {
+func (s *inbox) matchDeltaUpload(records []deltaRecord, wireBytes int) *pendingDelta {
 	if len(s.uploads) == 0 || s.waiters >= 2 {
 		return nil
 	}
@@ -43,6 +43,8 @@ func (s *inbox) matchDeltaUpload(records []deltaRecord) *pendingDelta {
 	if total < largeDeltaBytes {
 		return nil
 	}
+	var best *pendingDelta
+	bestShared := 0
 	for upload := range s.uploads {
 		shared := 0
 		for _, r := range upload.records {
@@ -50,16 +52,22 @@ func (s *inbox) matchDeltaUpload(records []deltaRecord) *pendingDelta {
 				shared += missing[r.digest]
 			}
 		}
-		if shared*10 >= total*9 {
-			return upload
+		if shared > bestShared {
+			best, bestShared = upload, shared
 		}
+	}
+	// Forwarded requests often include extra fields alongside the same large
+	// attachment. Wait for the closest match only when it would avoid sending
+	// at least two thirds of the missing data. Keep the tighter small-batch rule.
+	if bestShared*10 >= total*9 || (wireBytes >= deltaSplitMin && bestShared*3 >= total*2) {
+		return best
 	}
 	return nil
 }
 
 func (s *inbox) startDeltaUpload(ctx context.Context, records []deltaRecord, wireBytes int) (*pendingDelta, bool) {
 	s.uploadMu.Lock()
-	previous := s.matchDeltaUpload(records)
+	previous := s.matchDeltaUpload(records, wireBytes)
 	if previous == nil {
 		// A second copy of a large attachment can easily catch up with the
 		// first one over a slow link. Allow 3 s per MiB on the wire.
