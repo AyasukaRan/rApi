@@ -120,6 +120,12 @@ GRANT USAGE ON SCHEMA rapi_trace_parts TO rapi_trace_retire;
 CREATE OR REPLACE FUNCTION rapi_trace_parts.maintain()
 RETURNS integer LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog,pg_temp SET lock_timeout = '40ms' SET enable_seqscan = off
+-- After the last DELETE, a zero-row estimate can make a bitmap scan of
+-- the whole composite primary key plus a sort look cheaper than reading
+-- the narrow bucket index. Keep both emptiness probes inside the worker's
+-- deadline, even when the old heap has not yet shrunk. Scope the planner
+-- settings to this function, including any high-cost fallback plans.
+SET enable_sort = off SET jit = off
 AS $func$
 DECLARE
     base bigint := (extract(epoch FROM clock_timestamp())::bigint/3600)*3600;
