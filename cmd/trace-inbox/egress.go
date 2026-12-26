@@ -237,6 +237,10 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 			s.deltaV2Until.Store(time.Now().Add(5 * time.Minute).Unix())
 		} else {
 			s.deltaV2Until.Store(0)
+			ack.HistoryMiB = 0
+		}
+		if s.historyMiB != 0 {
+			s.cache.setSenderHistory(s.historyMiB, ack.HistoryMiB)
 		}
 		if encoded != nil {
 			s.cache.acknowledge(records)

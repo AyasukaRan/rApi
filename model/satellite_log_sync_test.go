@@ -2150,6 +2150,9 @@ func TestSatelliteTracePriorityDatabaseMatrix(t *testing.T) {
 					strconv.Itoa(previews[2].Id), strconv.Itoa(files[1].Id),
 				}, []string{catchup[0].SourceID, catchup[1].SourceID, catchup[2].SourceID, catchup[3].SourceID},
 					"catch-up preserves errors first, skips in-flight events and keeps ordinary records together")
+				ordinary, err := PendingSatelliteTraceBatch(ctx, SatelliteTraceBatchBytes, false, []int64{selected[2].ID})
+				require.NoError(t, err)
+				assert.Equal(t, catchup, ordinary, "a smaller upload budget must not scatter nearby requests by random file name")
 				oldest, err := PendingSatelliteTraceBatch(ctx, 16<<20, true, nil)
 				require.NoError(t, err)
 				require.Len(t, oldest, 5)

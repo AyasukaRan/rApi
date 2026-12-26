@@ -37,6 +37,7 @@ type inbox struct {
 	large        chan struct{}
 	sending      bool
 	cache        *deltaCache
+	historyMiB   int
 	codec        chan struct{}
 	deltaRetryAt atomic.Int64
 	deltaV2Until atomic.Int64
@@ -51,6 +52,7 @@ type traceReceipt struct {
 	Version     int    `json:"version"`
 	Stored      string `json:"stored_sha256"`
 	DeltaFormat string `json:"trace_delta_format,omitempty"`
+	HistoryMiB  int    `json:"trace_history_mib,omitempty"`
 }
 
 func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -227,6 +229,7 @@ func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ack := traceReceipt{Version: 1, Stored: fmt.Sprintf("%x", sha256.Sum256(raw))}
 	if s.cache != nil {
 		ack.DeltaFormat = deltaMagicV2
+		ack.HistoryMiB = s.historyMiB
 	}
 	receipt, err := common.Marshal(ack)
 	if err != nil {
@@ -404,14 +407,22 @@ func main() {
 		}
 		s.codec = make(chan struct{}, 2)
 		s.large = make(chan struct{}, 2)
+		if value := os.Getenv("TRACE_HISTORY_MIB"); value != "" {
+			n, err := strconv.Atoi(value)
+			if err != nil || n < defaultReceiverMiB || n > maxHistoryMiB || strconv.IntSize != 64 {
+				log.Fatal("invalid trace history capacity")
+			}
+			s.historyMiB = n
+		}
 		if s.sending {
 			// Only hashes are stored here. Leave headroom on the peer for
 			// uploads that were committed but whose receipts are still in flight.
-			s.cache = newDeltaCache(320 << 20)
+			s.cache = newDeltaCache(defaultSenderMiB << 20)
 			s.cache.maxEntries = 48 << 10
 			s.client = &http.Client{Transport: &http.Transport{MaxConnsPerHost: flights, MaxIdleConnsPerHost: flights}, Timeout: 47 * time.Second, CheckRedirect: s.client.CheckRedirect}
 		} else {
-			s.cache = newDeltaCache(480 << 20)
+			s.cache = newDeltaCache(max(defaultReceiverMiB, s.historyMiB) << 20)
+			s.cache.maxEntries = max(deltaCacheEntries, s.historyMiB*128)
 		}
 	}
 	listen, err := strconv.ParseUint(os.Getenv("TRACE_RECEIVE_PORT"), 10, 16)

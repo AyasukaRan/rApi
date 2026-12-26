@@ -611,6 +611,8 @@ func TestTraceDeltaRequiresOriginalDurableReceipt(t *testing.T) {
 	require.NoError(t, err)
 	peers := map[string]string{"node": testInboxSecret}
 	receiver := &inbox{q: q, peers: peers, cache: newDeltaCache(4 << 20), slots: make(chan struct{}, 2), codec: make(chan struct{}, 1)}
+	receiver.historyMiB = 1024
+	receiver.cache = newDeltaCache(receiver.historyMiB << 20)
 	type transfer struct {
 		mode string
 		size int64
@@ -622,6 +624,7 @@ func TestTraceDeltaRequiresOriginalDurableReceipt(t *testing.T) {
 	}))
 	defer server.Close()
 	sender := &inbox{sending: true, peers: peers, target: server.URL + service.SatelliteSyncPath, client: server.Client(), cache: newDeltaCache(2 << 20), slots: make(chan struct{}, 2), codec: make(chan struct{}, 1)}
+	sender.historyMiB = 768
 	var history strings.Builder
 	for i := range 512 {
 		fmt.Fprintf(&history, "record %d has digest %x. ", i, sha256.Sum256([]byte(strconv.Itoa(i))))
@@ -639,6 +642,9 @@ func TestTraceDeltaRequiresOriginalDurableReceipt(t *testing.T) {
 		sender.ServeHTTP(w, r)
 		require.Equal(t, 200, w.Code)
 		require.Equal(t, service.SatelliteSyncSignature(testInboxSecret, "trace-receipt", "node", r.Header.Get("X-Satellite-Time"), nonce, w.Body.Bytes()), w.Header().Get("X-Satellite-Signature"))
+		var ack traceReceipt
+		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &ack))
+		assert.Equal(t, receiver.historyMiB, ack.HistoryMiB)
 		require.NotEmpty(t, observed)
 		sent := <-observed
 		require.Equal(t, "2", sent.mode)
@@ -1162,6 +1168,26 @@ func TestSenderTracksOnlyConfirmedReferencesWithinLogicalBudget(t *testing.T) {
 	got, err = cold.decode(wire)
 	require.NoError(t, err)
 	assert.Equal(t, two, got)
+
+	// Large windows are opt-in on both ends. A peer rollback must retire
+	// references outside the smaller window, even after a successful transfer.
+	archive := newDeltaCache(320 << 20)
+	archive.setSenderHistory(2048, 4096)
+	entry := deltaRecord{size: 128 << 20, literal: true}
+	for i := range 4 {
+		entry.digest[0] = byte(i)
+		archive.acknowledge([]deltaRecord{entry})
+	}
+	initial := deltaDigest{}
+	assert.NotZero(t, archive.lookup(initial).size)
+	assert.Nil(t, archive.lookup(initial).data)
+	archive.setSenderHistory(2048, 0)
+	assert.Zero(t, archive.lookup(initial).size, "legacy peer only guarantees the default window")
+	assert.NotZero(t, archive.lookup(entry.digest).size)
+	archive.setSenderHistory(2048, 512)
+	assert.NotZero(t, archive.lookup(entry.digest).size)
+	archive.setSenderHistory(4096, -1)
+	assert.NotZero(t, archive.lookup(entry.digest).size)
 }
 
 func TestImportExpansionWaitsForOtherBatchesBeforeCrossingLimit(t *testing.T) {

@@ -273,14 +273,17 @@ func (r *SatelliteTraceReservation) Materialize(ctx context.Context) ([]Satellit
 			return nil, err
 		}
 		event := &events[file.index]
-		payload, err := sjson.SetBytes(event.Payload, "body", body)
+		// The small template is already canonical. Escape only the body once
+		// with the same codec used when reserving space on the source node.
+		encoded, err := common.Marshal(body)
 		if err != nil {
 			return nil, err
 		}
-		// Do not trust the declared length of a stored reference. The body
-		// digest and length were checked on read, now check JSON expansion.
-		canonical, err := common.Marshal(common.RawMessage(payload))
-		if err != nil || len(canonical) > file.expanded {
+		if len(encoded)+len(event.Payload)-2 > file.expanded {
+			return nil, errors.New("satellite trace exceeds its reserved bytes")
+		}
+		payload, err := sjson.SetRawBytes(event.Payload, "body", encoded)
+		if err != nil || len(payload) > file.expanded {
 			return nil, errors.New("satellite trace exceeds its reserved bytes")
 		}
 		event.Payload = payload
@@ -304,14 +307,12 @@ func ReserveSatelliteTraceBatch(ctx context.Context, maxBytes int, fifo bool, in
 	if len(inFlight) > SatelliteTraceReservedIDLimit {
 		return nil, errors.New("too many satellite trace events in flight")
 	}
-	order := tracePriorityThenFiles
+	// The dedicated sender can have several batches in flight. Read related
+	// legs in publication order at every budget so the encoder can deduplicate
+	// their context locally, even before a prior remote receipt arrives.
+	order := tracePriorityThenFIFO
 	if fifo {
 		order = traceFIFO
-	} else if maxBytes != SatelliteTraceBatchBytes {
-		// In catch-up and recovery batches, keep priority traffic first but take the
-		// remainder in outbox order. Random spool IDs scatter related legs
-		// over many uploads, losing local compression and delaying playback.
-		order = tracePriorityThenFIFO
 	}
 	r := &SatelliteTraceReservation{}
 	events, err := pendingSatelliteLogEvents(ctx, 128, maxBytes, order, inFlight, r, "trace", "trace_chunk")
@@ -500,6 +501,10 @@ func pendingSatelliteLogEvents(ctx context.Context, limit, maxBytes int, order t
 						payload = template
 					}
 					if !wireEnabled && reservation != nil {
+						payload, err = common.Marshal(common.RawMessage(payload))
+						if err != nil {
+							return nil, err
+						}
 						deferred = record.Body
 						canonicalSize = len(payload) - 2 + int(ref.JSONSize)
 						deliverySize = canonicalSize

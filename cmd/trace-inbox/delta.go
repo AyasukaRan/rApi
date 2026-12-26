@@ -7,21 +7,25 @@ import (
 	"encoding/binary"
 	"errors"
 	"iter"
+	"strconv"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
 
 const (
-	deltaMagic        = "TD01"
-	deltaMagicV2      = "TD02"
-	deltaHeaderSize   = len(deltaMagic) + 4 + sha256.Size
-	deltaChunkHeader  = 2 + sha256.Size
-	deltaMinChunk     = 2 << 10
-	deltaMaxChunk     = 32 << 10
-	deltaMaxChunks    = (queueBatchLimit + deltaMinChunk - 1) / deltaMinChunk
-	deltaFrameLimit   = deltaHeaderSize + queueBatchLimit + deltaMaxChunks*deltaChunkHeader
-	deltaCacheEntries = 65536
+	deltaMagic         = "TD01"
+	deltaMagicV2       = "TD02"
+	deltaHeaderSize    = len(deltaMagic) + 4 + sha256.Size
+	deltaChunkHeader   = 2 + sha256.Size
+	deltaMinChunk      = 2 << 10
+	deltaMaxChunk      = 32 << 10
+	deltaMaxChunks     = (queueBatchLimit + deltaMinChunk - 1) / deltaMinChunk
+	deltaFrameLimit    = deltaHeaderSize + queueBatchLimit + deltaMaxChunks*deltaChunkHeader
+	deltaCacheEntries  = 65536
+	defaultSenderMiB   = 320
+	defaultReceiverMiB = 480
+	maxHistoryMiB      = 4096
 )
 
 var (
@@ -119,23 +123,44 @@ func (c *deltaCache) lookup(digest deltaDigest) deltaEntry {
 }
 
 func (c *deltaCache) insert(item deltaEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if item.size > c.maxBytes {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if e := c.entries[item.digest]; e != nil {
 		c.recent.MoveToFront(e)
 		return
 	}
-	for c.used > c.maxBytes-item.size || len(c.entries) >= c.maxEntries {
+	c.makeRoom(item.size, 1)
+	item.data = bytes.Clone(item.data)
+	c.entries[item.digest] = c.recent.PushFront(item)
+	c.used += item.size
+}
+
+// The caller holds mu. Shrinking after a peer downgrade must also evict
+// entries when the next receipt only references previously known chunks.
+func (c *deltaCache) makeRoom(bytes, entries int) {
+	for c.used > c.maxBytes-bytes || len(c.entries) > c.maxEntries-entries {
 		removed := c.recent.Remove(c.recent.Back()).(deltaEntry)
 		delete(c.entries, removed.digest)
 		c.used -= removed.size
 	}
-	item.data = bytes.Clone(item.data)
-	c.entries[item.digest] = c.recent.PushFront(item)
-	c.used += item.size
+}
+
+// Only the signed durable receipt can advertise a wider reference window.
+// Keep at least 25% spare at the receiver for out-of-order delivery and ACKs.
+func (c *deltaCache) setSenderHistory(localMiB, peerMiB int) {
+	size := defaultSenderMiB
+	if localMiB >= defaultReceiverMiB && localMiB <= maxHistoryMiB &&
+		peerMiB > defaultReceiverMiB && peerMiB <= maxHistoryMiB && strconv.IntSize == 64 {
+		size = min(localMiB, peerMiB*3/4)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.maxBytes = size << 20
+	c.maxEntries = max(48<<10, size*128)
+	c.makeRoom(0, 0)
 }
 
 func (c *deltaCache) remember(plain []byte) {
