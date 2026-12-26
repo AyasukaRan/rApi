@@ -508,14 +508,28 @@ func readSatelliteTraceSpool(ctx context.Context, value string) (string, error) 
 	return body.String(), nil
 }
 
-// The caller must hold withSatelliteTraceSpoolLock; do not acquire it again.
-// Removing an absent file is safe when retrying an already committed cleanup.
-func removeSatelliteTraceSpoolIDsLocked(ids ...string) error {
+// The caller holds the publication lock. Removing an absent file is safe
+// when retrying a committed cleanup whose receipt has not yet been cleared.
+func unlinkSatelliteTraceSpoolIDsLocked(root *os.Root, ids []string) error {
 	for _, id := range ids {
 		if !satelliteTraceSpoolValidID(id) {
 			return errors.New("satellite trace spool ID is invalid")
 		}
 	}
+	for _, id := range ids {
+		for _, suffix := range []string{".gz", ".tmp"} {
+			if err := root.Remove(id + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return errors.New("satellite trace spool file removal failed")
+			}
+		}
+	}
+	return nil
+}
+
+// ACKs already own every ID in the batch. Release the publication lock
+// between small unlink groups and before flushing the directory. The caller
+// retains all durable receipts if any group or the final flush fails.
+func removeAcknowledgedTraceSpoolFiles(ctx context.Context, ids []string) error {
 	directory, err := satelliteTraceSpoolDirectory()
 	if err != nil {
 		return err
@@ -525,13 +539,20 @@ func removeSatelliteTraceSpoolIDsLocked(ids ...string) error {
 		return errors.New("satellite trace spool directory cannot be opened")
 	}
 	defer root.Close()
-	for _, id := range ids {
-		for _, suffix := range []string{".gz", ".tmp"} {
-			if err := root.Remove(id + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return errors.New("satellite trace spool file removal failed")
-			}
+	for group := range slices.Chunk(ids, 16) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := withSatelliteTraceSpoolLock(func() error {
+			return unlinkSatelliteTraceSpoolIDsLocked(root, group)
+		}); err != nil {
+			return err
 		}
 	}
+	return syncSatelliteTraceSpoolDirectory(root)
+}
+
+func syncSatelliteTraceSpoolDirectory(root *os.Root) error {
 	dir, err := root.Open(".")
 	if err != nil {
 		return errors.New("satellite trace spool directory cannot be opened")
@@ -545,7 +566,8 @@ func removeSatelliteTraceSpoolIDsLocked(ids ...string) error {
 
 // Return a bounded metadata page in ID order without reading any body. Both
 // published and interrupted temporary files count toward storage capacity.
-// The caller must hold withSatelliteTraceSpoolLock across its registry checks.
+// The caller holds the publication lock while collecting the candidate page.
+// Registry checks must revalidate each deletion after acquiring it again.
 func listSatelliteTraceSpoolFilesLocked(afterID string, limit int) ([]satelliteTraceSpoolFile, error) {
 	if (afterID != "" && !satelliteTraceSpoolValidID(afterID)) || limit <= 0 || limit > 1024 {
 		return nil, errors.New("satellite trace spool listing is invalid")

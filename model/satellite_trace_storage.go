@@ -151,17 +151,8 @@ func CleanupAcknowledgedSatelliteTraceSpool(ctx context.Context) (int, error) {
 	if live != 0 {
 		return 0, errors.New("acknowledged satellite trace spool still has live references")
 	}
-	// Hold the directory lock for short groups of unlinks only. In particular,
-	// neither database latency nor the orphan sweep can delay new publications.
-	for group := range slices.Chunk(ids, 16) {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		if err := withSatelliteTraceSpoolLock(func() error {
-			return removeSatelliteTraceSpoolIDsLocked(group...)
-		}); err != nil {
-			return 0, err
-		}
+	if err := removeAcknowledgedTraceSpoolFiles(ctx, ids); err != nil {
+		return 0, err
 	}
 	result := db.Where("source_node = ? AND kind = ? AND source_id IN ?", node, satelliteLocalSpoolCleanupKind, ids).Delete(&SatelliteLogReceipt{})
 	return int(result.RowsAffected), result.Error
@@ -183,72 +174,92 @@ func CleanupSatelliteTraceSpool(ctx context.Context, afterID string) (string, in
 		Order("source_id").Limit(64).Find(&staged).Error; err != nil {
 		return afterID, deleted, err
 	}
-	for _, receipt := range staged {
-		err := withSatelliteTraceSpoolLock(func() error {
-			reclaimed, err := reclaimSatelliteTraceSpoolOrphan(db, node, receipt.SourceID)
-			if reclaimed {
-				deleted++
-			}
-			return err
-		})
-		if err != nil {
-			return afterID, deleted, err
+	// List under the directory lock, but do not hold up publishers while
+	// acquiring a database connection and checking the whole page.
+	var files []satelliteTraceSpoolFile
+	if err := withSatelliteTraceSpoolLock(func() error {
+		var err error
+		files, err = listSatelliteTraceSpoolFilesLocked(afterID, 64)
+		return err
+	}); err != nil {
+		return afterID, 0, err
+	}
+	next := ""
+	if len(files) == 64 {
+		next = files[len(files)-1].ID
+	}
+	cutoff := time.Now().Unix() - 3600
+	aged := make([]string, 0, len(files))
+	for _, file := range files {
+		if file.ModTime <= cutoff {
+			aged = append(aged, file.ID)
 		}
 	}
-	// A crash between file publication and trace commit can leave a staged
-	// receipt or an unregistered file. The directory lock excludes live writers;
-	// the row lock excludes a concurrent late publication of an older file.
-	next := ""
-	err := withSatelliteTraceSpoolLock(func() error {
-		files, err := listSatelliteTraceSpoolFilesLocked(afterID, 64)
-		if err != nil {
-			return err
-		}
-		if len(files) == 64 {
-			next = files[len(files)-1].ID
-		}
-		// During a long WAN outage most aged files still have a live outbox
-		// reference. Skip those in one read instead of locking and starting a
-		// transaction per file. Only the existing transactional check may delete.
-		cutoff := time.Now().Unix() - 3600
-		aged := make([]string, 0, len(files))
-		for _, file := range files {
-			if file.ModTime <= cutoff {
-				aged = append(aged, file.ID)
-			}
-		}
-		if len(aged) == 0 {
-			return nil
-		}
-		var live []string
+	var live []string
+	if len(aged) != 0 {
 		if err := db.Model(&SatelliteLogReceipt{}).
 			Where("source_node = ? AND kind = ? AND source_id IN ? AND target_id > 0", node, satelliteLocalSpoolKind, aged).
 			Pluck("source_id", &live).Error; err != nil {
-			return err
+			return afterID, 0, err
 		}
-		for _, id := range aged {
-			if err := ctx.Err(); err != nil {
+	}
+	// Staged registrations can also outlive their files. Check both sets
+	// once, even if the same ID appeared as a temporary and a published file.
+	for _, receipt := range staged {
+		aged = append(aged, receipt.SourceID)
+	}
+	if len(aged) == 0 {
+		return next, 0, nil
+	}
+	slices.Sort(aged)
+	directory, err := satelliteTraceSpoolDirectory()
+	if err != nil {
+		return afterID, 0, err
+	}
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return afterID, 0, errors.New("satellite trace spool directory cannot be opened")
+	}
+	defer root.Close()
+	for _, id := range slices.Compact(aged) {
+		if slices.Contains(live, id) {
+			continue
+		}
+		if !satelliteTraceSpoolValidID(id) {
+			err = errors.New("satellite trace spool ID is invalid")
+			break
+		}
+		// Recheck under both locks. A slow database defers this orphan
+		// instead of consuming the entire 250 ms writer admission budget.
+		err = withSatelliteTraceSpoolLock(func() error {
+			check, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer cancel()
+			reclaim, err := revokeOrphanTracePublication(db.WithContext(check), node, id)
+			if err != nil || !reclaim {
 				return err
 			}
-			if slices.Contains(live, id) {
-				continue
-			}
-			reclaimed, err := reclaimSatelliteTraceSpoolOrphan(db, node, id)
-			if reclaimed {
-				deleted++
-			}
-			if err != nil {
+			if err := unlinkSatelliteTraceSpoolIDsLocked(root, []string{id}); err != nil {
 				return err
 			}
+			deleted++
+			return nil
+		})
+		if err != nil {
+			break
 		}
-		return nil
-	})
-	return next, deleted, err
+	}
+	if deleted > 0 {
+		err = errors.Join(err, syncSatelliteTraceSpoolDirectory(root))
+	}
+	if err != nil {
+		return afterID, deleted, err
+	}
+	return next, deleted, nil
 }
 
 // The caller holds the directory lock. Commit removal of publication rights
 // before unlink: a rolled-back transaction must never expose a missing body.
-func reclaimSatelliteTraceSpoolOrphan(db *gorm.DB, node, id string) (bool, error) {
+func revokeOrphanTracePublication(db *gorm.DB, node, id string) (bool, error) {
 	reclaim := false
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var receipt SatelliteLogReceipt
@@ -277,11 +288,5 @@ func reclaimSatelliteTraceSpoolOrphan(db *gorm.DB, node, id string) (bool, error
 		reclaim = true
 		return nil
 	})
-	if err != nil || !reclaim {
-		return false, err
-	}
-	if err := removeSatelliteTraceSpoolIDsLocked(id); err != nil {
-		return false, err
-	}
-	return true, nil
+	return reclaim && err == nil, err
 }

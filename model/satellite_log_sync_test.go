@@ -926,9 +926,29 @@ func TestSatelliteTraceSpoolDatabaseMatrix(t *testing.T) {
 			old := time.Unix(now-7200, 0)
 			require.NoError(t, os.Chtimes(filepath.Join(directory, refs[3].ID+".gz"), old, old))
 			require.NoError(t, db.Model(&SatelliteLogReceipt{}).Where("source_node = ? AND kind = ?", "spool-us2", satelliteLocalSpoolKind).Update("created_at", old.Unix()).Error)
+			// A publisher must be able to store a body while the aged page
+			// is being checked against the database, even with one connection.
+			var concurrent string
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register("publish_during_spool_scan", func(tx *gorm.DB) {
+				if _, batch := tx.Statement.Dest.(*[]string); !batch || concurrent != "" {
+					return
+				}
+				var writeErr error
+				concurrent, writeErr = storeSatelliteTraceSpool("during sweep", SatelliteLogEventMaxBytes, func(string) error { return nil })
+				if writeErr != nil {
+					tx.AddError(writeErr)
+				}
+			}))
 			_, deleted, err = CleanupSatelliteTraceSpool(ctx, "")
+			require.NoError(t, db.Callback().Query().Remove("publish_during_spool_scan"))
 			require.NoError(t, err)
 			assert.Zero(t, deleted, "age alone cannot reclaim an unacknowledged linked body")
+			stored, err := readSatelliteTraceSpool(ctx, concurrent)
+			require.NoError(t, err)
+			assert.Equal(t, "during sweep", stored)
+			written, err := parseSatelliteTraceSpoolRef(concurrent)
+			require.NoError(t, err)
+			require.NoError(t, removeAcknowledgedTraceSpoolFiles(ctx, []string{written.ID}))
 			ack := []int64{events[0].ID, events[1].ID, events[2].ID}
 			require.NoError(t, AcknowledgeSatelliteLogEvents(ctx, ack))
 			require.NoError(t, AcknowledgeSatelliteLogEvents(ctx, ack))
@@ -947,6 +967,16 @@ func TestSatelliteTraceSpoolDatabaseMatrix(t *testing.T) {
 			// A previous cleanup may have synced the directory and crashed
 			// before clearing its receipts. A retry must finish the entire batch.
 			require.NoError(t, os.Remove(filepath.Join(directory, refs[1].ID+".gz")))
+			obstruction := filepath.Join(directory, refs[2].ID+".tmp")
+			require.NoError(t, os.Mkdir(obstruction, 0700))
+			require.NoError(t, os.WriteFile(filepath.Join(obstruction, "guard"), nil, 0600))
+			_, err = CleanupAcknowledgedSatelliteTraceSpool(ctx)
+			require.Error(t, err)
+			var outstanding int64
+			require.NoError(t, db.Model(&SatelliteLogReceipt{}).Where("source_node = ? AND kind = ?", "spool-us2", satelliteLocalSpoolCleanupKind).Count(&outstanding).Error)
+			assert.EqualValues(t, 3, outstanding, "a partial unlink must leave all cleanup receipts retryable")
+			require.NoError(t, os.Remove(filepath.Join(obstruction, "guard")))
+			require.NoError(t, os.Remove(obstruction))
 			deleted, err = CleanupAcknowledgedSatelliteTraceSpool(ctx)
 			require.NoError(t, err)
 			assert.Equal(t, 3, deleted)
@@ -1362,7 +1392,7 @@ func TestSatelliteTraceSpoolCapacityBackpressure(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, body, retained)
 
-		require.NoError(t, withSatelliteTraceSpoolLock(func() error { return removeSatelliteTraceSpoolIDsLocked(ref.ID) }))
+		require.NoError(t, removeAcknowledgedTraceSpoolFiles(t.Context(), []string{ref.ID}))
 		value, err = storeSatelliteTraceSpool(body, SatelliteLogEventMaxBytes, register)
 		require.NoError(t, err, "use compressed size: the full body fits after cleanup, exactly at the byte cap")
 		ref, err = parseSatelliteTraceSpoolRef(value)
