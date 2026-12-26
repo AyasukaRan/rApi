@@ -70,6 +70,7 @@ export const userFormSchema = z.object({
   minute_billing_dollars: billingLimit(
     'Enter a valid amount or 0 for unlimited.'
   ),
+  minute_billing_dynamic: z.boolean().optional(),
   group: z.string().optional(),
   remark: z.string().optional(),
   group_access: userGroupAccessSchema.optional(),
@@ -153,6 +154,7 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
     role: user.role,
     quota_dollars: quotaUnitsToDollars(user.quota),
     daily_quota_dollars: quotaUnitsToDollars(user.daily_quota_limit ?? 0),
+    minute_billing_dynamic: user.minute_billing_dynamic,
     minute_billing_dollars:
       user.minute_billing_limit === undefined
         ? undefined

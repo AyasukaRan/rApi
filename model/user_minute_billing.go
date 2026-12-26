@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"maps"
+	"math"
 	"slices"
 	"sync/atomic"
 
@@ -13,29 +14,57 @@ import (
 
 // Limits are global per account. Only the primary may edit this signed option.
 const minuteBillingOption = "UserMinuteBillingLimits"
+const minutePacingOption = "UserMinuteBillingPacing"
 
 type minuteBillingPolicy map[int]int64
 
-var publishedBillingLimits atomic.Pointer[minuteBillingPolicy]
+// Keep fixed limits intact when switching modes. The budget is copied from
+// the locked user row by the same transaction that changes the daily limit.
+// Only normalized hour weights travel with the signed configuration.
+type MinuteBillingPace struct {
+	Daily int64      `json:"daily"`
+	Day   int64      `json:"day"`
+	Hours [24]uint32 `json:"hours"`
+}
+
+type minuteBillingPolicies struct {
+	fixed   minuteBillingPolicy
+	dynamic map[int]MinuteBillingPace
+}
+
+var publishedBillingLimits atomic.Pointer[minuteBillingPolicies]
 
 func UserMinuteBillingLimit(id int) int64 {
 	if p := publishedBillingLimits.Load(); p != nil {
-		return (*p)[id]
+		return p.fixed[id]
 	}
 	return 0
 }
 
+func UserMinuteBillingPace(id int) MinuteBillingPace {
+	if p := publishedBillingLimits.Load(); p != nil {
+		return p.dynamic[id]
+	}
+	return MinuteBillingPace{}
+}
+
 func MinuteBillingEnabled() bool {
 	p := publishedBillingLimits.Load()
-	return p != nil && len(*p) != 0
+	return p != nil && len(p.fixed)+len(p.dynamic) > 0
 }
 
 func MinuteBillingUsers() []int {
 	p := publishedBillingLimits.Load()
-	if p == nil || len(*p) == 0 {
+	if p == nil {
 		return nil
 	}
-	return slices.Collect(maps.Keys(*p))
+	ids := slices.Collect(maps.Keys(p.fixed))
+	for id := range p.dynamic {
+		if p.fixed[id] == 0 {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func parseMinuteBillingLimits(raw string) (minuteBillingPolicy, error) {
@@ -51,12 +80,35 @@ func parseMinuteBillingLimits(raw string) (minuteBillingPolicy, error) {
 	return p, nil
 }
 
-func loadMinuteBillingLimits(raw string) error {
+func parseMinutePacing(raw string) (map[int]MinuteBillingPace, error) {
+	var plans map[int]MinuteBillingPace
+	if common.UnmarshalJsonStr(raw, &plans) != nil || plans == nil {
+		return nil, common.NewMessage("Invalid parameters")
+	}
+	for id, plan := range plans {
+		if id <= 0 || plan.Daily <= 0 || plan.Daily > common.MaxWalletQuota ||
+			plan.Day < 0 || plan.Day != 0 && DailyQuotaDay(plan.Day) != plan.Day {
+			return nil, common.NewMessage("Invalid parameters")
+		}
+		for _, weight := range plan.Hours {
+			if weight > 1000000 || (weight == 0) != (plan.Hours[0] == 0) {
+				return nil, common.NewMessage("Invalid parameters")
+			}
+		}
+	}
+	return plans, nil
+}
+
+func loadMinuteBillingLimits(raw, pacing string) error {
 	p, err := parseMinuteBillingLimits(raw)
 	if err != nil {
 		return err
 	}
-	publishedBillingLimits.Store(&p)
+	plans, err := parseMinutePacing(pacing)
+	if err != nil {
+		return err
+	}
+	publishedBillingLimits.Store(&minuteBillingPolicies{fixed: p, dynamic: plans})
 	return nil
 }
 
@@ -96,19 +148,191 @@ func UpdateMinuteBillingLimitWithTx(tx *gorm.DB, id int, limit int64) error {
 func PublishMinuteBillingLimits() error {
 	requestRulesMutationMu.Lock()
 	defer requestRulesMutationMu.Unlock()
-	var opt Option
-	if err := DB.Where(&Option{Key: minuteBillingOption}).First(&opt).Error; err != nil {
+	var options []Option
+	if err := DB.Where(clause.IN{Column: clause.Column{Name: "key"}, Values: []any{minuteBillingOption, minutePacingOption}}).Find(&options).Error; err != nil {
 		return err
 	}
-	return loadMinuteBillingLimits(opt.Value)
+	fixed, pacing := "{}", "{}"
+	for _, opt := range options {
+		if opt.Key == minuteBillingOption {
+			fixed = opt.Value
+		} else if opt.Key == minutePacingOption {
+			pacing = opt.Value
+		}
+	}
+	return loadMinuteBillingLimits(fixed, pacing)
+}
+
+// Called after EditWithTx has locked and reloaded the target user. Check the
+// persisted mode too, in case another administrator just changed it.
+func UpdateMinutePacingWithTx(tx *gorm.DB, user *User, enable *bool, verified bool) error {
+	if common.IsSatellite() || user == nil || user.Id <= 0 {
+		return common.NewMessage("Invalid parameters")
+	}
+	opt := Option{Key: minutePacingOption, Value: "{}"}
+	if enable != nil && *enable {
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&opt).Error; err != nil {
+			return err
+		}
+	}
+	result := lockForUpdate(tx).Where(&Option{Key: minutePacingOption}).Limit(1).Find(&opt)
+	if result.Error != nil || result.RowsAffected == 0 {
+		return result.Error
+	}
+	plans, err := parseMinutePacing(opt.Value)
+	if err != nil {
+		return err
+	}
+	plan, active := plans[user.Id]
+	if !active && (enable == nil || !*enable) {
+		return nil
+	}
+	if !verified {
+		return common.NewMessage("No permission to update users of same or higher permission level")
+	}
+	if enable != nil && !*enable {
+		delete(plans, user.Id)
+	} else {
+		if user.DailyQuotaLimit <= 0 || user.DailyQuotaLimit > common.MaxWalletQuota {
+			return common.NewMessage("Set a positive daily billing limit first.")
+		}
+		if plan.Daily == int64(user.DailyQuotaLimit) {
+			return nil
+		}
+		plan.Daily = int64(user.DailyQuotaLimit)
+		plans[user.Id] = plan
+	}
+	return saveMinutePacing(tx, &opt, plans)
+}
+
+func saveMinutePacing(tx *gorm.DB, opt *Option, plans map[int]MinuteBillingPace) error {
+	data, err := common.Marshal(plans)
+	if err != nil {
+		return err
+	}
+	if err := tx.Model(opt).Update("value", string(data)).Error; err != nil {
+		return err
+	}
+	return bumpSyncTopic(tx, SyncTopicOptions)
+}
+
+// A profile only shapes pacing. Never use a dashboard projection to determine
+// the remaining funds. Normalize each complete day separately so one burst
+// cannot dominate the following fortnight. Keep some room for new hours.
+func minutePacingWeights(history [14][24]int64) [24]uint32 {
+	var shape [24]float64
+	days := 0
+	for _, daily := range history {
+		var sum int64
+		for _, amount := range daily {
+			if amount < 0 || amount > common.MaxWalletQuota-sum {
+				sum = 0
+				break
+			}
+			sum += amount
+		}
+		if sum == 0 {
+			continue
+		}
+		days++
+		for hour, amount := range daily {
+			shape[hour] += float64(amount) / float64(sum)
+		}
+	}
+	var weights [24]uint32
+	if days >= 3 {
+		for hour, share := range shape {
+			weights[hour] = uint32(math.Round(1_000_000 * (0.75*share/float64(days) + 0.25/24)))
+		}
+	}
+	return weights
+}
+
+// The primary refreshes a bounded set once a day outside of the request
+// path. A new or sparse account uses even pacing until its profile is ready.
+func RefreshMinuteBillingProfiles(ctx context.Context, day int64) error {
+	p := publishedBillingLimits.Load()
+	if common.IsSatellite() || p == nil || len(p.dynamic) == 0 {
+		return nil
+	}
+	var ids []int
+	for id, plan := range p.dynamic {
+		if plan.Day < day {
+			ids = append(ids, id)
+			if len(ids) == 40 {
+				break
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	first := day - 14*86400
+	var rows []struct {
+		UserID    int
+		CreatedAt int64
+		Amount    int64
+	}
+	err := DB.WithContext(ctx).Model(&QuotaData{}).
+		Select("user_id, created_at, SUM(quota) AS amount").
+		Where("user_id IN ? AND created_at >= ? AND created_at < ?", ids, first, day).
+		Group("user_id, created_at").Find(&rows).Error
+	if err != nil {
+		return err
+	}
+	history := make(map[int]*[14][24]int64, len(ids))
+	for _, id := range ids {
+		history[id] = new([14][24]int64)
+	}
+	for _, row := range rows {
+		h := (row.CreatedAt - first) / 3600
+		if row.CreatedAt%3600 == 0 && h >= 0 && h < 14*24 && history[row.UserID] != nil {
+			history[row.UserID][h/24][h%24] = row.Amount
+		}
+	}
+	// Re-read the current policy under the same lock as the editor. Never
+	// restore a disabled plan or overwrite a concurrent change of budget.
+	err = DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var opt Option
+		if err := lockForUpdate(tx).Where(&Option{Key: minutePacingOption}).First(&opt).Error; err != nil {
+			return err
+		}
+		plans, err := parseMinutePacing(opt.Value)
+		if err != nil {
+			return err
+		}
+		changed := false
+		for id, amounts := range history {
+			plan, ok := plans[id]
+			if !ok || plan.Day >= day {
+				continue
+			}
+			plan.Day, plan.Hours = day, minutePacingWeights(*amounts)
+			plans[id] = plan
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		return saveMinutePacing(tx, &opt, plans)
+	})
+	if err != nil {
+		return err
+	}
+	return PublishMinuteBillingLimits()
 }
 
 type MinuteBillingTotal struct {
 	Today, Previous int64
+	Reserved        int64
+	// On a satellite this is the last signed share of the other nodes.
+	// It is only used for daily funds, never as new spending after restart.
+	PeerUsed, PeerReserved, PeerRevision int64
 }
 
 // Read the indexed settlement totals on both sides of midnight. A stream can
-// finish after the day on which it was admitted. Never include reservations.
+// finish after the day on which it was admitted. Keep today's reservations
+// separate. They affect available daily funds, never the 60 s spend.
 func ReadMinuteBillingTotals(ctx context.Context, users []int, day int64) (map[int]MinuteBillingTotal, error) {
 	var state DailyQuotaHistoryState
 	if err := DB.WithContext(ctx).Select("projection_ready").Where("node_id = ?", DailyQuotaNodeID()).Find(&state).Error; err != nil {
@@ -120,16 +344,25 @@ func ReadMinuteBillingTotals(ctx context.Context, users []int, day int64) (map[i
 	totals := make(map[int]MinuteBillingTotal, len(users))
 	for part := range slices.Chunk(users, 400) {
 		var rows []UserDailyQuota
-		if err := DB.WithContext(ctx).Select("user_id", "day", "used").Where("user_id IN ? AND day IN ?", part, []int64{day - 86400, day}).Find(&rows).Error; err != nil {
+		if err := DB.WithContext(ctx).
+			Select("user_id", "day", "used", "reserved", "external_used", "external_reserved", "snapshot_ready", "snapshot_revision").
+			Where("user_id IN ? AND day IN ?", part, []int64{day - 86400, day}).Find(&rows).Error; err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
-			if row.Used < -common.MaxWalletQuota || row.Used > common.MaxWalletQuota {
+			if row.Used < -common.MaxWalletQuota || row.Used > common.MaxWalletQuota || row.Reserved < 0 || row.Reserved > common.MaxWalletQuota {
 				return nil, ErrDailyQuotaUnavailable
 			}
 			amount := totals[row.UserID]
 			if row.Day == day {
 				amount.Today = row.Used
+				amount.Reserved = row.Reserved
+				if row.SnapshotReady && common.IsSatellite() {
+					if row.ExternalUsed < -common.MaxWalletQuota || row.ExternalUsed > common.MaxWalletQuota || row.ExternalReserved < 0 || row.ExternalReserved > common.MaxWalletQuota {
+						return nil, ErrDailyQuotaUnavailable
+					}
+					amount.PeerUsed, amount.PeerReserved, amount.PeerRevision = row.ExternalUsed, row.ExternalReserved, row.SnapshotRevision
+				}
 			} else {
 				amount.Previous = row.Used
 			}

@@ -1848,7 +1848,7 @@
       "put": {
         "summary": "更新用户",
         "deprecated": false,
-        "description": "需要管理员权限。仅 Root 可修改用户每分钟计费上限和节点并发上限，须提供绑定目标用户的 admin.user.update 一次性验证凭据。",
+        "description": "需要管理员权限。仅主站 Root 可修改用户每分钟计费上限、动态调节开关和节点并发上限。以上操作及动态模式下的每日额度调整均须提供绑定目标用户的 admin.user.update 一次性验证凭据。",
         "tags": [
           "用户管理"
         ],
@@ -1856,7 +1856,7 @@
           {
             "name": "X-Security-Proof",
             "in": "header",
-            "description": "修改凭据、权限、每分钟计费上限或并发上限时必填。",
+            "description": "修改凭据、权限、分钟额度、动态调节开关、动态模式下的每日额度或并发上限时必填。",
             "schema": { "type": "string" }
           }
         ],
@@ -1874,6 +1874,10 @@
                         "minimum": 0,
                         "maximum": 9007199254740991,
                         "description": "与 quota 相同的内部额度单位。按用户合并所有令牌和节点最近 60 秒内观测到的已结算金额，排除预扣。达到上限后新请求返回 HTTP 429 和 Retry-After。各节点异步同步，在途请求继续结算，金额可能短时超过上限。启用或重启时从当前账本开始采样。默认 0 表示不限，省略表示保持原值。"
+                      },
+                      "minute_billing_dynamic": {
+                        "type": "boolean",
+                        "description": "默认关闭，省略时保持原设置。开启要求 daily_quota_limit 大于 0，暂停固定分钟上限。每日按北京时间重置，扣除当天已结算和在途预扣，按剩余时段用量分配下一分钟目标。参考过去 14 个完整自然日，有用量的天数不足 3 天时均匀分配。所有节点和令牌共享最近 60 秒的已结算金额，异步更新。关闭后恢复已保存的固定上限。"
                       },
                       "node_concurrency_limits": {
                         "type": "object",
@@ -1977,7 +1981,7 @@
       "get": {
         "summary": "获取指定用户",
         "deprecated": false,
-        "description": "需要管理员权限。Root 可查看 data.minute_billing_limit 中的用户每分钟计费上限和 data.node_concurrency_limits 中的各节点并发上限。0 表示不限。",
+        "description": "需要管理员权限。Root 可查看 data.minute_billing_limit 固定分钟上限、data.minute_billing_dynamic 动态调节开关及 data.node_concurrency_limits 各节点并发上限。固定和并发上限为 0 表示不限。动态模式下，采样就绪时 data.minute_billing_usage 包含 used（近 60 秒已结算额度）、target（当前分钟目标）、weighted（是否使用历史时段权重）及 observed_at（Unix 秒）。金额均为内部额度单位。",
         "tags": [
           "用户管理"
         ],

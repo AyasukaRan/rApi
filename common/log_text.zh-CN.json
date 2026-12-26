@@ -55,6 +55,7 @@
   "Creem webhook signature verification failed path=%q client_ip=%s signature=%q body=%q": "Creem webhook 验签失败 path=%q client_ip=%s signature=%q body=%q",
   "Creem webhook signature verified path=%q client_ip=%s": "Creem webhook 验签成功 path=%q client_ip=%s",
   "Current group %s retries exhausted (priorityRetry=%d >= RetryTimes=%d), preparing switch to next group for next retry": "当前分组 %s 重试次数已用完 (priorityRetry=%d >= RetryTimes=%d)，下次重试将切换到下一个分组",
+  "Daily pacing profile refresh deferred": "动态分钟额度的时段用量刷新已推迟",
   "Database pinged successfully": "数据库连接正常",
   "Delete abilities failed: %s": "修复渠道一致性: 删除 abilities 记录失败: %s",
   "Do gemini request failed: %s": "请求 Gemini 失败: %s",

@@ -60,7 +60,8 @@ function renderPermissions(
   dailyQuotaLimit?: number,
   groupAccess?: UserGroupAccess,
   dailyQuota?: UserDailyQuota | null,
-  nodeLimits?: Record<string, number>
+  nodeLimits?: Record<string, number>,
+  dynamic = false
 ) {
   useAuthStore
     .getState()
@@ -112,6 +113,15 @@ function renderPermissions(
           ...target,
           daily_quota_limit: dailyQuotaLimit,
           minute_billing_limit: 500_000,
+          minute_billing_dynamic: dynamic,
+          minute_billing_usage: dynamic
+            ? {
+                used: 500_000,
+                target: 1_500_000,
+                weighted: true,
+                observed_at: 1798300800,
+              }
+            : undefined,
           daily_quota: dailyQuota,
           group_access: groupAccess,
           node_concurrency_limits: nodeLimits,
@@ -430,6 +440,93 @@ it.each([
   }
 )
 
+it('requires a daily budget and account verification to replace the fixed minute cap with pacing', async () => {
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        proof_token: 'pacing-proof',
+        method: '2fa',
+        scope: 'admin.user.update',
+        expires_at: Math.floor(Date.now() / 1000) + 60,
+      },
+    },
+  })
+  renderPermissions(100, undefined, 0)
+  const toggle = await screen.findByRole('switch', {
+    name: 'Adjust the minute limit automatically',
+  })
+  expect(toggle).not.toBeChecked()
+  const fixed = screen.getByRole('spinbutton', {
+    name: /Spending limit per minute/,
+  })
+  await userEvent.clear(fixed)
+  toggle.focus()
+  await userEvent.keyboard(' ')
+  expect(toggle).toBeChecked()
+  expect(fixed).not.toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  expect(
+    await screen.findByText('Set a positive daily billing limit first.')
+  ).toBeVisible()
+  expect(post).not.toHaveBeenCalled()
+  const daily = screen.getByRole('spinbutton', { name: /Daily billing limit/ })
+  await userEvent.clear(daily)
+  await userEvent.type(daily, '10')
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  expect(put).not.toHaveBeenCalled()
+  await userEvent.type(
+    await screen.findByLabelText('Authenticator code or backup code'),
+    '123456'
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Verify' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/user/',
+      expect.objectContaining({
+        id: 2,
+        minute_billing_dynamic: true,
+        daily_quota_limit: 5_000_000,
+      }),
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'pacing-proof' },
+        singleUseAuthorization: true,
+      })
+    )
+  )
+  expect(put.mock.calls[0][1]).not.toHaveProperty('minute_billing_limit')
+})
+
+it('displays the observed minute and restores the saved fixed cap when pacing is switched off', async () => {
+  renderPermissions(
+    100,
+    undefined,
+    50_000_000,
+    undefined,
+    undefined,
+    undefined,
+    true
+  )
+  const toggle = await screen.findByRole('switch', {
+    name: 'Adjust the minute limit automatically',
+  })
+  expect(toggle).toBeChecked()
+  expect(screen.getByText('Last 60 seconds $1 / Target $3')).toBeVisible()
+  expect(
+    screen.queryByRole('spinbutton', { name: /Spending limit per minute/ })
+  ).not.toBeInTheDocument()
+  await userEvent.click(toggle)
+  expect(
+    screen.getByRole('spinbutton', { name: /Spending limit per minute/ })
+  ).toHaveValue(1)
+  expect(
+    screen.queryByText('Last 60 seconds $1 / Target $3')
+  ).not.toBeInTheDocument()
+})
+
 it('does not submit empty or fractional concurrency limits', async () => {
   const put = vi.spyOn(api, 'put')
   const post = vi.spyOn(api, 'post')
@@ -472,12 +569,18 @@ it('ordinary administrators cannot edit account group restrictions', async () =>
     screen.queryByRole('spinbutton', { name: /Spending limit per minute/ })
   ).not.toBeInTheDocument()
   expect(
+    screen.queryByRole('switch', {
+      name: 'Adjust the minute limit automatically',
+    })
+  ).not.toBeInTheDocument()
+  expect(
     screen.queryByRole('combobox', { name: 'Group access' })
   ).not.toBeInTheDocument()
   await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
   expect(put.mock.calls[0][1]).not.toHaveProperty('group_access')
   expect(put.mock.calls[0][1]).not.toHaveProperty('minute_billing_limit')
+  expect(put.mock.calls[0][1]).not.toHaveProperty('minute_billing_dynamic')
   expect(put.mock.calls[0][1]).not.toHaveProperty('node_concurrency_limits')
 })
 

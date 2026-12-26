@@ -30,6 +30,7 @@ import {
   sideDrawerFooterClassName,
   sideDrawerFormClassName,
   sideDrawerHeaderClassName,
+  sideDrawerSwitchItemClassName,
 } from '@/components/drawer-layout'
 import { MultiSelect } from '@/components/multi-select'
 import { PasswordInput } from '@/components/password-input'
@@ -71,6 +72,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
+import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import {
   ADMIN_PERMISSION_ACTIONS,
@@ -143,7 +145,10 @@ export function UsersMutateDrawer({
     queryFn: async () => {
       if (!currentRow) return null
       const result = requireServerSuccess(await getUser(currentRow.id))
-      return result.data?.daily_quota ?? null
+      return {
+        daily: result.data?.daily_quota ?? null,
+        minute: result.data?.minute_billing_usage,
+      }
     },
     enabled:
       open &&
@@ -151,7 +156,7 @@ export function UsersMutateDrawer({
       loadedUserId === currentRow?.id &&
       (currentUser?.role ?? 0) >= ROLE.ADMIN,
     staleTime: 60_000,
-    refetchInterval: 60_000,
+    refetchInterval: (query) => (query.state.data?.minute ? 15_000 : 60_000),
     refetchIntervalInBackground: false,
     gcTime: 0,
   })
@@ -193,7 +198,12 @@ export function UsersMutateDrawer({
           setLoadingDailyQuota(false)
           queryClient.setQueryData(
             ['users', 'daily-quota', currentUser?.id, currentRow.id],
-            result.success ? (result.data?.daily_quota ?? null) : null
+            result.success
+              ? {
+                  daily: result.data?.daily_quota ?? null,
+                  minute: result.data?.minute_billing_usage,
+                }
+              : null
           )
           if (result.success && result.data) {
             loadedPermissions.current = result.data.admin_permissions
@@ -237,10 +247,32 @@ export function UsersMutateDrawer({
     canEditAdminPermissions &&
     loadedUserId === currentRow?.id &&
     form.formState.defaultValues?.minute_billing_dollars !== undefined
+  const canEditPacing =
+    canEditMinuteLimit &&
+    form.formState.defaultValues?.minute_billing_dynamic !== undefined
+  const dynamic = form.watch('minute_billing_dynamic')
+  const minuteUsage = dailyQuotaQuery.isError
+    ? undefined
+    : dailyQuotaQuery.data?.minute
   const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
 
   const onSubmit = async (data: UserFormValues) => {
     if (isUpdate && loadedUserId !== currentRow?.id) {
+      return
+    }
+    if (
+      canEditPacing &&
+      data.minute_billing_dynamic &&
+      !data.daily_quota_dollars
+    ) {
+      form.setError(
+        'daily_quota_dollars',
+        {
+          type: 'manual',
+          message: t('Set a positive daily billing limit first.'),
+        },
+        { shouldFocus: true }
+      )
       return
     }
     if (!isUpdate || data.password) {
@@ -261,7 +293,14 @@ export function UsersMutateDrawer({
         permissionCatalog
       )
       if (
+        canEditPacing &&
+        form.getFieldState('minute_billing_dynamic').isDirty
+      ) {
+        payload.minute_billing_dynamic = data.minute_billing_dynamic
+      }
+      if (
         canEditMinuteLimit &&
+        !data.minute_billing_dynamic &&
         form.getFieldState('minute_billing_dollars').isDirty &&
         data.minute_billing_dollars !== undefined
       ) {
@@ -314,6 +353,9 @@ export function UsersMutateDrawer({
       if (isUpdate && currentRow) {
         const changesLimits =
           payload.minute_billing_limit !== undefined ||
+          payload.minute_billing_dynamic !== undefined ||
+          (data.minute_billing_dynamic &&
+            payload.daily_quota_limit !== undefined) ||
           !!payload.node_concurrency_limits
         if (
           payload.password ||
@@ -693,10 +735,68 @@ export function UsersMutateDrawer({
                   />
 
                   {(
-                    ['daily_quota_dollars', 'minute_billing_dollars'] as const
+                    [
+                      'daily_quota_dollars',
+                      'minute_billing_dynamic',
+                      'minute_billing_dollars',
+                    ] as const
                   ).map((name) => {
+                    if (name === 'minute_billing_dynamic') {
+                      if (!canEditPacing) return null
+                      return (
+                        <FormField
+                          key={name}
+                          control={form.control}
+                          name={name}
+                          render={({ field }) => (
+                            <FormItem
+                              className={sideDrawerSwitchItemClassName()}
+                            >
+                              <div className='flex flex-col gap-1'>
+                                <FormLabel>
+                                  {t('Adjust the minute limit automatically')}
+                                </FormLabel>
+                                <FormDescription>
+                                  {t(
+                                    'Use the remaining daily budget and hourly usage to pace spending. This pauses the fixed minute limit.'
+                                  )}
+                                </FormDescription>
+                                {field.value && minuteUsage && (
+                                  <span className='text-xs font-medium tabular-nums'>
+                                    {t(
+                                      'Last 60 seconds {{used}} / Target {{target}}',
+                                      {
+                                        used: formatQuota(minuteUsage.used),
+                                        target: formatQuota(minuteUsage.target),
+                                      }
+                                    )}
+                                  </span>
+                                )}
+                              </div>
+                              <FormControl>
+                                <Switch
+                                  checked={!!field.value}
+                                  onCheckedChange={(checked) => {
+                                    if (checked) {
+                                      form.resetField('minute_billing_dollars')
+                                    } else {
+                                      form.clearErrors('daily_quota_dollars')
+                                    }
+                                    field.onChange(checked)
+                                  }}
+                                />
+                              </FormControl>
+                            </FormItem>
+                          )}
+                        />
+                      )
+                    }
                     const minute = name === 'minute_billing_dollars'
-                    if (minute ? !canEditMinuteLimit : !canEditDailyLimit) {
+                    if (
+                      minute
+                        ? !canEditMinuteLimit || dynamic
+                        : !canEditDailyLimit
+                    ) {
                       return null
                     }
                     const emptyValue = minute ? null : undefined
@@ -749,12 +849,12 @@ export function UsersMutateDrawer({
                                 daily={
                                   dailyQuotaQuery.isError
                                     ? null
-                                    : dailyQuotaQuery.data
+                                    : dailyQuotaQuery.data?.daily
                                 }
                                 loading={
                                   loadingDailyQuota ||
                                   (dailyQuotaQuery.isFetching &&
-                                    !dailyQuotaQuery.data?.ready)
+                                    !dailyQuotaQuery.data?.daily?.ready)
                                 }
                                 onRetry={() => void dailyQuotaQuery.refetch()}
                               />

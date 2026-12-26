@@ -230,7 +230,7 @@
             "headers": {}
           },
           "429": {
-            "description": "请求频率、用户最近 60 秒已结算金额或当前节点的用户并发达到上限。金额限制的错误码是 user_minute_billing_limit_exceeded，并发限制的错误码是 user_concurrency_limit_exceeded。",
+            "description": "请求频率、用户最近 60 秒已结算金额或当前节点的用户并发达到上限。分钟额度可以固定，也可以随每日剩余额度和历史时段用量动态调节。金额限制的错误码是 user_minute_billing_limit_exceeded，并发限制的错误码是 user_concurrency_limit_exceeded。只限制新请求。",
             "content": {
               "application/json": {
                 "schema": {

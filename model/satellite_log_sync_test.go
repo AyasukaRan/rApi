@@ -2896,7 +2896,7 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 			for _, spec := range satelliteConfigSpecs() {
 				tables = append(tables, spec.model)
 			}
-			tables = append(tables, &SatelliteReplicaState{}, &SatelliteAccountingState{}, &ChannelBalanceSample{})
+			tables = append(tables, &SatelliteReplicaState{}, &SatelliteAccountingState{}, &ChannelBalanceSample{}, &QuotaData{})
 			t.Cleanup(func() {
 				assert.NoError(t, db.Migrator().DropTable(tables...))
 				common.SetDatabaseTypes(oldMain, oldLog)
@@ -2940,6 +2940,10 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 				if err := UpdateMinuteBillingLimitWithTx(tx, user.Id, 127500); err != nil {
 					return err
 				}
+				enable := true
+				if err := UpdateMinutePacingWithTx(tx, &user, &enable, true); err != nil {
+					return err
+				}
 				if err := UpdateUserConcurrencyWithTx(tx, user.Id, map[string]int{"config-test-node": 4, "second": 2}); err != nil {
 					return err
 				}
@@ -2950,12 +2954,25 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 				if err := UpdateMinuteBillingLimitWithTx(tx, user.Id, 0); err != nil {
 					return err
 				}
+				disable := false
+				if err := UpdateMinutePacingWithTx(tx, &user, &disable, true); err != nil {
+					return err
+				}
 				if err := UpdateUserConcurrencyWithTx(tx, user.Id, map[string]int{"config-test-node": 1}); err != nil {
 					return err
 				}
 				return interrupted
 			}), interrupted)
 			ctx := context.Background()
+			const profileDay = int64(1798300800)
+			require.NoError(t, PublishMinuteBillingLimits())
+			for _, ago := range []int64{1, 2, 14} {
+				require.NoError(t, db.Create(&QuotaData{UserID: user.Id, CreatedAt: profileDay - ago*86400 + 20*3600, Quota: 60}).Error)
+			}
+			require.NoError(t, db.Create(&QuotaData{UserID: user.Id, CreatedAt: profileDay, Quota: 8000}).Error)
+			require.NoError(t, db.Create(&QuotaData{UserID: user.Id + 1, CreatedAt: profileDay - 86400, Quota: 8000}).Error)
+			require.NoError(t, RefreshMinuteBillingProfiles(ctx, profileDay))
+			require.NoError(t, RefreshMinuteBillingProfiles(ctx, profileDay))
 			snapshot, err := ExportSatelliteConfig(ctx, common.SatelliteNodeID())
 			require.NoError(t, err)
 			unchangedExport, err := ExportSatelliteConfig(ctx, common.SatelliteNodeID(), snapshot.Digest)
@@ -3012,6 +3029,12 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 			require.NoError(t, PublishUserConcurrencyLimits())
 			require.NoError(t, PublishMinuteBillingLimits())
 			assert.Equal(t, int64(127500), UserMinuteBillingLimit(gotUser.Id))
+			pace := UserMinuteBillingPace(gotUser.Id)
+			assert.EqualValues(t, gotUser.DailyQuotaLimit, pace.Daily)
+			assert.Equal(t, profileDay, pace.Day)
+			assert.Greater(t, pace.Hours[20], pace.Hours[1])
+			assert.Equal(t, pace.Hours[1], pace.Hours[0], "ignore today and other accounts")
+			assert.Positive(t, pace.Hours[0], "quiet hours still have a budget")
 			assert.Equal(t, []int{gotUser.Id}, MinuteBillingUsers())
 			assert.Equal(t, 4, UserConcurrencyLimit(gotUser.Id, common.SatelliteNodeID()))
 			assert.Equal(t, map[string]int{"config-test-node": 4, "third": 3}, UserConcurrencyLimits(gotUser.Id))

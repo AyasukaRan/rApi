@@ -473,10 +473,17 @@ func GetUser(c *gin.Context) {
 	var access *model.UserGroupAccess
 	var concurrency map[string]int
 	var minuteLimit *int64
+	var dynamic *bool
+	var minuteUsage *service.MinuteBillingUsage
 	if myRole == common.RoleRootUser {
 		concurrency = userConcurrencyNodes(id)
 		limit := model.UserMinuteBillingLimit(id)
 		minuteLimit = &limit
+		enabled := model.UserMinuteBillingPace(id).Daily > 0
+		dynamic = &enabled
+		if enabled {
+			minuteUsage = service.CurrentMinuteBillingUsage(id)
+		}
 		access = &model.UserGroupAccess{Mode: "inherit", Groups: []string{}}
 		if groups, restricted := ratio_setting.GetGroupRatioSetting().UserAllowedGroups.Get(user.Id); restricted {
 			access.Mode = "restricted"
@@ -493,11 +500,13 @@ func GetUser(c *gin.Context) {
 	}
 	common.ApiSuccess(c, struct {
 		*model.User
-		GroupAccess           *model.UserGroupAccess     `json:"group_access,omitempty"`
-		DailyQuota            *model.UserDailyQuotaUsage `json:"daily_quota"`
-		NodeConcurrencyLimits map[string]int             `json:"node_concurrency_limits,omitempty"`
-		MinuteBillingLimit    *int64                     `json:"minute_billing_limit,omitempty"`
-	}{user, access, dailyQuota, concurrency, minuteLimit})
+		GroupAccess           *model.UserGroupAccess      `json:"group_access,omitempty"`
+		DailyQuota            *model.UserDailyQuotaUsage  `json:"daily_quota"`
+		NodeConcurrencyLimits map[string]int              `json:"node_concurrency_limits,omitempty"`
+		MinuteBillingLimit    *int64                      `json:"minute_billing_limit,omitempty"`
+		MinuteBillingDynamic  *bool                       `json:"minute_billing_dynamic,omitempty"`
+		MinuteBillingUsage    *service.MinuteBillingUsage `json:"minute_billing_usage,omitempty"`
+	}{user, access, dailyQuota, concurrency, minuteLimit, dynamic, minuteUsage})
 	return
 }
 
@@ -705,6 +714,7 @@ func UpdateUser(c *gin.Context) {
 		GroupAccess           *model.UserGroupAccess `json:"group_access"`
 		NodeConcurrencyLimits map[string]*int        `json:"node_concurrency_limits"`
 		MinuteBillingLimit    *int64                 `json:"minute_billing_limit"`
+		MinuteBillingDynamic  *bool                  `json:"minute_billing_dynamic"`
 	}
 	err := common.DecodeJson(c.Request.Body, &request)
 	updatedUser := request.User
@@ -745,7 +755,8 @@ func UpdateUser(c *gin.Context) {
 		return
 	}
 	var limits map[string]int
-	if request.NodeConcurrencyLimits != nil || request.MinuteBillingLimit != nil {
+	pacingEdit := request.MinuteBillingDynamic != nil || request.DailyQuotaLimit != nil && model.UserMinuteBillingPace(updatedUser.Id).Daily > 0
+	if request.NodeConcurrencyLimits != nil || request.MinuteBillingLimit != nil || pacingEdit {
 		if myRole != common.RoleRootUser || common.IsSatellite() {
 			common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 			return
@@ -753,6 +764,10 @@ func UpdateUser(c *gin.Context) {
 	}
 	if v := request.MinuteBillingLimit; v != nil && (*v < 0 || *v > common.MaxWalletQuota) {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if request.MinuteBillingDynamic != nil && *request.MinuteBillingDynamic && updatedUser.DailyQuotaLimit <= 0 {
+		common.ApiErrorT(c, "Set a positive daily billing limit first.")
 		return
 	}
 	if request.NodeConcurrencyLimits != nil {
@@ -801,8 +816,11 @@ func UpdateUser(c *gin.Context) {
 	if request.MinuteBillingLimit != nil {
 		auditParams["minute_billing_limit"] = *request.MinuteBillingLimit
 	}
+	if request.MinuteBillingDynamic != nil {
+		auditParams["minute_billing_dynamic"] = *request.MinuteBillingDynamic
+	}
 	// One proof binds all sensitive edits to this account.
-	if updatePassword || updatedUser.AdminPermissions != nil || request.GroupAccess != nil || limits != nil || request.MinuteBillingLimit != nil {
+	if updatePassword || updatedUser.AdminPermissions != nil || request.GroupAccess != nil || limits != nil || request.MinuteBillingLimit != nil || pacingEdit {
 		authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserUpdate, service.AdminUserContext{UserID: updatedUser.Id})
 		if authorization == nil {
 			return
@@ -825,6 +843,9 @@ func UpdateUser(c *gin.Context) {
 		if err == nil && request.MinuteBillingLimit != nil {
 			err = model.UpdateMinuteBillingLimitWithTx(tx, updatedUser.Id, *request.MinuteBillingLimit)
 		}
+		if err == nil && (request.MinuteBillingDynamic != nil || request.DailyQuotaLimit != nil) {
+			err = model.UpdateMinutePacingWithTx(tx, &updatedUser, request.MinuteBillingDynamic, pacingEdit)
+		}
 		if err != nil || request.GroupAccess == nil {
 			return err
 		}
@@ -846,7 +867,7 @@ func UpdateUser(c *gin.Context) {
 	if limits != nil {
 		postCommitErr = errors.Join(postCommitErr, model.PublishUserConcurrencyLimits())
 	}
-	if request.MinuteBillingLimit != nil {
+	if request.MinuteBillingLimit != nil || pacingEdit {
 		postCommitErr = errors.Join(postCommitErr, model.PublishMinuteBillingLimits())
 	}
 	auditParams["group_access_updated"] = groupAccessChanged

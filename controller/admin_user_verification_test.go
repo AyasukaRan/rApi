@@ -411,6 +411,102 @@ func TestAdminMinuteBillingLimit(t *testing.T) {
 	assert.Equal(t, target.AuthVersion, unchanged.AuthVersion)
 }
 
+func TestAdminDailyPacing(t *testing.T) {
+	_, identity, target := setupAdminUserTest(t)
+	t.Setenv("SATELLITE_ROLE", "primary")
+	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.UserDailyQuota{}, &model.DailyQuotaHistoryState{}, &model.QuotaData{}))
+	require.NoError(t, authz.Init(model.DB))
+	operation := service.VerificationOperation{Scope: service.VerificationScopeAdminUserUpdate, Context: []byte(fmt.Sprintf(`{"user_id":%d}`, target.Id))}
+	submit := func(role int, fields, proof string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"id":%d,"username":"managed-user","group":"default",%s}`, target.Id, fields)
+		return adminUserRequest(http.MethodPut, "/api/user/", body, proof, identity, role, nil, UpdateUser)
+	}
+	const enable = `"minute_billing_dynamic":true,"minute_billing_limit":5,"daily_quota_limit":1440000`
+	assert.Error(t, model.UpdateOption("UserMinuteBillingPacing", "{}"))
+	assert.Error(t, model.UpdateOptionsBulk(map[string]string{"UserMinuteBillingPacing": "{}"}))
+	assert.Equal(t, http.StatusForbidden, submit(common.RoleRootUser, enable, "").Code)
+	proof := issueSecurityEnrollmentProof(t, identity, operation, service.VerificationMethodPassword)
+	var result struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(submit(common.RoleAdminUser, enable, proof).Body.Bytes(), &result))
+	require.False(t, result.Success)
+	require.NoError(t, common.Unmarshal(submit(common.RoleRootUser, `"minute_billing_dynamic":true`, proof).Body.Bytes(), &result))
+	require.False(t, result.Success, "a daily budget is required")
+	require.NoError(t, common.Unmarshal(submit(common.RoleRootUser, enable, proof).Body.Bytes(), &result))
+	require.True(t, result.Success)
+	require.Equal(t, http.StatusForbidden, submit(common.RoleRootUser, `"minute_billing_dynamic":false`, proof).Code)
+	require.NoError(t, common.Unmarshal(submit(common.RoleAdminUser, `"daily_quota_limit":0`, "").Body.Bytes(), &result))
+	assert.False(t, result.Success, "the daily limit cannot be used to bypass a protected pacing setting")
+	assert.Equal(t, http.StatusForbidden, submit(common.RoleRootUser, `"daily_quota_limit":12345`, "").Code)
+	budgetProof := issueSecurityEnrollmentProof(t, identity, operation, service.VerificationMethodPassword)
+	require.NoError(t, common.Unmarshal(submit(common.RoleRootUser, `"daily_quota_limit":2880000`, budgetProof).Body.Bytes(), &result))
+	require.True(t, result.Success)
+	assert.EqualValues(t, 2880000, model.UserMinuteBillingPace(target.Id).Daily)
+	require.NoError(t, model.MarkDailyQuotaProjectionReady(t.Context()))
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		day := model.DailyQuotaDay(time.Now().Unix())
+		cost := model.UserDailyQuota{UserID: target.Id, Day: day}
+		require.NoError(t, model.DB.Create(&cost).Error)
+		service.StartMinuteBillingLimits(ctx)
+		synctest.Wait()
+		usage := service.CurrentMinuteBillingUsage(target.Id)
+		require.NotNil(t, usage)
+		require.Greater(t, usage.Target, int64(5))
+		for _, role := range []int{common.RoleAdminUser, common.RoleRootUser} {
+			var detail struct {
+				Success bool `json:"success"`
+				Data    struct {
+					Enabled *bool                       `json:"minute_billing_dynamic"`
+					Usage   *service.MinuteBillingUsage `json:"minute_billing_usage"`
+				} `json:"data"`
+			}
+			resp := adminUserRequest(http.MethodGet, "/api/user/2", "", "", identity, role, gin.Params{{Key: "id", Value: fmt.Sprint(target.Id)}}, GetUser)
+			require.NoError(t, common.Unmarshal(resp.Body.Bytes(), &detail))
+			require.True(t, detail.Success)
+			if role == common.RoleRootUser {
+				require.NotNil(t, detail.Data.Enabled)
+				assert.True(t, *detail.Data.Enabled)
+				assert.Equal(t, usage, detail.Data.Usage)
+			} else {
+				assert.Nil(t, detail.Data.Enabled)
+				assert.Nil(t, detail.Data.Usage)
+			}
+		}
+		request := func() *httptest.ResponseRecorder {
+			out := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(out)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			c.Set("id", target.Id)
+			middleware.WithUserQoS(func(c *gin.Context) { c.Status(http.StatusOK) })(c)
+			return out
+		}
+		require.NoError(t, model.DB.Model(&cost).Update("used", 6).Error)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		assert.Equal(t, http.StatusOK, request().Code, "the fixed cap is inactive")
+		require.NoError(t, model.DB.Model(&cost).Update("used", usage.Target*2).Error)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		w := request()
+		assert.Equal(t, http.StatusTooManyRequests, w.Code)
+		assert.Equal(t, "1", w.Header().Get("Retry-After"))
+		time.Sleep(60 * time.Second)
+		synctest.Wait()
+		assert.Equal(t, http.StatusOK, request().Code)
+	})
+	clear := issueSecurityEnrollmentProof(t, identity, operation, service.VerificationMethodPassword)
+	require.NoError(t, common.Unmarshal(submit(common.RoleRootUser, `"minute_billing_dynamic":false,"daily_quota_limit":0`, clear).Body.Bytes(), &result))
+	require.True(t, result.Success)
+	assert.Zero(t, model.UserMinuteBillingPace(target.Id).Daily)
+	assert.EqualValues(t, 5, model.UserMinuteBillingLimit(target.Id))
+	clear = issueSecurityEnrollmentProof(t, identity, operation, service.VerificationMethodPassword)
+	require.NoError(t, common.Unmarshal(submit(common.RoleRootUser, `"minute_billing_limit":0`, clear).Body.Bytes(), &result))
+	require.True(t, result.Success)
+}
+
 func TestAdminUserGroupAccess(t *testing.T) {
 	_, identity, target := setupAdminUserTest(t)
 	policy := ratio_setting.GetGroupRatioSetting().UserAllowedGroups

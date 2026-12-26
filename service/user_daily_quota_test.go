@@ -51,6 +51,65 @@ func TestMinuteBillingTracksSettlementsAcrossNodes(t *testing.T) {
 	assert.Zero(t, w.sample(midnight+137, nil, 0, model.DailyQuotaAnchor{}, 100))
 }
 
+func TestMinutePacingUsesUncommittedDailyBudget(t *testing.T) {
+	const day = int64(1798300800)
+	const noon = day + 12*3600
+	plan := model.MinuteBillingPace{Daily: 144000}
+	var w minuteBillingWindow
+	// The anchor includes this node's own share. Count only the other
+	// nodes' reservations in addition to this node's current reservation.
+	local := model.MinuteBillingTotal{Today: 30000, Reserved: 5000, PeerUsed: 15000, PeerReserved: 4000, PeerRevision: 1}
+	w.sample(noon-1, &local, 0, model.DailyQuotaAnchor{}, 0)
+	restart, _ := w.pace(noon-1, plan)
+	assert.EqualValues(t, 125, restart.Target, "use confirmed peer balances before the first live snapshot")
+	assert.Zero(t, restart.Used)
+	remote := model.DailyQuotaAnchor{Used: 48000, OwnUsed: 30000, Reserved: 12000, OwnReserved: 5000, Revision: 2}
+	w.sample(noon, &local, noon, remote, 0)
+	usage, until := w.pace(noon, plan)
+	assert.EqualValues(t, 117, usage.Target)
+	assert.Zero(t, usage.Used)
+	assert.Zero(t, until)
+	local.Today += 117
+	w.sample(noon+1, &local, noon, remote, 0)
+	usage, until = w.pace(noon+1, plan)
+	assert.EqualValues(t, 117, usage.Used)
+	assert.Greater(t, until, noon+1)
+	local.Today -= 20
+	w.sample(noon+2, &local, noon, remote, 0)
+	_, until = w.pace(noon+2, plan)
+	assert.Zero(t, until, "a refund opens the window immediately")
+	w.sample(noon+61, &local, noon, remote, 0)
+	usage, _ = w.pace(noon+61, plan)
+	assert.Zero(t, usage.Used)
+
+	const evening = day + 22*3600
+	w = minuteBillingWindow{local: model.MinuteBillingTotal{Today: 104000}}
+	usage, _ = w.pace(evening+3600, plan)
+	assert.EqualValues(t, 667, usage.Target, "400 remaining with one hour left can exceed a previous 5 per minute cap")
+	plan.Day = day
+	for h := range plan.Hours {
+		plan.Hours[h] = 1
+	}
+	plan.Hours[23] = 3
+	usage, _ = w.pace(evening, plan)
+	assert.True(t, usage.Weighted)
+	assert.EqualValues(t, 167, usage.Target, "reserve three quarters for the last hour")
+	usage, _ = w.pace(evening+3570, plan)
+	assert.EqualValues(t, 443, usage.Target, "both hours contribute to the next minute")
+	w.spend = []minuteSpend{{at: day + 86350, amount: 4000}}
+	usage, until = w.pace(day+86399, plan)
+	assert.Zero(t, until, "the final minute can still use the unspent balance")
+	assert.EqualValues(t, 44000, usage.Target)
+	w.local.Reserved = 40000
+	usage, until = w.pace(day+86399, plan)
+	assert.Zero(t, usage.Target)
+	assert.EqualValues(t, day+86400, until, "an empty budget must not lock the new day")
+	w = minuteBillingWindow{remoteAt: day + 86399, external: 144000}
+	usage, _ = w.pace(day+86400, plan)
+	assert.False(t, usage.Weighted)
+	assert.EqualValues(t, 100, usage.Target, "yesterday's remote spend cannot exhaust today's budget")
+}
+
 func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 	for _, kind := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
 		t.Run(string(kind), func(t *testing.T) {
@@ -773,7 +832,7 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				require.NoError(t, model.ApplyDailyQuotaSnapshot(ctx, snapshot))
 				totals, err := model.ReadMinuteBillingTotals(ctx, []int{owner.Id}, day)
 				require.NoError(t, err)
-				assert.Equal(t, model.MinuteBillingTotal{Today: 25}, totals[owner.Id], "ignore all reservations and the external share")
+				assert.Equal(t, model.MinuteBillingTotal{Today: 25, Reserved: 14, PeerUsed: 30, PeerReserved: 10 - anchor.OwnReserved, PeerRevision: anchor.Revision}, totals[owner.Id], "keep peer funds and reservations separate from the node's settled spend")
 				tomorrow, err := model.ReadMinuteBillingTotals(ctx, []int{owner.Id}, day+86400)
 				require.NoError(t, err)
 				assert.Equal(t, model.MinuteBillingTotal{Previous: 25}, tomorrow[owner.Id])
