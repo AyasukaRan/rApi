@@ -233,6 +233,7 @@
   "UpdateWithStatus failed for task %s: %s": "更新任务 %s 的状态失败 (UpdateWithStatus): %s",
   "UpsertPasskeyCredential: failed to create credential for user %d: %v": "UpsertPasskeyCredential: 为用户 %d 创建凭证失败: %v",
   "UpsertPasskeyCredential: failed to delete existing credential for user %d: %v": "UpsertPasskeyCredential: 删除用户 %d 的现有凭证失败: %v",
+  "User concurrency tracking could not reach Redis. The local limit remains active.": "用户并发计数无法连接 Redis，当前进程继续执行并发限制。",
   "ValidateUserToken: failed to get token: %s": "ValidateUserToken: 获取令牌失败: %s",
   "WARNING: SESSION_SECRET is set to the default value 'random_string', please change it to a random string.": "警告：SESSION_SECRET被设置为默认值'random_string'，请修改为随机字符串。",
   "WARNING: TRUSTED_PROXIES is unset or blank; trusting loopback, RFC 1918, and IPv6 ULA proxy addresses for compatibility. Set TRUSTED_PROXIES=none to trust no proxies, or configure explicit proxy IPs/CIDRs to replace these defaults.": "警告：TRUSTED_PROXIES 未设置或为空。为兼容已有部署，来自回环地址、RFC 1918 内网地址和 IPv6 ULA 地址的代理会被信任。设置 TRUSTED_PROXIES=none 表示任何代理都不信任，也可以填写代理的 IP 或 CIDR 来替换这组默认值。",

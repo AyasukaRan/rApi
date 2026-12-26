@@ -2866,6 +2866,21 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 			}
 			require.NoError(t, db.Create(&Option{Key: "WorkerValidKey", Value: "relay-worker-secret"}).Error)
 			require.NoError(t, db.Create(&Option{Key: "task_plugin.private_key", Value: "relay-plugin-secret"}).Error)
+			previousLimits := publishedUserConcurrency.Load()
+			t.Cleanup(func() { publishedUserConcurrency.Store(previousLimits) })
+			require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+				if err := UpdateUserConcurrencyWithTx(tx, user.Id, map[string]int{"config-test-node": 4, "second": 2}); err != nil {
+					return err
+				}
+				return UpdateUserConcurrencyWithTx(tx, user.Id, map[string]int{"second": 0, "third": 3})
+			}))
+			interrupted := errors.New("configuration update interrupted")
+			require.ErrorIs(t, db.Transaction(func(tx *gorm.DB) error {
+				if err := UpdateUserConcurrencyWithTx(tx, user.Id, map[string]int{"config-test-node": 1}); err != nil {
+					return err
+				}
+				return interrupted
+			}), interrupted)
 			ctx := context.Background()
 			snapshot, err := ExportSatelliteConfig(ctx, common.SatelliteNodeID())
 			require.NoError(t, err)
@@ -2920,6 +2935,9 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, user.Quota, gotUser.Quota)
 			assert.Equal(t, user.DailyQuotaLimit, gotUser.DailyQuotaLimit)
 			assert.Equal(t, user.DailyQuotaRevision, gotUser.DailyQuotaRevision, "private daily-limit revision is replicated even though the public user DTO omits it")
+			require.NoError(t, PublishUserConcurrencyLimits())
+			assert.Equal(t, 4, UserConcurrencyLimit(gotUser.Id, common.SatelliteNodeID()))
+			assert.Equal(t, map[string]int{"config-test-node": 4, "third": 3}, UserConcurrencyLimits(gotUser.Id))
 			var gotToken Token
 			require.NoError(t, db.First(&gotToken, token.Id).Error)
 			assert.Equal(t, token.Key, gotToken.Key)

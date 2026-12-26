@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
@@ -213,6 +215,104 @@ func TestAdminUserRoutineEditsDoNotRequireProof(t *testing.T) {
 	var count int64
 	require.NoError(t, model.DB.Model(&model.User{}).Where("username = ?", "new-member").Count(&count).Error)
 	assert.EqualValues(t, 1, count)
+}
+
+func TestAdminUserConcurrencyLimits(t *testing.T) {
+	_, identity, target := setupAdminUserTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(model.DB))
+	before := common.NodeName
+	common.NodeName = "home"
+	t.Setenv("SATELLITE_SYNC_NODES", `{"edge-a":"internal-only","edge-b":"internal-only"}`)
+	t.Cleanup(func() {
+		common.NodeName = before
+		require.NoError(t, model.DB.Model(&model.Option{}).Where(&model.Option{Key: "UserNodeConcurrencyLimits"}).Update("value", "{}").Error)
+		require.NoError(t, model.PublishUserConcurrencyLimits())
+	})
+	operation := service.VerificationOperation{Scope: service.VerificationScopeAdminUserUpdate, Context: []byte(fmt.Sprintf(`{"user_id":%d}`, target.Id))}
+	update := func(role int, limits, proof string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"id":%d,"username":"managed-user","group":"default","node_concurrency_limits":%s}`, target.Id, limits)
+		return adminUserRequest(http.MethodPut, "/api/user/", body, proof, identity, role, nil, UpdateUser)
+	}
+	limits := `{"home":1,"edge-a":2}`
+	require.Equal(t, http.StatusForbidden, update(common.RoleRootUser, limits, "").Code)
+	proof := issueSecurityEnrollmentProof(t, identity, operation, service.VerificationMethodPassword)
+	var result struct {
+		Success bool `json:"success"`
+	}
+	for _, bad := range []string{`{"home":-1}`, `{"home":1.5}`, `{"home":null}`, `{"home":2147483648}`, `{"edge-c":5}`} {
+		r := update(common.RoleRootUser, bad, proof)
+		require.NoError(t, common.Unmarshal(r.Body.Bytes(), &result))
+		assert.False(t, result.Success, bad)
+	}
+	require.NoError(t, common.Unmarshal(update(common.RoleAdminUser, limits, proof).Body.Bytes(), &result))
+	assert.False(t, result.Success)
+	require.Empty(t, model.UserConcurrencyLimits(target.Id))
+	saved := update(common.RoleRootUser, limits, proof)
+	require.NoError(t, common.Unmarshal(saved.Body.Bytes(), &result))
+	require.True(t, result.Success, saved.Body.String())
+	require.Equal(t, http.StatusForbidden, update(common.RoleRootUser, `{"home":0}`, proof).Code)
+	assert.Error(t, model.UpdateOption("UserNodeConcurrencyLimits", "{}"))
+	assert.Error(t, model.UpdateOptionsBulk(map[string]string{"UserNodeConcurrencyLimits": "{}"}))
+	// The root can edit caps on known gateways. A delegated operator cannot read them.
+	params := gin.Params{{Key: "id", Value: fmt.Sprint(target.Id)}}
+	for _, role := range []int{common.RoleAdminUser, common.RoleRootUser} {
+		resp := adminUserRequest(http.MethodGet, "/api/user/2", "", "", identity, role, params, GetUser)
+		var detail struct {
+			Data struct {
+				Limits map[string]int `json:"node_concurrency_limits"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(resp.Body.Bytes(), &detail))
+		assert.NotContains(t, resp.Body.String(), "internal-only")
+		if role == common.RoleRootUser {
+			assert.Equal(t, map[string]int{"home": 1, "edge-a": 2, "edge-b": 0}, detail.Data.Limits)
+		} else {
+			assert.Nil(t, detail.Data.Limits)
+		}
+	}
+	// A second token must not reach billing while the first response is open.
+	require.NoError(t, i18n.Init())
+	calls := 0
+	serve := func(userID, tokenID int, path string, next gin.HandlerFunc) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", path, strings.NewReader("{}"))
+		c.Set("id", userID)
+		c.Set("token_id", tokenID)
+		middleware.WithUserConcurrency(func(c *gin.Context) { calls++; next(c) })(c)
+		return w
+	}
+	ok := func(c *gin.Context) { c.Status(http.StatusOK) }
+	served := serve(target.Id, 8, "/v1/chat/completions", func(c *gin.Context) {
+		c.SSEvent("message", "hello")
+		c.Writer.Flush()
+		denied := httptest.NewRecorder()
+		duplicate, _ := gin.CreateTestContext(denied)
+		duplicate.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"demo"}`))
+		duplicate.Set("id", target.Id)
+		duplicate.Set("token_id", 9)
+		middleware.Distribute()(duplicate)
+		assert.True(t, duplicate.IsAborted())
+		assert.Equal(t, http.StatusTooManyRequests, denied.Code)
+		assert.Equal(t, "1", denied.Header().Get("Retry-After"))
+		assert.Contains(t, denied.Body.String(), "user_concurrency_limit_exceeded")
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, http.StatusOK, serve(target.Id+1, 9, "/v1/responses", ok).Code)
+	})
+	assert.Equal(t, http.StatusOK, served.Code)
+	assert.Equal(t, http.StatusOK, serve(target.Id, 9, "/v1/responses", ok).Code)
+	assert.Equal(t, 3, calls)
+	proof = issueSecurityEnrollmentProof(t, identity, operation, service.VerificationMethodPassword)
+	cleared := update(common.RoleRootUser, `{"home":0}`, proof)
+	require.NoError(t, common.Unmarshal(cleared.Body.Bytes(), &result))
+	require.True(t, result.Success)
+	assert.Equal(t, map[string]int{"edge-a": 2}, model.UserConcurrencyLimits(target.Id))
+	assert.Zero(t, model.UserConcurrencyLimit(target.Id, "home"))
+	reloaded, err := model.GetUserById(target.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, target.AuthVersion, reloaded.AuthVersion)
+	assert.Equal(t, target.Quota, reloaded.Quota)
 }
 
 func TestAdminUserGroupAccess(t *testing.T) {

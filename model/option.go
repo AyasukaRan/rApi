@@ -275,6 +275,7 @@ func LoadOptionsFromDatabase() error {
 		}
 	}()
 	passkeyOptions := make(map[string]string)
+	concurrencyLimits := "{}"
 	// Publish the gap before enabling consumption logs during a snapshot reload.
 	for _, option := range options {
 		if option.Key == dailyWeightLogGapAtKey {
@@ -285,6 +286,10 @@ func LoadOptionsFromDatabase() error {
 		}
 	}
 	for _, option := range options {
+		if option.Key == userConcurrencyOption {
+			concurrencyLimits = option.Value
+			continue
+		}
 		if option.Key == dailyWeightLogGapAtKey {
 			continue
 		}
@@ -298,7 +303,7 @@ func LoadOptionsFromDatabase() error {
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
-	return nil
+	return loadUserConcurrencyLimits(concurrencyLimits)
 }
 
 func SyncOptions(frequency int) {
@@ -332,6 +337,10 @@ func IsRetiredSelfServiceBillingOption(key string) bool {
 }
 
 func validateOptionValue(key string, value string) error {
+	// Per-user changes require the target-bound proof on the admin user route.
+	if strings.EqualFold(strings.TrimSpace(key), userConcurrencyOption) {
+		return common.NewMessage("Invalid parameters")
+	}
 	if key == dailyWeightLogGapAtKey || ((key == "LogConsumeEnabled" || key == "KeyUsageArchiveEnabled") && value != "true" && value != "false") {
 		return common.NewMessage("Invalid parameters")
 	}

@@ -91,6 +91,9 @@ export const userSchema = z.object({
   DeletedAt: z.any().nullable().optional(),
   remark: z.string().optional(),
   group_access: userGroupAccessSchema.optional(),
+  node_concurrency_limits: z
+    .record(z.string(), z.number().int().nonnegative())
+    .optional(),
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
     .optional(),
@@ -159,6 +162,7 @@ export interface UserFormData {
   group?: string // Only used when updating user
   remark?: string // Only used when updating user
   group_access?: UserGroupAccess
+  node_concurrency_limits?: Record<string, number>
   admin_permissions?: AdminPermissionMatrix
 }
 

@@ -30,6 +30,7 @@ type prometheusMetrics struct {
 	series            map[[2]string]struct{}
 	active            prometheus.Gauge
 	started           prometheus.Counter
+	rejected          map[string]prometheus.Counter
 	requests          *prometheus.CounterVec
 	attempts          *prometheus.CounterVec
 	latency           *prometheus.HistogramVec
@@ -61,6 +62,7 @@ func newPrometheusMetrics(secret string) *prometheusMetrics {
 	p := &prometheusMetrics{
 		registry: prometheus.NewRegistry(), secret: sha256.Sum256([]byte(secret)), series: make(map[[2]string]struct{}),
 		active:     prometheus.NewGauge(prometheus.GaugeOpts{Name: "new_api_requests_active", Help: "Logical synchronous requests currently running, including retry time."}),
+		rejected:   make(map[string]prometheus.Counter),
 		started:    prometheus.NewCounter(prometheus.CounterOpts{Name: "new_api_requests_started_total", Help: "Logical synchronous requests admitted to the relay."}),
 		requests:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_requests_total", Help: "Completed logical requests. Only success and failure count toward health. fetch_404 records missing DeepSeek Fetch targets."}, []string{"model", "channel", "outcome"}),
 		attempts:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_upstream_attempts_total", Help: "Observed upstream attempts including retries, excluding channel tests."}, []string{"model", "channel", "outcome"}),
@@ -93,7 +95,11 @@ func newPrometheusMetrics(secret string) *prometheusMetrics {
 			Name: "new_api_deepseek_http_results_total", Help: "DeepSeek HTTP headers and body terminal results. Cause comes from the original transport error; client_context is an independent observation, not an attribution. Closed bodies without EOF are not successful reads.",
 		}, []string{"stage", "cause", "client_context", "protocol"}),
 	}
-	p.registry.MustRegister(p.active, p.started, p.requests, p.attempts, p.latency, p.ttft, p.generation, p.output, p.tokens, p.requestTokens, p.cache, p.cacheHit, p.cacheHitStart, p.cacheHitDrops, p.cacheHitLastDrop, p.tasks, p.billed, p.refunded, p.upstreamHTTP, p.upstreamEnd,
+	rejections := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_admission_rejections_total", Help: "Relay requests rejected before upstream dispatch by node concurrency or resource limits."}, []string{"reason"})
+	for _, reason := range []string{"user_concurrency_limit_exceeded", "system_cpu_overloaded", "system_memory_overloaded", "system_disk_overloaded"} {
+		p.rejected[reason] = rejections.WithLabelValues(reason)
+	}
+	p.registry.MustRegister(p.active, p.started, rejections, p.requests, p.attempts, p.latency, p.ttft, p.generation, p.output, p.tokens, p.requestTokens, p.cache, p.cacheHit, p.cacheHitStart, p.cacheHitDrops, p.cacheHitLastDrop, p.tasks, p.billed, p.refunded, p.upstreamHTTP, p.upstreamEnd,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "new_api_quota_per_usd", Help: "Configured quota units per billing USD."}, func() float64 { return common.QuotaPerUnit }),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "new_api_usd_to_cny", Help: "Configured CNY display value per billing USD; not a market or historical exchange rate."}, func() float64 {
@@ -213,6 +219,18 @@ func RecordRequestUsage(info *relaycommon.RelayInfo, usage *dto.Usage, exclusive
 		CacheRead: read, CacheWrite: write, Recorded: true,
 	}
 	info.PerformanceCacheHitValid = validCacheHit
+}
+
+// RecordAdmissionRejection keeps pre-relay limits out of model success rates.
+// Only gateway-owned error codes are exported, without user or token labels.
+func RecordAdmissionRejection(reason string) {
+	p := exportedMetrics
+	if p == nil {
+		return
+	}
+	if rejected := p.rejected[reason]; rejected != nil {
+		rejected.Inc()
+	}
 }
 
 // RecordBilledQuota observes a successful financial mutation at its originating

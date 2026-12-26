@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 )
@@ -45,5 +46,6 @@ func checkSystemPerformance() *types.NewAPIError {
 	if overload == nil {
 		return nil
 	}
+	perfmetrics.RecordAdmissionRejection(overload.Code)
 	return types.NewErrorWithStatusCode(overload, types.ErrorCode(overload.Code), http.StatusServiceUnavailable)
 }

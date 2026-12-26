@@ -1848,16 +1848,36 @@
       "put": {
         "summary": "更新用户",
         "deprecated": false,
-        "description": "👨‍💼 需要管理员权限（Admin）",
+        "description": "需要管理员权限。按节点修改用户并发上限仅限 Root，须提供绑定目标用户的 admin.user.update 一次性验证凭据。",
         "tags": [
           "用户管理"
         ],
-        "parameters": [],
+        "parameters": [
+          {
+            "name": "X-Security-Proof",
+            "in": "header",
+            "description": "修改凭据、权限或并发上限时必填。",
+            "schema": { "type": "string" }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/User"
+                "allOf": [
+                  { "$ref": "#/components/schemas/User" },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "node_concurrency_limits": {
+                        "type": "object",
+                        "description": "节点 ID 对应的并发上限。同一用户在一个节点的全部令牌共享额度。仅提交变更的节点，0 表示取消限制。超限返回 HTTP 429。",
+                        "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+                        "example": { "edge-a": 20, "edge-b": 0 }
+                      }
+                    }
+                  }
+                ]
               }
             }
           }
@@ -1951,7 +1971,7 @@
       "get": {
         "summary": "获取指定用户",
         "deprecated": false,
-        "description": "👨‍💼 需要管理员权限（Admin）",
+        "description": "需要管理员权限。Root 可以从 data.node_concurrency_limits 查看各节点的并发上限，0 表示不限。",
         "tags": [
           "用户管理"
         ],

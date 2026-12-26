@@ -38,6 +38,12 @@ import { PermissionMatrix } from '@/components/permission-matrix'
 import { Button } from '@/components/ui/button'
 import { Combobox } from '@/components/ui/combobox'
 import {
+  FieldSet,
+  FieldLegend,
+  FieldDescription,
+  FieldGroup,
+} from '@/components/ui/field'
+import {
   Form,
   FormControl,
   FormDescription,
@@ -223,6 +229,7 @@ export function UsersMutateDrawer({
 
   const currentQuotaRaw = form.watch('quota_dollars') || 0
   const selectedRole = form.watch('role')
+  const nodeLimits = form.watch('nodeLimits')
   const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
   const canEditDailyLimit = isUpdate && (currentUser?.role ?? 0) >= ROLE.ADMIN
   const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
@@ -278,18 +285,31 @@ export function UsersMutateDrawer({
       ) {
         delete payload.group_access
       }
-      // Account credentials and permissions use the existing one-time verification.
+      if (isUpdate && canEditAdminPermissions && data.nodeLimits) {
+        const changed = data.nodeLimits.filter(
+          (_, i) => form.getFieldState(`nodeLimits.${i}.limit`).isDirty
+        )
+        if (changed.length) {
+          payload.node_concurrency_limits = Object.fromEntries(
+            changed.map(({ node, limit }) => [node, limit])
+          )
+        }
+      }
+      // Account credentials, access and node limits use a single target-bound proof.
       let proofToken: string | undefined
       if (isUpdate && currentRow) {
         if (
           payload.password ||
           payload.admin_permissions ||
-          payload.group_access
+          payload.group_access ||
+          payload.node_concurrency_limits
         ) {
           const proof = await requestVerification({
             scope: 'admin.user.update',
             context: { user_id: currentRow.id },
-            title: t('Verify to update user credentials'),
+            title: payload.node_concurrency_limits
+              ? t('Verify user changes')
+              : t('Verify to update user credentials'),
             description: t(
               'Confirm your identity before changing the account {{username}}.',
               { username: currentRow.username }
@@ -706,6 +726,58 @@ export function UsersMutateDrawer({
                       )}
                     />
                   )}
+
+                  {isUpdate &&
+                    canEditAdminPermissions &&
+                    loadedUserId === currentRow?.id &&
+                    nodeLimits &&
+                    nodeLimits.length > 0 && (
+                      <FieldSet className='@container gap-2'>
+                        <FieldLegend variant='label'>
+                          {t('Concurrent requests per node')}
+                        </FieldLegend>
+                        <FieldGroup className='grid grid-cols-1 gap-3 @xs:grid-cols-2 @md:grid-cols-3'>
+                          {nodeLimits.map(({ node }, i) => (
+                            <FormField
+                              key={node}
+                              control={form.control}
+                              name={`nodeLimits.${i}.limit`}
+                              render={({ field }) => (
+                                <FormItem>
+                                  <FormLabel className='break-all'>
+                                    {node}
+                                  </FormLabel>
+                                  <FormControl>
+                                    <Input
+                                      type='number'
+                                      inputMode='numeric'
+                                      min={0}
+                                      max={2147483647}
+                                      step={1}
+                                      {...field}
+                                      value={field.value ?? ''}
+                                      onChange={(event) =>
+                                        field.onChange(
+                                          event.target.value === ''
+                                            ? null
+                                            : event.target.valueAsNumber
+                                        )
+                                      }
+                                    />
+                                  </FormControl>
+                                  <FormMessage />
+                                </FormItem>
+                              )}
+                            />
+                          ))}
+                        </FieldGroup>
+                        <FieldDescription>
+                          {t(
+                            'All keys share the limit on each node. Use 0 for unlimited. Excess requests return HTTP 429.'
+                          )}
+                        </FieldDescription>
+                      </FieldSet>
+                    )}
 
                   <FormField
                     control={form.control}

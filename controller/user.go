@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -429,6 +431,28 @@ func canManageTargetRole(myRole int, targetRole int) bool {
 	return myRole == common.RoleRootUser || myRole > targetRole
 }
 
+// Only expose request-serving node identifiers, never a sync credential or
+// the background workers that also appear in the system inventory.
+func userConcurrencyNodes(userID int) map[string]int {
+	limits := model.UserConcurrencyLimits(userID)
+	if node := strings.TrimSpace(common.NodeName); node != "" {
+		if _, exists := limits[node]; !exists {
+			limits[node] = 0
+		}
+	}
+	var peers map[string]common.RawMessage
+	if common.UnmarshalJsonStr(os.Getenv("SATELLITE_SYNC_NODES"), &peers) == nil {
+		for node := range peers {
+			if service.ValidSatelliteNodeID(node) {
+				if _, exists := limits[node]; !exists {
+					limits[node] = 0
+				}
+			}
+		}
+	}
+	return limits
+}
+
 func GetUser(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -447,7 +471,9 @@ func GetUser(c *gin.Context) {
 	}
 	user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
 	var access *model.UserGroupAccess
+	var concurrency map[string]int
 	if myRole == common.RoleRootUser {
+		concurrency = userConcurrencyNodes(id)
 		access = &model.UserGroupAccess{Mode: "inherit", Groups: []string{}}
 		if groups, restricted := ratio_setting.GetGroupRatioSetting().UserAllowedGroups.Get(user.Id); restricted {
 			access.Mode = "restricted"
@@ -464,9 +490,10 @@ func GetUser(c *gin.Context) {
 	}
 	common.ApiSuccess(c, struct {
 		*model.User
-		GroupAccess *model.UserGroupAccess     `json:"group_access,omitempty"`
-		DailyQuota  *model.UserDailyQuotaUsage `json:"daily_quota"`
-	}{user, access, dailyQuota})
+		GroupAccess           *model.UserGroupAccess     `json:"group_access,omitempty"`
+		DailyQuota            *model.UserDailyQuotaUsage `json:"daily_quota"`
+		NodeConcurrencyLimits map[string]int             `json:"node_concurrency_limits,omitempty"`
+	}{user, access, dailyQuota, concurrency})
 	return
 }
 
@@ -670,8 +697,9 @@ func GetUserModels(c *gin.Context) {
 func UpdateUser(c *gin.Context) {
 	var request struct {
 		model.User
-		DailyQuotaLimit *int                   `json:"daily_quota_limit"`
-		GroupAccess     *model.UserGroupAccess `json:"group_access"`
+		DailyQuotaLimit       *int                   `json:"daily_quota_limit"`
+		GroupAccess           *model.UserGroupAccess `json:"group_access"`
+		NodeConcurrencyLimits map[string]*int        `json:"node_concurrency_limits"`
 	}
 	err := common.DecodeJson(c.Request.Body, &request)
 	updatedUser := request.User
@@ -711,6 +739,22 @@ func UpdateUser(c *gin.Context) {
 		common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 		return
 	}
+	var limits map[string]int
+	if request.NodeConcurrencyLimits != nil {
+		if myRole != common.RoleRootUser || common.IsSatellite() {
+			common.ApiErrorT(c, "No permission to update users of same or higher permission level")
+			return
+		}
+		known := userConcurrencyNodes(originUser.Id)
+		limits = make(map[string]int, len(request.NodeConcurrencyLimits))
+		for node, n := range request.NodeConcurrencyLimits {
+			if _, ok := known[node]; !ok || n == nil || *n < 0 || *n > math.MaxInt32 {
+				common.ApiErrorT(c, "Invalid parameters")
+				return
+			}
+			limits[node] = *n
+		}
+	}
 	if access := request.GroupAccess; access != nil {
 		if myRole != common.RoleRootUser {
 			common.ApiErrorT(c, "No permission to update users of same or higher permission level")
@@ -740,8 +784,11 @@ func UpdateUser(c *gin.Context) {
 	if request.DailyQuotaLimit != nil {
 		auditParams["daily_quota_limit"] = *request.DailyQuotaLimit
 	}
-	// Credential and permission edits require the same target-bound proof.
-	if updatePassword || updatedUser.AdminPermissions != nil || request.GroupAccess != nil {
+	if limits != nil {
+		auditParams["node_concurrency_limits"] = limits
+	}
+	// One proof binds all sensitive edits to this account.
+	if updatePassword || updatedUser.AdminPermissions != nil || request.GroupAccess != nil || limits != nil {
 		authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserUpdate, service.AdminUserContext{UserID: updatedUser.Id})
 		if authorization == nil {
 			return
@@ -758,6 +805,9 @@ func UpdateUser(c *gin.Context) {
 		}
 		touched, err := updateAdminPermissionsForUserInTx(c, tx, updatedUser.Id, originUser.Role, updatedUser.AdminPermissions)
 		authzTouched = touched
+		if err == nil && limits != nil {
+			err = model.UpdateUserConcurrencyWithTx(tx, updatedUser.Id, limits)
+		}
 		if err != nil || request.GroupAccess == nil {
 			return err
 		}
@@ -775,6 +825,9 @@ func UpdateUser(c *gin.Context) {
 	if request.GroupAccess != nil {
 		// Also republish an unchanged retry after an earlier publication failure.
 		postCommitErr = model.PublishUserGroupAccess()
+	}
+	if limits != nil {
+		postCommitErr = errors.Join(postCommitErr, model.PublishUserConcurrencyLimits())
 	}
 	auditParams["group_access_updated"] = groupAccessChanged
 	if authzTouched {

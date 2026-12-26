@@ -32,7 +32,7 @@ type ModelRequest struct {
 }
 
 func Distribute() func(c *gin.Context) {
-	return func(c *gin.Context) {
+	return WithUserConcurrency(func(c *gin.Context) {
 		var channel *model.Channel
 		defer func() {
 			if c.Writer.Status() >= 400 {
@@ -161,7 +161,7 @@ func Distribute() func(c *gin.Context) {
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			service.RecordChannelAffinity(c, channel.Id)
 		}
-	}
+	})
 }
 
 // noAvailableChannelMessage logs candidate plugin keys under the request ID.

@@ -15,9 +15,59 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSharedUserConcurrency(t *testing.T) {
+	cl, client := useRateLimitMiniRedis(t)
+	now := time.Unix(1798200000, 0)
+	cl.SetTime(now)
+	a := &concurrencyCounter{active: make(map[string]int)}
+	b := &concurrencyCounter{active: make(map[string]int)}
+	first := a.acquire(t.Context(), client, "one", 8, 1)
+	require.NotNil(t, first)
+	assert.Nil(t, b.acquire(t.Context(), client, "one", 8, 1))
+	other := b.acquire(t.Context(), client, "two", 8, 1)
+	require.NotNil(t, other)
+	other.release()
+	// An overlapping worker cannot displace a long stream when its first
+	// lease would have expired. Renewing never takes a second slot.
+	cl.SetTime(now.Add(userLeaseTTL / 2))
+	first.renew()
+	cl.SetTime(now.Add(userLeaseTTL + time.Second))
+	require.Nil(t, b.acquire(t.Context(), client, "one", 8, 1))
+	second := b.acquire(t.Context(), client, "one", 8, 2)
+	require.NotNil(t, second)
+	first.release()
+	require.Nil(t, a.acquire(t.Context(), client, "one", 8, 1))
+	second.release()
+	last := a.acquire(t.Context(), client, "one", 8, 1)
+	require.NotNil(t, last)
+	last.release()
+	assert.Empty(t, cl.Keys())
+	// A lost worker's expired lease is reclaimed even when the key also
+	// has newer members and Redis has not expired the key itself.
+	require.NoError(t, client.ZAdd(t.Context(), last.key, &redis.Z{Member: "expired", Score: float64(now.UnixMilli())}).Err())
+	next := a.acquire(t.Context(), client, "one", 8, 1)
+	require.NotNil(t, next)
+	next.release()
+	assert.Empty(t, cl.Keys())
+	// A disconnect cancels the relay context, not the release operation.
+	ctx, cancel := context.WithCancel(t.Context())
+	stream := a.acquire(ctx, client, "one", 8, 1)
+	require.NotNil(t, stream)
+	cancel()
+	stream.release()
+	assert.Empty(t, cl.Keys())
+	// Without a shared counter the same process still enforces its cap.
+	held := a.acquire(t.Context(), nil, "one", 8, 1)
+	require.NotNil(t, held)
+	assert.Nil(t, a.acquire(t.Context(), nil, "one", 8, 1))
+	held.release()
+	assert.Empty(t, a.active)
+}
 
 func TestModelRedisRateLimitUsesUTCRegardlessOfLocalTimezone(t *testing.T) {
 	redisServer, redisClient := useRateLimitMiniRedis(t)

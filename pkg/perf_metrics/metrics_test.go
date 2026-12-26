@@ -2366,6 +2366,10 @@ func TestPrometheusExportUsesLiveEventsAndIsolatedCredentials(t *testing.T) {
 		require.True(t, found)
 	}
 	operation_setting.USDExchangeRate = oldExchangeRate
+	RecordAdmissionRejection("user_concurrency_limit_exceeded")
+	RecordAdmissionRejection("system_cpu_overloaded")
+	RecordAdmissionRejection("untrusted-label")
+	assert.Zero(t, metricValue(p.started), "pre-dispatch rejections must not start a model request")
 	finish := BeginGatewayRequest(time.Now())
 	assert.Equal(t, 1.0, metricValue(p.active))
 	finish()
@@ -2444,6 +2448,9 @@ func TestPrometheusExportUsesLiveEventsAndIsolatedCredentials(t *testing.T) {
 	assert.Greater(t, metricValue(p.tokens.WithLabelValues("other", "other", "input")), 0.0)
 	response := httptest.NewRecorder()
 	p.handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/internal/metrics", nil))
+	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="user_concurrency_limit_exceeded"} 1`)
+	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="system_cpu_overloaded"} 1`)
+	assert.NotContains(t, response.Body.String(), "untrusted-label")
 	assert.Contains(t, response.Body.String(), `new_api_request_tokens_count{channel="other",kind="input",model="other"}`)
 	t.Setenv("METRICS_TOKEN", "")
 	response = httptest.NewRecorder()

@@ -1,0 +1,161 @@
+package middleware
+
+import (
+	"context"
+	"math"
+	"net/http"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
+	"github.com/google/uuid"
+)
+
+// One lease covers a single request, including retries and the entire response
+// stream. Redis is local to the node and shared by its overlapping deployments.
+const (
+	userLeaseTTL     = 90 * time.Second
+	userLeaseTimeout = 150 * time.Millisecond
+)
+
+// Redis time keeps expiry and renewal consistent across workers. A repeated
+// acquire for the same member (e.g. a transport retry) is idempotent.
+var reserveUserLease = redis.NewScript(`
+local stamp=redis.call('TIME')
+local now=stamp[1]*1000+math.floor(stamp[2]/1000)
+redis.call('ZREMRANGEBYSCORE',KEYS[1],'-inf',now)
+if not redis.call('ZSCORE',KEYS[1],ARGV[1]) and redis.call('ZCARD',KEYS[1]) >= tonumber(ARGV[2]) then
+  return 0
+end
+redis.call('ZADD',KEYS[1],now+tonumber(ARGV[3]),ARGV[1])
+redis.call('PEXPIRE',KEYS[1],ARGV[3])
+return 1
+`)
+
+type concurrencyCounter struct {
+	mu     sync.Mutex
+	active map[string]int
+}
+
+var localUserRequests = concurrencyCounter{active: make(map[string]int)}
+var lastUserLeaseWarning atomic.Int64
+
+func userLeaseWarning() {
+	now := time.Now().Unix()
+	last := lastUserLeaseWarning.Load()
+	if now-last >= 60 && lastUserLeaseWarning.CompareAndSwap(last, now) {
+		common.SysError(common.LogText("User concurrency tracking could not reach Redis. The local limit remains active."))
+	}
+}
+
+type userLease struct {
+	key, member string
+	client      *redis.Client
+	local       *concurrencyCounter
+	mu          sync.Mutex
+	renewal     *time.Timer
+}
+
+func (pool *concurrencyCounter) acquire(ctx context.Context, client *redis.Client, node string, userID, limit int) *userLease {
+	key := "relay:concurrency:" + node + ":" + strconv.Itoa(userID)
+	pool.mu.Lock()
+	if pool.active[key] >= limit {
+		pool.mu.Unlock()
+		return nil
+	}
+	pool.active[key]++
+	pool.mu.Unlock()
+	lease := &userLease{local: pool, key: key}
+	if client == nil {
+		return lease
+	}
+	id := uuid.NewString()
+	acquireCtx, cancel := context.WithTimeout(ctx, userLeaseTimeout)
+	defer cancel()
+	accepted, err := reserveUserLease.Run(acquireCtx, client, []string{key}, id, limit, userLeaseTTL.Milliseconds()).Int()
+	if err == nil && accepted != 1 {
+		lease.release()
+		return nil
+	}
+	// A Redis outage must not interrupt the relay or its settlement. Keep
+	// counting locally, including requests admitted before the outage.
+	if err != nil {
+		userLeaseWarning()
+	}
+	lease.client, lease.member = client, id
+	lease.mu.Lock()
+	lease.renewal = time.AfterFunc(userLeaseTTL/3, lease.renew)
+	lease.mu.Unlock()
+	return lease
+}
+
+func (l *userLease) renew() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.renewal == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), userLeaseTimeout)
+	defer cancel()
+	// An already running request still occupies a slot after a limit decrease
+	// or a Redis restart. Only new admissions use the current cap.
+	if err := reserveUserLease.Run(ctx, l.client, []string{l.key}, l.member, math.MaxInt32, userLeaseTTL.Milliseconds()).Err(); err != nil {
+		userLeaseWarning()
+	}
+	l.renewal.Reset(userLeaseTTL / 3)
+}
+
+func (l *userLease) release() {
+	if l.client != nil {
+		l.mu.Lock()
+		l.renewal.Stop()
+		l.renewal = nil
+		l.mu.Unlock()
+		// The request context may already be cancelled by a downstream disconnect.
+		ctx, cancel := context.WithTimeout(context.Background(), userLeaseTimeout)
+		defer cancel()
+		if err := l.client.ZRem(ctx, l.key, l.member).Err(); err != nil {
+			userLeaseWarning()
+		}
+	}
+	l.local.mu.Lock()
+	l.local.active[l.key]--
+	if l.local.active[l.key] == 0 {
+		delete(l.local.active, l.key)
+	}
+	l.local.mu.Unlock()
+}
+
+// WithUserConcurrency runs after authentication, before channel selection,
+// retries and billing. Responses WebSocket calls enter once per response.create.
+func WithUserConcurrency(next gin.HandlerFunc) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id := c.GetInt("id")
+		node := common.NodeName
+		limit := model.UserConcurrencyLimit(id, node)
+		if limit <= 0 || (c.Request.Method != http.MethodPost && c.Request.URL.Path != "/v1/realtime" && c.Request.URL.Path != "/v1/tools/tts") {
+			next(c)
+			return
+		}
+		var client *redis.Client
+		if common.RedisEnabled {
+			client = common.RDB
+		}
+		lease := localUserRequests.acquire(c.Request.Context(), client, node, id, limit)
+		if lease == nil {
+			perfmetrics.RecordAdmissionRejection("user_concurrency_limit_exceeded")
+			c.Header("Retry-After", "1")
+			abortWithOpenAiMessage(c, http.StatusTooManyRequests, i18n.T(c, i18n.MsgUserConcurrencyLimit, map[string]any{"Max": limit}), "user_concurrency_limit_exceeded")
+			return
+		}
+		defer lease.release()
+		next(c)
+	}
+}

@@ -33,7 +33,21 @@ import { userGroupAccessSchema, type UserFormData, type User } from '../types'
 // Form Schema
 // ============================================================================
 
+const invalidConcurrency = 'Enter a non-negative whole number.'
+
 export const userFormSchema = z.object({
+  nodeLimits: z
+    .array(
+      z.object({
+        node: z.string(),
+        limit: z
+          .number({ error: invalidConcurrency })
+          .int(invalidConcurrency)
+          .min(0, invalidConcurrency)
+          .max(2147483647, invalidConcurrency),
+      })
+    )
+    .optional(),
   username: z.string().min(1, 'Username is required'),
   display_name: z.string().optional(),
   password: z.string().optional(),
@@ -133,6 +147,10 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
     group: user.group || DEFAULT_GROUP,
     remark: user.remark || '',
     group_access: user.group_access,
+    // Keep node IDs as values. A dot in a hostname must not become a form path.
+    nodeLimits: Object.entries(user.node_concurrency_limits ?? {}).map(
+      ([node, limit]) => ({ node, limit })
+    ),
     admin_permissions: user.admin_permissions ?? {},
   }
 }

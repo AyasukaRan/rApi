@@ -59,7 +59,8 @@ function renderPermissions(
   allowed?: boolean,
   dailyQuotaLimit?: number,
   groupAccess?: UserGroupAccess,
-  dailyQuota?: UserDailyQuota | null
+  dailyQuota?: UserDailyQuota | null,
+  nodeLimits?: Record<string, number>
 ) {
   useAuthStore
     .getState()
@@ -112,6 +113,7 @@ function renderPermissions(
           daily_quota_limit: dailyQuotaLimit,
           daily_quota: dailyQuota,
           group_access: groupAccess,
+          node_concurrency_limits: nodeLimits,
           admin_permissions:
             allowed === undefined ? {} : { audit: { read: allowed } },
         },
@@ -320,21 +322,100 @@ it.each(['inherit', 'restricted', 'empty'] as const)(
   }
 )
 
+it('root sets one node cap and removes another after verification, preserving other nodes', async () => {
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        proof_token: 'limit-proof',
+        method: '2fa',
+        scope: 'admin.user.update',
+        expires_at: Math.floor(Date.now() / 1000) + 60,
+      },
+    },
+  })
+  renderPermissions(100, undefined, undefined, undefined, undefined, {
+    'node.a': 5,
+    west: 10,
+    east: 3,
+  })
+  const home = await screen.findByRole('spinbutton', { name: 'node.a' })
+  expect(home).toHaveValue(5)
+  const west = screen.getByRole('spinbutton', { name: 'west' })
+  await userEvent.clear(home)
+  await userEvent.type(home, '17')
+  await userEvent.clear(west)
+  await userEvent.type(west, '0')
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  expect(put).not.toHaveBeenCalled()
+  await userEvent.type(
+    await screen.findByLabelText('Authenticator code or backup code'),
+    '123456'
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Verify' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/user/',
+      expect.objectContaining({
+        id: 2,
+        node_concurrency_limits: { 'node.a': 17, west: 0 },
+      }),
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'limit-proof' },
+        singleUseAuthorization: true,
+      })
+    )
+  )
+})
+
+it('does not submit empty or fractional concurrency limits', async () => {
+  const put = vi.spyOn(api, 'put')
+  const post = vi.spyOn(api, 'post')
+  renderPermissions(100, undefined, undefined, undefined, undefined, {
+    west: 2,
+  })
+  const field = await screen.findByRole('spinbutton', { name: 'west' })
+  await userEvent.clear(field)
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  expect(
+    await screen.findByText('Enter a non-negative whole number.')
+  ).toBeInTheDocument()
+  await userEvent.type(field, '2.5')
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  expect(field).toBeInvalid()
+  expect(put).not.toHaveBeenCalled()
+  expect(post).not.toHaveBeenCalled()
+})
+
 it('ordinary administrators cannot edit account group restrictions', async () => {
   const put = vi
     .spyOn(api, 'put')
     .mockResolvedValue({ data: { success: true } })
-  renderPermissions(10, undefined, undefined, {
-    mode: 'restricted',
-    groups: ['vip'],
-  })
+  renderPermissions(
+    10,
+    undefined,
+    undefined,
+    {
+      mode: 'restricted',
+      groups: ['vip'],
+    },
+    undefined,
+    { west: 1 }
+  )
   await screen.findByDisplayValue('Managed admin')
+  expect(
+    screen.queryByRole('spinbutton', { name: 'west' })
+  ).not.toBeInTheDocument()
   expect(
     screen.queryByRole('combobox', { name: 'Group access' })
   ).not.toBeInTheDocument()
   await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
   expect(put.mock.calls[0][1]).not.toHaveProperty('group_access')
+  expect(put.mock.calls[0][1]).not.toHaveProperty('node_concurrency_limits')
 })
 
 it.each([undefined, true])(
