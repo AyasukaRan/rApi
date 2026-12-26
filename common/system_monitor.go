@@ -174,6 +174,14 @@ func GetSystemStatus() SystemStatus {
 	return latestSystemStatus.Load().(SystemStatus)
 }
 
+// TraceCatchUpHasHeadroom is shared by the background spool and uploader.
+// Neither may sample the system synchronously on the request path.
+func (load SystemStatus) TraceCatchUpHasHeadroom(now time.Time) bool {
+	age := now.Sub(load.SampledAt)
+	return age >= 0 && age < systemStatusMaxAge && load.CPUUsage < 80 && load.MemoryUsage < 75 &&
+		!load.CPUOverloaded && !load.MemoryOverloaded
+}
+
 // CheckSystemOverload 返回哨兵应据以熔断的过载项。监控关闭、采样缺失或已超过
 // systemStatusMaxAge 时返回 nil。过载标记来自连续采样，阈值按当前配置复核，
 // 运行时关闭或调高阈值后立即放行，不必等待下一次采样。

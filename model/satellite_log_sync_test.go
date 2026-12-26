@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha3"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -1301,6 +1302,38 @@ func TestSatelliteTraceSpoolCapacityBackpressure(t *testing.T) {
 	satelliteTraceSpoolDiskSpace = func(string) (uint64, uint64, error) { return 32 << 30, 24 << 30, nil }
 	t.Cleanup(func() { satelliteTraceSpoolDiskSpace = previousDiskSpace })
 	body := strings.Repeat("A complete trace: \"quoted\", \\escaped, 中文\n", 4096)
+
+	t.Run("spare CPU keeps the full body readable under the byte cap", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		available := common.SystemStatus{SampledAt: now, CPUUsage: 42, MemoryUsage: 31}
+		var attachment bytes.Buffer
+		enc := base64.NewEncoder(base64.StdEncoding, &attachment)
+		_, err := io.CopyN(enc, sha3.NewSHAKE128(), 3<<20)
+		require.NoError(t, err)
+		require.NoError(t, enc.Close())
+		var history strings.Builder
+		for i := range 4096 {
+			history.WriteString(`{"role":"assistant","content":"Received tool result ` + strconv.Itoa(i) + `"}`)
+		}
+		for _, raw := range [][]byte{[]byte(history.String()), attachment.Bytes()} {
+			original := satelliteTraceSpoolBuffer{limit: 16 << 20, maxBytes: 16 << 20}
+			require.NoError(t, original.compress(raw, now, available))
+			capacity := int64(original.Len() - 1)
+			for _, sample := range []common.SystemStatus{{}, {SampledAt: now.Add(-time.Minute), MemoryUsage: 31}, {SampledAt: now, CPUUsage: 96, MemoryUsage: 31}, {SampledAt: now, MemoryUsage: 92}} {
+				limited := satelliteTraceSpoolBuffer{limit: capacity, maxBytes: capacity * 3, rechecked: true}
+				require.ErrorIs(t, limited.compress(raw, now, sample), errSatelliteTraceSpoolCapacity)
+			}
+			full := satelliteTraceSpoolBuffer{limit: capacity, maxBytes: capacity * 3, rechecked: true}
+			require.NoError(t, full.compress(raw, now, available))
+			require.LessOrEqual(t, int64(full.Len()), capacity)
+			reader, err := gzip.NewReader(&full)
+			require.NoError(t, err)
+			decoded, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			require.NoError(t, reader.Close())
+			require.True(t, bytes.Equal(raw, decoded))
+		}
+	})
 
 	t.Run("a rejected gzip write cannot corrupt the next spool body or its receipt", func(t *testing.T) {
 		dir := t.TempDir()

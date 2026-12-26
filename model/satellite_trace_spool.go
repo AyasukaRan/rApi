@@ -39,6 +39,21 @@ var traceSpoolWriters = sync.Pool{New: func() any {
 	return w
 }}
 
+var compactTraceSpoolWriters = sync.Pool{New: func() any {
+	w, _ := fastgzip.NewWriterLevel(io.Discard, 4)
+	return w
+}}
+
+var largeTraceSpoolWriters = sync.Pool{New: func() any {
+	w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	return w
+}}
+
+type traceSpoolWriter interface {
+	io.WriteCloser
+	Reset(io.Writer)
+}
+
 type satelliteTraceSpoolRef struct {
 	ID             string `json:"id"`
 	Digest         string `json:"digest"`
@@ -63,6 +78,35 @@ type satelliteTraceSpoolBuffer struct {
 	bytes.Buffer
 	limit, maxBytes, maxFiles int64
 	rechecked                 bool
+}
+
+// Only spend spare CPU when the backlog already occupies half the spool.
+// The standard library's fast encoder handles large base64 attachments more
+// densely. All variants remain gzip, including across rollbacks, and the
+// original bytes remain the basis of the receipt.
+func (b *satelliteTraceSpoolBuffer) compress(raw []byte, now time.Time, load common.SystemStatus) error {
+	writers := &traceSpoolWriters
+	if len(raw) >= 128<<10 && b.limit <= b.maxBytes/2 && load.MemoryUsage > 0 && load.TraceCatchUpHasHeadroom(now) {
+		writers = &compactTraceSpoolWriters
+		if len(raw) >= 4<<20 {
+			writers = &largeTraceSpoolWriters
+		}
+	}
+	writer := writers.Get().(traceSpoolWriter)
+	writer.Reset(b)
+	var err error
+	// Keep the gzip checksum work bounded when the spool fills mid-write.
+	for chunk := range slices.Chunk(raw, 32<<10) {
+		if _, err = writer.Write(chunk); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = writer.Close()
+	}
+	writer.Reset(io.Discard)
+	writers.Put(writer)
+	return err
 }
 
 func (buffer *satelliteTraceSpoolBuffer) Write(value []byte) (int, error) {
@@ -335,20 +379,8 @@ func storeSatelliteTraceSpool(body string, maxJSONBytes int, register func(strin
 		limit:  remaining, maxBytes: maxBytes, maxFiles: maxFiles,
 	}
 	raw := common.StringToByteSlice(body)
-	writer := traceSpoolWriters.Get().(*fastgzip.Writer)
-	writer.Reset(&compressed)
-	// Keep the gzip checksum work bounded when the spool fills mid-write.
-	for chunk := range slices.Chunk(raw, 32<<10) {
-		if _, err = writer.Write(chunk); err != nil {
-			break
-		}
-	}
-	if err == nil {
-		err = writer.Close()
-	}
-	writer.Reset(io.Discard)
-	traceSpoolWriters.Put(writer)
-	if err != nil {
+	load := common.GetSystemStatus()
+	if err := compressed.compress(raw, time.Now(), load); err != nil {
 		return "", err
 	}
 	var randomID [32]byte

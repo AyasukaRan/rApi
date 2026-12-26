@@ -564,12 +564,6 @@ func (p *SatelliteSyncProgress) traceFlightWindow(now int64, limit int) int {
 	return 6
 }
 
-func traceCatchUpHasHeadroom(now time.Time, load common.SystemStatus) bool {
-	age := now.Sub(load.SampledAt)
-	return age >= 0 && age < 30*time.Second && load.CPUUsage < 80 && load.MemoryUsage < 75 &&
-		!load.CPUOverloaded && !load.MemoryOverloaded
-}
-
 // The dispatcher owns the window. An encoding reservation counts at its
 // expanded size. Only a completed gzip waiting for a receipt can use the
 // additional allowance. Larger uploads keep counting toward the flight cap.
@@ -593,7 +587,7 @@ func (w traceUploadWindow) canPrepare(now time.Time, flights int, overlapping bo
 	if flights > 6 {
 		budget = 48 << 20
 	}
-	if flights == 12 && w.excess > 0 && traceCatchUpHasHeadroom(now, load) {
+	if flights == 12 && w.excess > 0 && load.TraceCatchUpHasHeadroom(now) {
 		budget += min(w.excess, 32<<20)
 	}
 	if overlapping {
@@ -608,7 +602,7 @@ func (b traceUpload) startInterval(flights int, load common.SystemStatus) time.D
 	if !b.catchUp || b.reserved > 16<<20 {
 		return 250 * time.Millisecond
 	}
-	if flights == 12 && traceCatchUpHasHeadroom(b.started, load) {
+	if flights == 12 && load.TraceCatchUpHasHeadroom(b.started) {
 		return 143 * time.Millisecond
 	}
 	return 167 * time.Millisecond
