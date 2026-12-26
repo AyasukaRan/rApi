@@ -232,6 +232,11 @@ export function UsersMutateDrawer({
   const nodeLimits = form.watch('nodeLimits')
   const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
   const canEditDailyLimit = isUpdate && (currentUser?.role ?? 0) >= ROLE.ADMIN
+  const canEditMinuteLimit =
+    isUpdate &&
+    canEditAdminPermissions &&
+    loadedUserId === currentRow?.id &&
+    form.formState.defaultValues?.minute_billing_dollars !== undefined
   const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
 
   const onSubmit = async (data: UserFormValues) => {
@@ -255,6 +260,15 @@ export function UsersMutateDrawer({
         currentRow?.id,
         permissionCatalog
       )
+      if (
+        canEditMinuteLimit &&
+        form.getFieldState('minute_billing_dollars').isDirty &&
+        data.minute_billing_dollars !== undefined
+      ) {
+        payload.minute_billing_limit = parseQuotaFromDollars(
+          data.minute_billing_dollars
+        )
+      }
       if (
         canEditDailyLimit &&
         form.getFieldState('daily_quota_dollars').isDirty &&
@@ -295,19 +309,22 @@ export function UsersMutateDrawer({
           )
         }
       }
-      // Account credentials, access and node limits use a single target-bound proof.
+      // Account credentials, access and limits use a single target-bound proof.
       let proofToken: string | undefined
       if (isUpdate && currentRow) {
+        const changesLimits =
+          payload.minute_billing_limit !== undefined ||
+          !!payload.node_concurrency_limits
         if (
           payload.password ||
           payload.admin_permissions ||
           payload.group_access ||
-          payload.node_concurrency_limits
+          changesLimits
         ) {
           const proof = await requestVerification({
             scope: 'admin.user.update',
             context: { user_id: currentRow.id },
-            title: payload.node_concurrency_limits
+            title: changesLimits
               ? t('Verify user changes')
               : t('Verify to update user credentials'),
             description: t(
@@ -675,57 +692,78 @@ export function UsersMutateDrawer({
                     )}
                   />
 
-                  {canEditDailyLimit && (
-                    <FormField
-                      control={form.control}
-                      name='daily_quota_dollars'
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>
-                            {t('Daily billing limit ({{currency}})', {
-                              currency: currencyLabel,
-                            })}
-                          </FormLabel>
-                          <FormControl>
-                            <Input
-                              type='number'
-                              min={0}
-                              step={tokensOnly ? 1 : 0.000001}
-                              placeholder='0'
-                              {...field}
-                              value={field.value ?? ''}
-                              onChange={(event) =>
-                                field.onChange(
-                                  event.target.value === ''
-                                    ? undefined
-                                    : event.target.valueAsNumber
-                                )
-                              }
-                            />
-                          </FormControl>
-                          <FormDescription>
-                            {t(
-                              '0 = unlimited. Includes subscription and free-allowance usage. Resets at 00:00 Beijing time; in-flight requests may settle above the limit.'
+                  {(
+                    ['daily_quota_dollars', 'minute_billing_dollars'] as const
+                  ).map((name) => {
+                    const minute = name === 'minute_billing_dollars'
+                    if (minute ? !canEditMinuteLimit : !canEditDailyLimit) {
+                      return null
+                    }
+                    const emptyValue = minute ? null : undefined
+                    return (
+                      <FormField
+                        control={form.control}
+                        key={name}
+                        name={name}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>
+                              {minute
+                                ? t(
+                                    'Spending limit per minute ({{currency}})',
+                                    { currency: currencyLabel }
+                                  )
+                                : t('Daily billing limit ({{currency}})', {
+                                    currency: currencyLabel,
+                                  })}
+                            </FormLabel>
+                            <FormControl>
+                              <Input
+                                type='number'
+                                min={0}
+                                step={tokensOnly ? 1 : 0.000001}
+                                placeholder='0'
+                                {...field}
+                                value={field.value ?? ''}
+                                onChange={(event) =>
+                                  field.onChange(
+                                    event.target.value === ''
+                                      ? emptyValue
+                                      : event.target.valueAsNumber
+                                  )
+                                }
+                              />
+                            </FormControl>
+                            <FormDescription>
+                              {minute
+                                ? t(
+                                    'All nodes and keys share the last 60 seconds of settled charges. New requests return 429 at the limit. Use 0 for unlimited.'
+                                  )
+                                : t(
+                                    '0 = unlimited. Includes subscription and free-allowance usage. Resets at 00:00 Beijing time; in-flight requests may settle above the limit.'
+                                  )}
+                            </FormDescription>
+                            <FormMessage />
+                            {!minute && (
+                              <UserDailyQuota
+                                daily={
+                                  dailyQuotaQuery.isError
+                                    ? null
+                                    : dailyQuotaQuery.data
+                                }
+                                loading={
+                                  loadingDailyQuota ||
+                                  (dailyQuotaQuery.isFetching &&
+                                    !dailyQuotaQuery.data?.ready)
+                                }
+                                onRetry={() => void dailyQuotaQuery.refetch()}
+                              />
                             )}
-                          </FormDescription>
-                          <FormMessage />
-                          <UserDailyQuota
-                            daily={
-                              dailyQuotaQuery.isError
-                                ? null
-                                : dailyQuotaQuery.data
-                            }
-                            loading={
-                              loadingDailyQuota ||
-                              (dailyQuotaQuery.isFetching &&
-                                !dailyQuotaQuery.data?.ready)
-                            }
-                            onRetry={() => void dailyQuotaQuery.refetch()}
-                          />
-                        </FormItem>
-                      )}
-                    />
-                  )}
+                          </FormItem>
+                        )}
+                      />
+                    )
+                  })}
 
                   {isUpdate &&
                     canEditAdminPermissions &&

@@ -35,6 +35,17 @@ import { userGroupAccessSchema, type UserFormData, type User } from '../types'
 
 const invalidConcurrency = 'Enter a non-negative whole number.'
 
+function billingLimit(message: string) {
+  return z
+    .number({ error: message })
+    .min(0, message)
+    .refine((amount) => {
+      const quota = parseQuotaFromDollars(amount)
+      return Number.isSafeInteger(quota) && (amount === 0 || quota > 0)
+    }, message)
+    .optional()
+}
+
 export const userFormSchema = z.object({
   nodeLimits: z
     .array(
@@ -53,14 +64,12 @@ export const userFormSchema = z.object({
   password: z.string().optional(),
   role: z.number().optional(),
   quota_dollars: z.number().min(0).optional(),
-  daily_quota_dollars: z
-    .number()
-    .min(0, 'Daily billing limit must be a non-negative quota')
-    .refine((amount) => {
-      const quota = parseQuotaFromDollars(amount)
-      return Number.isSafeInteger(quota) && (amount === 0 || quota > 0)
-    }, 'Daily billing limit must be a non-negative quota')
-    .optional(),
+  daily_quota_dollars: billingLimit(
+    'Daily billing limit must be a non-negative quota'
+  ),
+  minute_billing_dollars: billingLimit(
+    'Enter a valid amount or 0 for unlimited.'
+  ),
   group: z.string().optional(),
   remark: z.string().optional(),
   group_access: userGroupAccessSchema.optional(),
@@ -144,6 +153,10 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
     role: user.role,
     quota_dollars: quotaUnitsToDollars(user.quota),
     daily_quota_dollars: quotaUnitsToDollars(user.daily_quota_limit ?? 0),
+    minute_billing_dollars:
+      user.minute_billing_limit === undefined
+        ? undefined
+        : quotaUnitsToDollars(user.minute_billing_limit),
     group: user.group || DEFAULT_GROUP,
     remark: user.remark || '',
     group_access: user.group_access,

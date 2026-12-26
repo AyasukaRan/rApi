@@ -111,6 +111,7 @@ function renderPermissions(
         data: {
           ...target,
           daily_quota_limit: dailyQuotaLimit,
+          minute_billing_limit: 500_000,
           daily_quota: dailyQuota,
           group_access: groupAccess,
           node_concurrency_limits: nodeLimits,
@@ -371,6 +372,64 @@ it('root sets one node cap and removes another after verification, preserving ot
   )
 })
 
+it.each([
+  ['14', 1_000_000],
+  ['0', 0],
+] as const)(
+  'verifies the account-wide minute limit before saving %s CNY',
+  async (input, units) => {
+    useSystemConfigStore.getState().setConfig({
+      currency: {
+        ...DEFAULT_CURRENCY_CONFIG,
+        quotaDisplayType: 'CNY',
+        quotaPerUnit: 500_000,
+        usdExchangeRate: 7,
+      },
+    })
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    vi.spyOn(api, 'post').mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          proof_token: 'minute-proof',
+          method: '2fa',
+          scope: 'admin.user.update',
+          expires_at: Math.floor(Date.now() / 1000) + 60,
+        },
+      },
+    })
+    renderPermissions(100)
+    const field = await screen.findByRole('spinbutton', {
+      name: /Spending limit per minute/,
+    })
+    expect(field).toHaveValue(7)
+    await userEvent.clear(field)
+    await userEvent.type(field, input)
+    await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    expect(put).not.toHaveBeenCalled()
+    await userEvent.type(
+      await screen.findByLabelText('Authenticator code or backup code'),
+      '123456'
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Verify' }))
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith(
+        '/api/user/',
+        expect.objectContaining({ id: 2, minute_billing_limit: units }),
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'minute-proof' },
+          singleUseAuthorization: true,
+        })
+      )
+    )
+    expect(put.mock.calls[0][1]).not.toHaveProperty('daily_quota_limit')
+    expect(put.mock.calls[0][1]).not.toHaveProperty('node_concurrency_limits')
+    expect(put.mock.calls[0][1]).not.toHaveProperty('quota')
+  }
+)
+
 it('does not submit empty or fractional concurrency limits', async () => {
   const put = vi.spyOn(api, 'put')
   const post = vi.spyOn(api, 'post')
@@ -410,11 +469,15 @@ it('ordinary administrators cannot edit account group restrictions', async () =>
     screen.queryByRole('spinbutton', { name: 'west' })
   ).not.toBeInTheDocument()
   expect(
+    screen.queryByRole('spinbutton', { name: /Spending limit per minute/ })
+  ).not.toBeInTheDocument()
+  expect(
     screen.queryByRole('combobox', { name: 'Group access' })
   ).not.toBeInTheDocument()
   await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
   expect(put.mock.calls[0][1]).not.toHaveProperty('group_access')
+  expect(put.mock.calls[0][1]).not.toHaveProperty('minute_billing_limit')
   expect(put.mock.calls[0][1]).not.toHaveProperty('node_concurrency_limits')
 })
 

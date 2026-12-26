@@ -78,6 +78,7 @@ export const userSchema = z.object({
   quota: z.number(),
   used_quota: z.number(),
   daily_quota_limit: z.number().optional(),
+  minute_billing_limit: z.number().int().nonnegative().optional(),
   daily_quota: userDailyQuotaSchema.nullable().optional(),
   subscriptions: z.array(userSubscriptionSummarySchema).optional(),
   request_count: z.number(),
@@ -159,6 +160,7 @@ export interface UserFormData {
   role?: number // Only used when creating user
   quota?: number // Only used when updating user
   daily_quota_limit?: number // Admin-only update; 0 disables the daily limit
+  minute_billing_limit?: number // Root only, quota units across all nodes
   group?: string // Only used when updating user
   remark?: string // Only used when updating user
   group_access?: UserGroupAccess
