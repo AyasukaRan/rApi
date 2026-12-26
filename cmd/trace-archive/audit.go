@@ -70,59 +70,15 @@ func (j job) audit(ctx context.Context, c *catalog, bucket int64) (auditResult, 
 	regions := make(map[part][]auditEntry)
 	// Both sources must be covered before a retirement pass is allowed.
 	for k, kind := range j.sources() {
-		q := j.source(ctx, bucket, kind)
-		if kind == chunks {
-			q = q.Select("owner,digest,size")
-		} else if kind == details {
-			q = q.Select(detailColumns)
-		} else {
-			q = q.Select("id,trace_id,seq,body")
-		}
-		rows, err := q.Rows()
-		if err != nil {
-			return result, err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var ref tracearchive.Reference
-			var scope, digest string
-			var size int
-			if kind == chunks {
-				if err := rows.Scan(&scope, &digest, &size); err != nil {
-					return result, err
-				}
-				if size <= 0 || size > tracearchive.MaxChunk {
-					return result, tracearchive.ErrInvalid
-				}
-				result.Chunks++
-			} else if kind == details {
-				var raw []byte
-				ref, raw, err = scanDetail(rows)
-				if err != nil {
-					return result, err
-				}
-				size = len(raw)
-				result.Legs++
-			} else {
-				var id, seq int
-				var traceID string
-				var raw []byte
-				if err := rows.Scan(&id, &traceID, &seq, &raw); err != nil {
-					return result, err
-				}
-				scope = tracearchive.LegScope(traceID, seq, id)
-				digest = hashString(raw)
-				size = len(raw)
-				if size <= 0 || size > tracearchive.MaxBody {
-					return result, tracearchive.ErrInvalid
-				}
-				result.Legs++
+		for record, err := range j.records(ctx, bucket, kind, false) {
+			if err != nil {
+				return result, err
 			}
-			if kind != details {
-				ref, err = tracearchive.NewReference(scope, digest)
-				if err != nil {
-					return result, err
-				}
+			ref, size := record.ref, record.size
+			if kind == chunks {
+				result.Chunks++
+			} else {
+				result.Legs++
 			}
 			loc, ok, err := c.find(ref.Key())
 			if err != nil {
@@ -137,12 +93,6 @@ func (j job) audit(ctx context.Context, c *catalog, bucket int64) (auditResult, 
 			if result.sample[k] == (tracearchive.Reference{}) {
 				result.sample[k] = ref
 			}
-		}
-		if err = rows.Err(); err != nil {
-			return result, err
-		}
-		if err = rows.Close(); err != nil {
-			return result, err
 		}
 	}
 	for p, entries := range regions {

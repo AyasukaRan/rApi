@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"errors"
+	"iter"
 	"log"
 	"time"
 
@@ -56,14 +56,6 @@ func (j job) sources() [2]string {
 const pendingDetails = "COALESCE(body_encoding, '') NOT IN ('s3_detail_v2','s3_empty_v2') AND (headers <> '' OR body <> '')"
 const detailColumns = "id,trace_id,seq,created_at,COALESCE(headers,''),COALESCE(body,''),COALESCE(body_encoding,'')"
 
-func scanDetail(rows *sql.Rows) (tracearchive.Reference, []byte, error) {
-	var t model.RequestTrace
-	if err := rows.Scan(&t.Id, &t.TraceId, &t.Seq, &t.CreatedAt, &t.Headers, &t.Body, &t.BodyEncoding); err != nil {
-		return tracearchive.Reference{}, nil, err
-	}
-	return t.ArchiveDetail()
-}
-
 func (j job) source(ctx context.Context, bucket int64, kind string) *gorm.DB {
 	db := j.db.WithContext(ctx)
 	if kind == chunks {
@@ -78,6 +70,135 @@ func (j job) source(ctx context.Context, bucket int64, kind string) *gorm.DB {
 	}
 	return db.Model(&model.RequestTrace{}).Where("created_at >= ? AND created_at < ?", bucket, bucket+tracearchive.Day).
 		Where("(body_encoding IS NULL OR body_encoding = '') AND body IS NOT NULL AND body <> ''")
+}
+
+type archiveRecord struct {
+	ref  tracearchive.Reference
+	data []byte
+	size int
+}
+
+type sourceCursor struct {
+	owner, digest string
+	createdAt     int64
+	id            int
+}
+
+// Don't pin a transaction snapshot while compressing, throttling or waiting
+// for object storage. Each page is materialized and closed before it is used.
+// Late arrivals behind a cursor stay in SQL: audit scans independently and
+// retirement still requires a verified reference for each individual row.
+func (j job) records(ctx context.Context, bucket int64, kind string, withData bool) iter.Seq2[archiveRecord, error] {
+	return func(yield func(archiveRecord, error) bool) {
+		var cursor sourceCursor
+		limit := 128
+		if kind == chunks {
+			limit = 1024
+		}
+		page := make([]archiveRecord, 0, limit)
+		for {
+			var err error
+			page, err = cursor.readPage(j.source(ctx, bucket, kind), bucket, kind, withData, page[:0])
+			if err != nil {
+				yield(archiveRecord{}, err)
+				return
+			}
+			if len(page) == 0 {
+				return
+			}
+			for _, record := range page {
+				if err := ctx.Err(); err != nil {
+					yield(archiveRecord{}, err)
+					return
+				}
+				if !yield(record, nil) {
+					return
+				}
+			}
+			clear(page)
+		}
+	}
+}
+
+func (c *sourceCursor) readPage(q *gorm.DB, bucket int64, kind string, withData bool, page []archiveRecord) ([]archiveRecord, error) {
+	if kind == chunks {
+		columns := "owner,digest,size"
+		if withData {
+			columns += ",data"
+		}
+		if c.owner != "" {
+			q = q.Where("(owner, bucket, digest) > (?, ?, ?)", c.owner, bucket, c.digest)
+		}
+		q = q.Select(columns).Order("owner,digest")
+	} else {
+		columns := "id,trace_id,seq,created_at,body"
+		if kind == details {
+			columns = detailColumns
+		}
+		if c.id != 0 {
+			q = q.Where("(created_at, id) > (?, ?)", c.createdAt, c.id)
+		}
+		q = q.Select(columns).Order("created_at,id")
+	}
+	rows, err := q.Limit(cap(page)).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	// Large inline bodies can exceed a normal page on their own. Always
+	// advance at least one row, then resume from the last row actually used.
+	var bytesRead int
+	for bytesRead < 8<<20 && rows.Next() {
+		var record archiveRecord
+		switch kind {
+		case chunks:
+			if withData {
+				err = rows.Scan(&c.owner, &c.digest, &record.size, &record.data)
+			} else {
+				err = rows.Scan(&c.owner, &c.digest, &record.size)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if record.size < 1 || record.size > tracearchive.MaxChunk || len(record.data) > 64<<10 {
+				return nil, tracearchive.ErrInvalid
+			}
+			record.ref, err = tracearchive.NewReference(c.owner, c.digest)
+		case details:
+			var t model.RequestTrace
+			if err := rows.Scan(&t.Id, &t.TraceId, &t.Seq, &t.CreatedAt, &t.Headers, &t.Body, &t.BodyEncoding); err != nil {
+				return nil, err
+			}
+			c.id, c.createdAt = t.Id, t.CreatedAt
+			record.ref, record.data, err = t.ArchiveDetail()
+			record.size = len(record.data)
+		case legs:
+			var traceID string
+			var seq int
+			if err := rows.Scan(&c.id, &traceID, &seq, &c.createdAt, &record.data); err != nil {
+				return nil, err
+			}
+			record.size = len(record.data)
+			if c.id <= 0 || record.size == 0 || record.size > tracearchive.MaxBody {
+				return nil, tracearchive.ErrInvalid
+			}
+			record.ref, err = tracearchive.NewReference(tracearchive.LegScope(traceID, seq, c.id), hashString(record.data))
+		default:
+			return nil, tracearchive.ErrInvalid
+		}
+		if err != nil {
+			return nil, err
+		}
+		bytesRead += len(record.data)
+		if !withData {
+			record.data = nil
+		}
+		page = append(page, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return page, rows.Close()
 }
 
 // A bounded in-memory copy is only used during an offline bulk scan. The online
@@ -121,21 +242,7 @@ func (j job) stage(ctx context.Context, bucket int64, kind string) (stats, error
 		return st, err
 	}
 	b := builder{store: j.s, root: j.dir, bucket: bucket, rate: j.rate, started: time.Now()}
-	q := j.source(ctx, bucket, kind)
-	if kind == chunks {
-		q = q.Select("owner, digest, size, data")
-	} else if kind == details {
-		q = q.Select(detailColumns)
-	} else {
-		q = q.Select("id, trace_id, seq, body")
-	}
-	rows, err := q.Rows()
-	if err != nil {
-		return st, err
-	}
-	defer rows.Close()
-	// Verify small groups on separate CPU lanes with a single SQL cursor
-	// and a single pack writer. The archive order remains the scan order.
+	// Verify small groups in parallel and keep one ordered pack writer.
 	var refs []tracearchive.Reference
 	var batch []auditEntry
 	var buffer []byte
@@ -160,46 +267,11 @@ func (j job) stage(ctx context.Context, bucket int64, kind string) (stats, error
 		return st, err
 	}
 	compressed := make([]byte, base64.StdEncoding.DecodedLen(64<<10))
-	for rows.Next() {
-		if err = ctx.Err(); err != nil {
+	for record, err := range j.records(ctx, bucket, kind, true) {
+		if err != nil {
 			return st, err
 		}
-		var source []byte
-		var ref tracearchive.Reference
-		var scope, digest string
-		var size int
-		if kind == chunks {
-			if err = rows.Scan(&scope, &digest, &size, &source); err != nil {
-				return st, err
-			}
-			if size < 1 || size > tracearchive.MaxChunk || len(source) > 64<<10 {
-				return st, tracearchive.ErrInvalid
-			}
-		} else if kind == details {
-			ref, source, err = scanDetail(rows)
-			if err != nil {
-				return st, err
-			}
-			size = len(source)
-		} else {
-			var id, seq int
-			var traceID string
-			if err = rows.Scan(&id, &traceID, &seq, &source); err != nil {
-				return st, err
-			}
-			if id <= 0 || len(source) == 0 || len(source) > tracearchive.MaxBody {
-				return st, tracearchive.ErrInvalid
-			}
-			scope = tracearchive.LegScope(traceID, seq, id)
-			digest = hashString(source)
-			size = len(source)
-		}
-		if kind != details {
-			ref, err = tracearchive.NewReference(scope, digest)
-			if err != nil {
-				return st, err
-			}
-		}
+		ref, source, size := record.ref, record.data, record.size
 		st.Scanned++
 		if _, known, err := cat.find(ref.Key()); err != nil {
 			return st, err
@@ -238,12 +310,6 @@ func (j job) stage(ctx context.Context, bucket int64, kind string) (stats, error
 		if st.Scanned%250000 == 0 {
 			log.Printf("stage progress bucket=%d kind=%s rows=%d objects=%d bytes=%d", bucket, kind, st.Scanned, b.objects, b.packed)
 		}
-	}
-	if err = rows.Err(); err != nil {
-		return st, err
-	}
-	if err = rows.Close(); err != nil {
-		return st, err
 	}
 	if err := flushChunks(); err != nil {
 		return st, err

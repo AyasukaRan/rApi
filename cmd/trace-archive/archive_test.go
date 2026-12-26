@@ -348,10 +348,10 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	require.NoError(t, model.MigrateRequestTraces())
 	a, b := strings.Repeat("first-context", 697), strings.Repeat("response", 440)
 	digestA, digestB := hashString([]byte(a)), hashString([]byte(b))
-	// Span one retirement page within an owner and cross to another
-	// owner with the same digest. Both scoped references must survive.
+	// Cross a read and a retirement page within one owner, then change
+	// owners with the same digest. Both scoped references must survive.
 	bodies := []string{a, b}
-	for i := range 192 {
+	for i := range 1024 {
 		bodies = append(bodies, "page boundary "+strconv.Itoa(i))
 	}
 	var sources []model.RequestTracePayloadChunk
@@ -379,6 +379,23 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	require.NoError(t, db.Create(&inline).Error)
 	require.NoError(t, model.MigrateRequestTraces())
 	j := job{db: db, s: s, dir: filepath.Join(root, "index"), socket: socket}
+	// The consumer can wait on S3 indefinitely without retaining a SQL
+	// snapshot. Cancellation before the next upload leaves every row hot.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var first int
+	var scanErr error
+	for _, err := range j.records(cancelCtx, day, chunks, true) {
+		if err != nil {
+			scanErr = err
+			break
+		}
+		require.Zero(t, pool.Stats().InUse)
+		first++
+		cancel()
+	}
+	require.ErrorIs(t, scanErr, context.Canceled)
+	require.Equal(t, 1, first)
 	_, err = j.stage(ctx, time.Now().Unix()/tracearchive.Day*tracearchive.Day, chunks)
 	require.Error(t, err)
 	for _, kind := range []string{chunks, legs} {
@@ -495,6 +512,30 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	require.NoError(t, db.Create(&fresh).Error)
 	empty := model.RequestTrace{TraceId: "fresh", Seq: 2, CreatedAt: hour + 31, Headers: headers}
 	require.NoError(t, db.Create(&empty).Error)
+	// A detail page can end in the middle of one timestamp. An older
+	// timestamp with a higher ID must not cause the next page to skip rows.
+	sameTime := make([]model.RequestTrace, 129)
+	for i := range sameTime {
+		sameTime[i] = model.RequestTrace{TraceId: "page", Seq: i + 1, CreatedAt: hour + 17, Body: "message " + strconv.Itoa(i)}
+	}
+	require.NoError(t, db.CreateInBatches(sameTime, 20).Error)
+	for _, withData := range []bool{true, false} {
+		n := 0
+		for record, err := range j.records(ctx, day, legs, withData) {
+			require.NoError(t, err)
+			require.Zero(t, pool.Stats().InUse)
+			require.Less(t, n, len(sameTime))
+			body := []byte(sameTime[n].Body)
+			require.True(t, record.ref.Valid(body))
+			if withData {
+				assert.Equal(t, body, record.data)
+			} else {
+				assert.Empty(t, record.data)
+			}
+			n++
+		}
+		require.Equal(t, len(sameTime), n)
+	}
 	picked, err := hourly.pendingHour(ctx, day, hour+tracearchive.Hour)
 	require.NoError(t, err)
 	require.Equal(t, hour, picked)
@@ -507,6 +548,7 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	cat := catalog{root: j.dir}
 	proof, err := hourly.audit(ctx, &cat, hour)
 	require.NoError(t, err)
+	require.EqualValues(t, len(sameTime)+2, proof.Legs)
 	postAudit := hourChunk
 	postAudit.Owner = "u:416"
 	require.NoError(t, db.Create(&postAudit).Error)
@@ -537,6 +579,9 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	require.Len(t, restored, 2)
 	assert.Equal(t, a, restored[0].Body)
 	assert.Empty(t, restored[1].Body)
+	page, err := model.GetRequestTraceLegContext(ctx, "page", sameTime[len(sameTime)-1].Seq)
+	require.NoError(t, err)
+	assert.Equal(t, sameTime[len(sameTime)-1].Body, page.Body)
 	gotAll, err = model.GetRequestTraces(trace.TraceId)
 	require.NoError(t, err)
 	require.Len(t, gotAll, 3)
@@ -660,7 +705,7 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	require.Error(t, err)
 	_, err = model.GetRequestTraceMetadata(trace.TraceId)
 	require.Error(t, err)
-	require.NoError(t, db.Where("trace_id IN ?", []string{trace.TraceId, "fresh", "receipt-fixture"}).Delete(&model.RequestTrace{}).Error)
+	require.NoError(t, db.Where("trace_id IN ?", []string{trace.TraceId, "fresh", "receipt-fixture", "page"}).Delete(&model.RequestTrace{}).Error)
 	require.NoError(t, j.expire(ctx, time.Unix(day+400*tracearchive.Day, 0)))
 	var remaining int
 	var receiptKeys []*string
