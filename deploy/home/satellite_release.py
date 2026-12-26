@@ -14,6 +14,7 @@ import time
 import urllib.parse
 
 import edge_switch
+import satellite_handoff
 from rolling_release import WRITE_FAILURES, check, command, drain_dashboard_streams, environment, inspect, json_bytes, observability_environment, private_write, read_json, valid_image_version
 
 PROJECT = Path('/data/new-api-us2')
@@ -82,20 +83,13 @@ def maintenance_config():
 
 def route(slot):
     check(slot in PORTS and ROLLOUT.is_dir() and not ROLLOUT.is_symlink(), 'invalid_route')
-    if slot == 'blue':
-        private_write(ACTIVE, b'blue\n')
-    else:
-        ACTIVE.unlink(missing_ok=True)
-        descriptor = os.open(ROLLOUT, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+    previous = current_slot()
+    if previous != slot:
+        satellite_handoff.select_slot(ACTIVE, previous, slot)
 
 
 def current_slot():
-    check(not ACTIVE.is_symlink(), 'unsafe_route_marker')
-    return 'blue' if ACTIVE.exists() else 'green'
+    return satellite_handoff.selected_slot(ACTIVE)
 
 
 def validate_runtime(item):
@@ -470,11 +464,23 @@ class SatelliteRollout:
             self.save('complete', bootstrap_gap_seconds=time.time() - self.state['bootstrap_gap_started'])
             return True
         if phase == 'switch':
-            self.ready(new)
+            self.ready(old)
             check(current_slot() in (old['slot'], new['slot']), 'serving_route_changed')
-            route(new['slot'])
-            self.record_active(new)
-            self.save('drain')
+            try:
+                self.ready(new)
+                route(new['slot'])
+                self.ready(new)
+                self.record_active(new)
+                self.save('drain')
+            except BaseException:
+                if current_slot() == old['slot']:
+                    raise
+                self.guard_trace_spool_rollback()
+                self.ready(old)
+                route(old['slot'])
+                self.record_active(old)
+                self.save('rollback_drain', quiet_since=None, term_target=None)
+                raise
             phase = 'drain'
         if phase == 'drain':
             check(current_slot() == new['slot'], 'serving_route_changed')

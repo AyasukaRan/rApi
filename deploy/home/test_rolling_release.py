@@ -12,11 +12,12 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import rolling_release as release
 import frontend_operations as frontend
 import satellite_release as satellite
+import satellite_handoff as handoff
 import build_receipt as build
 import registry_versions as registry
 
@@ -1360,6 +1361,102 @@ class RollingReleaseTests(unittest.TestCase):
 
 
 class SatelliteReleaseTests(unittest.TestCase):
+    def test_restart_during_switch_restores_healthy_predecessor_before_drain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            flow = object.__new__(satellite.SatelliteRollout)
+            old, new = {'slot': 'blue'}, {'slot': 'green'}
+            flow.state = {'phase': 'switch', 'old': old, 'new': new}
+            flow.guard = Mock()
+            flow.guard_trace_spool_rollback = Mock()
+            flow.ready = Mock(side_effect=[True, RuntimeError('not_ready'), True])
+            flow.record_active, flow.save, flow.terminate = Mock(), Mock(), Mock()
+            # The marker was already flipped before a worker interruption.
+            with patch.object(satellite, 'ROLLOUT', root), patch.object(satellite, 'ACTIVE', root / 'active-blue'):
+                self.assertEqual(satellite.current_slot(), 'green')
+                with self.assertRaisesRegex(RuntimeError, 'not_ready'):
+                    flow.advance()
+                self.assertEqual(satellite.current_slot(), 'blue')
+            flow.guard_trace_spool_rollback.assert_called_once()
+            flow.record_active.assert_called_once_with(old)
+            flow.save.assert_called_once_with('rollback_drain', quiet_since=None, term_target=None)
+            flow.terminate.assert_not_called()
+
+    def test_busy_handoff_never_bounces_back_or_terminates_an_open_stream(self):
+        for source, target in (('blue', 'green'), ('green', 'blue')):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
+                marker = Path(directory) / 'active-blue'
+                if source == 'blue':
+                    marker.write_bytes(b'blue\n')
+                calls, routes = [], []
+                trial = Mock(marker=marker, st={'phase': 'candidate'})
+                trial.save.side_effect = lambda phase, **values: trial.st.update(phase=phase, **values)
+                trial.verify_entry.side_effect = lambda: routes.append(handoff.selected_slot(marker))
+
+                def sample(start):
+                    calls.append(start)
+                    routes.append(handoff.selected_slot(marker))
+                    return {source: dict(ok=20, requests=20, errors=0, **{'5xx': 0}),
+                            target: dict(ok=len(calls) * 850, requests=len(calls) * 850, errors=0, **{'5xx': 0})}
+
+                trial.sample.side_effect = sample
+                now = [0]
+                with patch.object(handoff.time, 'monotonic', side_effect=lambda: now[0]), \
+                        patch.object(handoff.time, 'sleep', side_effect=lambda _: now.__setitem__(0, now[0]+60)), \
+                        patch.object(handoff, 'select_slot', wraps=handoff.select_slot) as switch:
+                    handoff.handoff(trial, source, target)
+                    switch.assert_called_once_with(marker, source, target)
+                self.assertEqual(routes, [target] * 5)
+                self.assertEqual(len(set(calls)), 1)
+                trial.accept.assert_called_once()
+                trial.restore_previous.assert_not_called()
+                trial.terminate.assert_not_called()
+
+    def test_failed_or_interrupted_observation_restores_only_new_requests(self):
+        for reason in ('billing', '5xx', 'interrupted', 'unhealthy', 'publish'):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                marker = Path(directory) / 'active-blue'
+                phase = 'observing' if reason == 'interrupted' else 'candidate'
+                if phase == 'candidate':
+                    marker.write_bytes(b'blue\n')
+                trial = Mock(marker=marker, st={'phase': phase})
+                trial.committed.return_value = False
+                trial.save.side_effect = lambda phase, **values: trial.st.update(phase=phase, **values)
+                trial.restore_previous.side_effect = lambda: handoff.select_slot(marker, 'green', 'blue')
+                if reason == 'unhealthy':
+                    trial.verify_entry.side_effect = RuntimeError('entry_failed')
+                if reason == 'publish':
+                    trial.accept.side_effect = RuntimeError('receipt_failed')
+                trial.sample.return_value = {
+                    'green': {'ok': 1800, 'requests': 1801, '5xx': int(reason == '5xx'), 'errors': 0},
+                    'blue': {'ok': 4, 'requests': 4, '5xx': 0, 'errors': int(reason == 'billing')},
+                }
+                with patch.object(handoff.time, 'monotonic', side_effect=[0, 120, 120, 120]), \
+                        self.assertRaises(RuntimeError):
+                    handoff.handoff(trial, 'blue', 'green')
+                self.assertEqual(handoff.selected_slot(marker), 'blue')
+                trial.restore_previous.assert_called_once()
+                trial.terminate.assert_not_called()
+                if reason != 'publish':
+                    trial.accept.assert_not_called()
+
+    def test_handoff_rejects_stale_marker_and_stalled_accounting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / 'active-blue'
+            trial = Mock(marker=marker, st={'phase': 'candidate'})
+            with self.assertRaisesRegex(RuntimeError, 'stale_handoff'):
+                handoff.handoff(trial, 'blue', 'green')
+            trial.save.assert_not_called()
+            marker.symlink_to('missing')
+            with self.assertRaisesRegex(RuntimeError, 'unsafe_slot_marker'):
+                handoff.handoff(trial, 'green', 'blue')
+            self.assertTrue(marker.is_symlink())
+        live = dict(busy=89, avg_locked=2, max_lock_ms=20, oldest_ms=62, sync_ms=0)
+        handoff.check_database_pressure(live)
+        for degraded in ({'oldest_ms': 4000}, {'max_lock_ms': 1000}, {'sync_ms': 15000}):
+            with self.assertRaisesRegex(RuntimeError, 'settlement_or_sync_stalled'):
+                handoff.check_database_pressure(live | degraded)
+
     def test_satellite_dashboard_drain_only_after_normal_or_rollback_cutover(self):
         old = {'id': 'old-id', 'name': 'old', 'slot': 'blue'}
         new = {'id': 'new-id', 'name': 'new', 'slot': 'green'}
