@@ -168,6 +168,37 @@ func TestSatelliteTraceWireDatabaseMatrix(t *testing.T) {
 			repaired, err := GetRequestTraceLegContext(t.Context(), repairRecord.TraceId, 1)
 			require.NoError(t, err)
 			assert.Equal(t, body, repaired.Body)
+			t.Run("chunk_reuse_stays_in_import_transaction", func(t *testing.T) {
+				event, record := makeEvent(7251, 903)
+				packed, err := encodeSatelliteTraceWire(event.Payload, record, nil)
+				require.NoError(t, err)
+				var envelope satelliteTraceWireEnvelope
+				require.NoError(t, common.Unmarshal(packed, &envelope))
+				require.Greater(t, len(envelope.Chunks), 1)
+				attachments := envelope.Chunks
+				envelope.Chunks = nil
+				reference, err := common.Marshal(envelope)
+				require.NoError(t, err)
+
+				abort := errors.New("abort import after resolving references")
+				err = db.Transaction(func(tx *gorm.DB) error {
+					require.NoError(t, tx.Create(&attachments).Error)
+					state := satelliteTraceWireImport{}
+					payload, _, err := state.normalize(tx, reference)
+					require.NoError(t, err)
+					assert.Equal(t, []byte(event.Payload), payload)
+					return abort
+				})
+				require.ErrorIs(t, err, abort)
+				// A replay without its attachments cannot use rolled-back data.
+				event.Payload = reference
+				require.Error(t, ImportSatelliteTraceEvents(t.Context(), "wire-node", []SatelliteLogEvent{event}))
+				event.Payload = packed
+				require.NoError(t, ImportSatelliteTraceEvents(t.Context(), "wire-node", []SatelliteLogEvent{event}))
+				saved, err := GetRequestTraceLegContext(t.Context(), record.TraceId, 1)
+				require.NoError(t, err)
+				assert.Equal(t, body, saved.Body)
+			})
 			t.Run("references_before_chunk_flush", func(t *testing.T) {
 				for i, format := range []string{"inline", "trace_chunk"} {
 					owner := 970 + i

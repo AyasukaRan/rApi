@@ -185,9 +185,7 @@ func stageRequestTraceBody(db *gorm.DB, trace *RequestTrace, body string, userID
 	for start := 0; start < len(digests); start += requestTraceChunkBatch {
 		batch := digests[start:min(start+requestTraceChunkBatch, len(digests))]
 		var existing []string
-		if err := db.Model(&RequestTracePayloadChunk{}).
-			Where("owner = ? AND bucket = ? AND digest IN ?", owner, manifest.Bucket, batch).
-			Pluck("digest", &existing).Error; err != nil {
+		if err := traceChunkLookup(db, owner, manifest.Bucket, batch, "digest").Scan(&existing).Error; err != nil {
 			return err
 		}
 		for _, digest := range existing {
@@ -316,8 +314,8 @@ func materializeRequestTraceBody(ctx context.Context, trace *RequestTrace) error
 	}
 	for start := 0; start < len(digests); start += requestTraceChunkBatch {
 		batch := digests[start:min(start+requestTraceChunkBatch, len(digests))]
-		stored, err := loadTracePayloadChunks(ctx, manifest.Owner, manifest.Bucket, batch)
-		if err != nil {
+		var stored []RequestTracePayloadChunk
+		if err := traceChunkLookup(LOG_DB.WithContext(ctx), manifest.Owner, manifest.Bucket, batch).Find(&stored).Error; err != nil {
 			return err
 		}
 		for _, chunk := range stored {
@@ -390,21 +388,19 @@ func materializeRequestTraceBody(ctx context.Context, trace *RequestTrace) error
 	return nil
 }
 
-// PostgreSQL can turn a digest IN list into a filter over the owner's entire
-// hour, especially just after archived chunks have been retired. Probe the
-// complete unique key per digest in one round trip. Missing chunks still go
-// through the normal archive and whole-body integrity checks.
-func loadTracePayloadChunks(ctx context.Context, owner string, bucket int64, digests []string) ([]RequestTracePayloadChunk, error) {
-	var stored []RequestTracePayloadChunk
-	db := LOG_DB.WithContext(ctx)
+// A new hourly partition can lack statistics. PostgreSQL may then scan the
+// owner's entire hour for every IN list. Seek each complete key in one round
+// trip, on the caller's transaction. Writers only need the digest column.
+func traceChunkLookup(db *gorm.DB, owner string, bucket int64, digests []string, columns ...string) *gorm.DB {
 	query := db.Model(&RequestTracePayloadChunk{}).Where("owner = ? AND bucket = ?", owner, bucket)
+	if len(columns) > 0 {
+		query = query.Select(columns)
+	}
 	if len(digests) < 2 || !common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
-		err := query.Where("digest IN ?", digests).Find(&stored).Error
-		return stored, err
+		return query.Where("digest IN ?", digests)
 	}
 	keys := clause.Expr{SQL: "ARRAY[?]::text[]", Vars: []any{digests}, WithoutParentheses: true}
 	hit := query.Where("digest = wanted.chunk_digest").Limit(1)
-	err := LOG_DB.WithContext(ctx).Raw(`SELECT hit.* FROM unnest(?) AS wanted(chunk_digest)
-		CROSS JOIN LATERAL (?) AS hit`, keys, hit).Scan(&stored).Error
-	return stored, err
+	return db.Raw(`SELECT hit.* FROM unnest(?) AS wanted(chunk_digest)
+		CROSS JOIN LATERAL (?) AS hit`, keys, hit)
 }

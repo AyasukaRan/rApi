@@ -417,7 +417,7 @@ func (state *satelliteTraceWireImport) normalize(tx *gorm.DB, payload []byte) ([
 	for start := 0; start < len(missing); start += requestTraceChunkBatch {
 		var chunks []RequestTracePayloadChunk
 		batch := missing[start:min(start+requestTraceChunkBatch, len(missing))]
-		if err := tx.Where("owner = ? AND bucket = ? AND digest IN ?", owner, m.Bucket, batch).Find(&chunks).Error; err != nil {
+		if err := traceChunkLookup(tx, owner, m.Bucket, batch).Find(&chunks).Error; err != nil {
 			return nil, nil, err
 		}
 		for _, chunk := range chunks {
