@@ -351,7 +351,7 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	// Cross a read and a retirement page within one owner, then change
 	// owners with the same digest. Both scoped references must survive.
 	bodies := []string{a, b}
-	for i := range 1024 {
+	for i := range 2048 {
 		bodies = append(bodies, "page boundary "+strconv.Itoa(i))
 	}
 	var sources []model.RequestTracePayloadChunk
@@ -396,6 +396,14 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	}
 	require.ErrorIs(t, scanErr, context.Canceled)
 	require.Equal(t, 1, first)
+	// Reuse one connection across the archive and an unrelated query.
+	// Prefetch and planner hints must never escape the page read.
+	const planner = "SELECT current_setting('enable_indexscan'),current_setting('enable_seqscan'),current_setting('effective_io_concurrency')"
+	var settings [3]string
+	if dbType == common.DatabaseTypePostgreSQL {
+		pool.SetMaxOpenConns(1)
+		require.NoError(t, db.Raw(planner).Row().Scan(&settings[0], &settings[1], &settings[2]))
+	}
 	_, err = j.stage(ctx, time.Now().Unix()/tracearchive.Day*tracearchive.Day, chunks)
 	require.Error(t, err)
 	for _, kind := range []string{chunks, legs} {
@@ -421,6 +429,12 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	verified := catalog{root: j.dir}
 	audited, err := j.audit(ctx, &verified, day)
 	require.NoError(t, err)
+	if dbType == common.DatabaseTypePostgreSQL {
+		var restored [3]string
+		require.NoError(t, db.Raw(planner).Row().Scan(&restored[0], &restored[1], &restored[2]))
+		assert.Equal(t, settings, restored)
+		pool.SetMaxOpenConns(2)
+	}
 	assert.Equal(t, chunkCount, audited.Chunks)
 	assert.Equal(t, int64(1), audited.Legs)
 	require.NoError(t, j.checkReader(ctx, day, audited))
@@ -539,6 +553,9 @@ func TestTraceArchiveRoundTrip(t *testing.T) {
 	picked, err := hourly.pendingHour(ctx, day, hour+tracearchive.Hour)
 	require.NoError(t, err)
 	require.Equal(t, hour, picked)
+	picked, err = hourly.pendingHour(ctx, day, hour+2*tracearchive.Hour)
+	require.NoError(t, err)
+	require.Equal(t, hour, picked, "a newer empty hour cannot hide older work")
 	require.False(t, hourly.closed(hour, time.Unix(hour+2*tracearchive.Hour-1, 0)))
 	require.True(t, hourly.closed(hour, time.Unix(hour+2*tracearchive.Hour, 0)))
 	for _, kind := range hourly.sources() {

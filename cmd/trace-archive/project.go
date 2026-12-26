@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"iter"
 	"log"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/tracearchive"
 	"gorm.io/gorm"
@@ -98,7 +100,11 @@ func (j job) records(ctx context.Context, bucket int64, kind string, withData bo
 		page := make([]archiveRecord, 0, limit)
 		for {
 			var err error
-			page, err = cursor.readPage(j.source(ctx, bucket, kind), bucket, kind, withData, page[:0])
+			if kind == chunks && cursor.owner != "" && common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+				page, err = j.readChunkPage(ctx, bucket, &cursor, withData, page[:0])
+			} else {
+				page, err = cursor.readPage(j.source(ctx, bucket, kind), bucket, kind, withData, page[:0])
+			}
 			if err != nil {
 				yield(archiveRecord{}, err)
 				return
@@ -118,6 +124,47 @@ func (j job) records(ctx context.Context, bucket int64, kind string, withData bo
 			clear(page)
 		}
 	}
+}
+
+// Digest order scatters reads across the heap. Locate the end of one page
+// in the primary index, then let PostgreSQL prefetch the matching heap
+// blocks in disk order. Only use a bitmap for a bounded single-owner range.
+// The cursor still moves in digest order and never skips a row at the byte cap.
+func (j job) readChunkPage(ctx context.Context, bucket int64, cursor *sourceCursor, withData bool, page []archiveRecord) ([]archiveRecord, error) {
+	var upper []string
+	err := j.source(ctx, bucket, chunks).
+		Where("owner = ? AND digest > ?", cursor.owner, cursor.digest).
+		Order("digest").Offset(cap(page)-1).Limit(1).Pluck("digest", &upper).Error
+	if err != nil {
+		return nil, err
+	}
+	if len(upper) == 0 {
+		return cursor.readPage(j.source(ctx, bucket, chunks), bucket, chunks, withData, page)
+	}
+	var next sourceCursor
+	err = j.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Scope planner settings to this read-only transaction. Leave
+		// prefetch disabled on systems where it is not available.
+		if err := tx.Exec(`SELECT set_config('enable_indexscan','off',true),
+			set_config('enable_seqscan','off',true),
+			set_config('effective_io_concurrency',CASE WHEN current_setting('effective_io_concurrency') = '0' THEN '0' ELSE '16' END,true)`).Error; err != nil {
+			return err
+		}
+		q := tx.Model(&model.RequestTracePayloadChunk{}).
+			Where("bucket = ? AND owner = ? AND digest > ? AND digest <= ?", bucket, cursor.owner, cursor.digest, upper[0])
+		var readErr error
+		page, readErr = next.readPage(q, bucket, chunks, withData, page)
+		return readErr
+	}, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	if len(page) == 0 {
+		// A disappearing range is not evidence that the bucket is done.
+		return nil, errUnstagedSource
+	}
+	*cursor = next
+	return page, nil
 }
 
 func (c *sourceCursor) readPage(q *gorm.DB, bucket int64, kind string, withData bool, page []archiveRecord) ([]archiveRecord, error) {

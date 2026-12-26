@@ -132,6 +132,21 @@ func (j job) pendingHour(ctx context.Context, first, end int64) (int64, error) {
 		return 0, errors.New("invalid hourly archive range")
 	}
 	db := j.db.WithContext(ctx)
+	// Most passes start with a populated closed hour. Probe that partition
+	// alone before asking for the newest row across recently emptied indexes.
+	if latest := end - tracearchive.Hour; latest > first {
+		var found []int64
+		if err := db.Model(&model.RequestTracePayloadChunk{}).Where("bucket >= ? AND bucket < ?", latest, end).
+			Order("bucket DESC").Limit(1).Pluck("bucket", &found).Error; err != nil {
+			return 0, err
+		}
+		if len(found) != 0 {
+			if found[0] != latest {
+				return 0, tracearchive.ErrInvalid
+			}
+			return latest, nil
+		}
+	}
 	var hot, meta []int64
 	if err := db.Model(&model.RequestTracePayloadChunk{}).Where("bucket >= ? AND bucket < ?", first, end).
 		Order("bucket DESC").Limit(1).Pluck("bucket", &hot).Error; err != nil {
