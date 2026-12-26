@@ -100,6 +100,7 @@ type DailyQuotaInitializationProgress struct {
 	ProcessedCount   int64  `json:"processed_count"`
 	RemainingCount   int64  `json:"remaining_count"`
 	TotalCount       int64  `json:"total_count"`
+	TotalCountAt     int64  `json:"total_count_at,omitempty"`
 	PendingSyncCount int64  `json:"pending_sync_count"`
 	SnapshotAt       int64  `json:"snapshot_at"`
 	ErrorCode        string `json:"error_code,omitempty"`
@@ -108,19 +109,49 @@ type DailyQuotaInitializationProgress struct {
 // Called by background accounting, never admission or settlement. Counts come
 // from durable markers so restarting the process cannot reset visible progress.
 func GetSatelliteDailyQuotaProgress(ctx context.Context) (*DailyQuotaInitializationProgress, error) {
+	return SampleSatelliteDailyQuotaProgress(ctx, nil)
+}
+
+// Once local accounting is ready, probe its two sparse queues at the normal
+// heartbeat rate. Only the historical denominator has a slower cadence. A
+// late unprojected entry must invalidate it before we report readiness.
+func SampleSatelliteDailyQuotaProgress(ctx context.Context, previous *DailyQuotaInitializationProgress) (*DailyQuotaInitializationProgress, error) {
 	progress := &DailyQuotaInitializationProgress{}
-	today := DailyQuotaDay(time.Now().Unix())
-	if err := DB.WithContext(ctx).Model(&DailyQuotaOutbox{}).
-		Where("started_at >= ? OR pending = ?", today, true).
-		Select("COUNT(*) AS total_count, COALESCE(SUM(CASE WHEN local_revision < revision OR local_revision IS NULL THEN 1 ELSE 0 END), 0) AS remaining_count, COALESCE(SUM(CASE WHEN pending = ? THEN 1 ELSE 0 END), 0) AS pending_sync_count", true).
-		Scan(progress).Error; err != nil {
-		return nil, err
-	}
+	now := time.Now().Unix()
+	today := DailyQuotaDay(now)
+	db := DB.WithContext(ctx)
 	var state DailyQuotaHistoryState
-	if err := DB.WithContext(ctx).Where("node_id = ?", DailyQuotaNodeID()).Find(&state).Error; err != nil {
+	if err := db.Where("node_id = ?", DailyQuotaNodeID()).Find(&state).Error; err != nil {
 		return nil, err
 	}
-	if err := DB.WithContext(ctx).Model(&UserDailyQuota{}).Where("day = ?", today).
+	if state.ProjectionReady && previous != nil && previous.Ready && previous.ErrorCode == "" &&
+		previous.TotalCountAt >= today && previous.TotalCountAt <= now && now-previous.TotalCountAt < 300 {
+		var outstanding DailyQuotaOutbox
+		// Match the sparse projection index even when there are no rows to find.
+		probe := db.Select("request_id").Where("(local_revision < revision OR local_revision IS NULL) AND (started_at >= ? OR pending = ?)", today, true).
+			Order("started_at, request_id").Limit(1).Find(&outstanding)
+		if probe.Error != nil {
+			return nil, probe.Error
+		}
+		if probe.RowsAffected == 0 {
+			if err := db.Model(&DailyQuotaOutbox{}).Where("pending = ?", true).Count(&progress.PendingSyncCount).Error; err != nil {
+				return nil, err
+			}
+			if progress.PendingSyncCount <= previous.TotalCount {
+				progress.TotalCount, progress.TotalCountAt = previous.TotalCount, previous.TotalCountAt
+			}
+		}
+	}
+	if progress.TotalCountAt == 0 {
+		if err := db.Model(&DailyQuotaOutbox{}).
+			Where("started_at >= ? OR pending = ?", today, true).
+			Select("COUNT(*) AS total_count, COALESCE(SUM(CASE WHEN local_revision < revision OR local_revision IS NULL THEN 1 ELSE 0 END), 0) AS remaining_count, COALESCE(SUM(CASE WHEN pending = ? THEN 1 ELSE 0 END), 0) AS pending_sync_count", true).
+			Scan(progress).Error; err != nil {
+			return nil, err
+		}
+		progress.TotalCountAt = now
+	}
+	if err := db.Model(&UserDailyQuota{}).Where("day = ?", today).
 		Select("COALESCE(MAX(synced_at), 0)").Scan(&progress.SnapshotAt).Error; err != nil {
 		return nil, err
 	}

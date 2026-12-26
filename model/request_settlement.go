@@ -122,9 +122,9 @@ var ErrRequestTokenInsufficient = errors.New("request token quota insufficient")
 var requestSettlementStoreReady atomic.Bool
 
 // Satellite requests for the same account already serialize at the user's
-// SQL row. Give one transaction and one successor a brief head start before
-// opening more connections. A busy process must not monopolize the caller's
-// entire deadline while another writer owns the row during a rolling release.
+// SQL row. Let one transaction and one successor acquire connections while
+// the other requests wait in FIFO order outside the pool. Keep at least half
+// of the remaining deadline for SQL when a different writer holds the row.
 // These slots are never held during model inference or cache projection.
 type satelliteAccount struct {
 	slots *semaphore.Weighted
@@ -152,7 +152,11 @@ func enterSatelliteAccount(ctx context.Context, userID int) (func(), error) {
 		satelliteAccountsMu.Unlock()
 	}
 	if !account.slots.TryAcquire(1) {
-		wait, cancel := context.WithTimeout(ctx, 3*time.Millisecond)
+		budget := 800 * time.Millisecond
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(deadline)/2)
+		}
+		wait, cancel := context.WithTimeout(ctx, budget)
 		err := account.slots.Acquire(wait, 1)
 		cancel()
 		if err != nil {

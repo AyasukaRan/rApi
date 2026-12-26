@@ -41,6 +41,7 @@ export type SatelliteDailyQuotaProgress = {
   processed_count?: number
   remaining_count?: number
   total_count?: number
+  total_count_at?: number
   pending_sync_count?: number
   snapshot_at?: number
   error_code?: string

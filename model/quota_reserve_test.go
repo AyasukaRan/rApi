@@ -977,6 +977,11 @@ func TestSatelliteAccountLedgerAdmission(t *testing.T) {
 		other, err := enterSatelliteAccount(t.Context(), 8)
 		require.NoError(t, err)
 		other()
+		// A short SQL lock wait on the same user must not put the whole
+		// queue into the connection pool. Advance only the virtual clock.
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		require.Empty(t, waiters)
 		cancel()
 		for range 3 {
 			require.ErrorIs(t, <-waiters, context.Canceled)

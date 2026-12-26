@@ -784,9 +784,23 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				assert.Equal(t, projectedProgress.TotalCount, readyProgress.TotalCount)
 				assert.EqualValues(t, 2, readyProgress.PendingSyncCount)
 				assert.GreaterOrEqual(t, readyProgress.UpdatedAt, now)
+				require.Positive(t, readyProgress.TotalCountAt)
+				prior := *readyProgress
+				prior.PendingSyncCount = 0
+				prior.TotalCountAt = max(day, prior.TotalCountAt-20)
+				fresh, err := model.SampleSatelliteDailyQuotaProgress(ctx, &prior)
+				require.NoError(t, err)
+				assert.True(t, fresh.Ready)
+				assert.Equal(t, prior.TotalCountAt, fresh.TotalCountAt)
+				assert.EqualValues(t, 2, fresh.PendingSyncCount)
+				stale := *readyProgress
+				stale.TotalCountAt -= 301
+				refreshed, err := model.SampleSatelliteDailyQuotaProgress(ctx, &stale)
+				require.NoError(t, err)
+				assert.Greater(t, refreshed.TotalCountAt, stale.TotalCountAt)
 				// A draining old process can leave a new unprojected marker after readiness.
 				require.NoError(t, db.Model(&model.DailyQuotaOutbox{}).Where("request_id = ?", localOp.RequestID).Update("local_revision", nil).Error)
-				lateProgress, err := model.GetSatelliteDailyQuotaProgress(ctx)
+				lateProgress, err := model.SampleSatelliteDailyQuotaProgress(ctx, fresh)
 				require.NoError(t, err)
 				assert.False(t, lateProgress.Ready)
 				assert.EqualValues(t, 1, lateProgress.RemainingCount)

@@ -466,6 +466,7 @@ func RecordSatelliteSystemInstance(ctx context.Context, nodeID string, info *Sys
 		}
 		if daily := progress.DailyQuota; daily != nil {
 			if daily.UpdatedAt < 0 || daily.UpdatedAt > receivedAt+90 || daily.SnapshotAt < 0 || daily.SnapshotAt > receivedAt+90 ||
+				daily.TotalCountAt < 0 || daily.TotalCountAt > daily.UpdatedAt ||
 				daily.ProcessedCount < 0 || daily.RemainingCount < 0 || daily.TotalCount < daily.RemainingCount ||
 				daily.ProcessedCount != daily.TotalCount-daily.RemainingCount || daily.PendingSyncCount < 0 ||
 				daily.PendingSyncCount > daily.TotalCount || daily.ErrorCode != "" && daily.ErrorCode != "queue_unavailable" {
@@ -577,7 +578,10 @@ func recordDailyQuotaInitializationProgress(ctx context.Context) {
 		return
 	}
 	sample, cancel := context.WithTimeout(ctx, 8*time.Second)
-	progress, err := model.GetSatelliteDailyQuotaProgress(sample)
+	satelliteProgressMu.Lock()
+	previous := satelliteProgress.DailyQuota
+	satelliteProgressMu.Unlock()
+	progress, err := model.SampleSatelliteDailyQuotaProgress(sample, previous)
 	cancel()
 	if ctx.Err() != nil {
 		return

@@ -199,7 +199,15 @@ export function SatelliteDailyQuotaProgressView(props: {
         </span>
       </div>
       <div className='flex justify-between gap-3 tabular-nums'>
-        <span title={t('Processed / total records')}>{count}</span>
+        <span
+          title={
+            progress.total_count_at && known && !progress.error_code
+              ? `${t('Processed / total records')} · ${t('Last updated')} ${formatTimestampToDate(progress.total_count_at)}`
+              : t('Processed / total records')
+          }
+        >
+          {count}
+        </span>
         <span>
           {stale || progress.error_code || value === null
             ? '—'

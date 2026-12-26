@@ -566,6 +566,7 @@ test('shows live transfer activity without inventing completion and separates lo
         processed_count: 750,
         remaining_count: 250,
         total_count: 1000,
+        total_count_at: 1730649940,
         pending_sync_count: 3,
         snapshot_at: 1730649998,
       },
@@ -596,7 +597,10 @@ test('shows live transfer activity without inventing completion and separates lo
   const daily = within(dialog).getByRole('region', {
     name: 'Local usage initialization',
   })
-  expect(daily).toHaveTextContent('750 / 1K')
+  expect(within(daily).getByText('750 / 1K')).toHaveAttribute(
+    'title',
+    expect.stringContaining('Processed / total records · Last updated')
+  )
   expect(daily).toHaveTextContent('Daily usage awaiting sync3')
   expect(daily).not.toHaveTextContent('Synced')
 })
