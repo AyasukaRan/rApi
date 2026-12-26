@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -59,8 +60,22 @@ type traceReceipt struct {
 	DeltaParts  bool   `json:"trace_delta_parts,omitempty"`
 }
 
+type traceLinkOpened struct{}
+
+func traceLinkContext(ctx context.Context, _ net.Conn) context.Context {
+	return context.WithValue(ctx, traceLinkOpened{}, time.Now())
+}
+
 func (s *inbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	// A replaced SSH listener can still carry a perpetually busy HTTP/1
+	// connection. IdleTimeout never fires in that case. Retire only the
+	// receiver-side connection after its response, never time out the upload.
+	if r.ProtoMajor == 1 && !s.sending {
+		if opened, ok := r.Context().Value(traceLinkOpened{}).(time.Time); ok && time.Since(opened) >= 2*time.Minute {
+			w.Header().Set("Connection", "close")
+		}
+	}
 	if r.Method != http.MethodPost || r.URL.Path != service.SatelliteSyncPath || r.URL.RawQuery != "" {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -461,6 +476,9 @@ func main() {
 		log.Fatal("invalid loopback receive port")
 	}
 	srv := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", listen), Handler: s, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 55 * time.Second, WriteTimeout: 110 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	if !s.sending {
+		srv.ConnContext = traceLinkContext
+	}
 	drained := make(chan struct{})
 	go func() {
 		defer close(drained)

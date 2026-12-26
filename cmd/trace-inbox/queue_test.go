@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -197,6 +198,47 @@ func testInboxRequest(raw []byte, nonce string, now int64) *http.Request {
 	req.Header.Set("X-Satellite-Authorization", service.SatelliteSyncSignature(testInboxSecret, "trace-admission", "node", stamp, nonce, nil))
 	req.Header.Set("X-Satellite-Signature", service.SatelliteSyncSignature(testInboxSecret, "trace-gzip", "node", stamp, nonce, raw))
 	return req
+}
+
+func TestTraceLinkRetiresAfterCompleteReceipt(t *testing.T) {
+	q, err := newDiskQueue(t.TempDir(), 64<<10, 4)
+	require.NoError(t, err)
+	defer q.Close()
+	receiver := &inbox{q: q, peers: map[string]string{"node": testInboxSecret}, slots: make(chan struct{}, 1)}
+	var connections, requests atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 2 {
+			// Advance the age of a busy connection without delaying the request.
+			ctx := context.WithValue(r.Context(), traceLinkOpened{}, time.Now().Add(-3*time.Minute))
+			r = r.WithContext(ctx)
+		}
+		receiver.ServeHTTP(w, r)
+	}))
+	server.Config.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+		connections.Add(1)
+		return traceLinkContext(ctx, conn)
+	}
+	server.Start()
+	defer server.Close()
+	raw := testQueueGzip(t)
+	for i, wantClose := range []bool{false, true, false} {
+		nonce := fmt.Sprintf("%048x", i+1)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+service.SatelliteSyncPath, bytes.NewReader(raw))
+		require.NoError(t, err)
+		req.Header = testInboxRequest(raw, nonce, time.Now().Unix()).Header
+		resp, err := server.Client().Do(req)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, resp.Body.Close())
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, wantClose, resp.Close)
+		assert.Equal(t, service.SatelliteSyncSignature(testInboxSecret, "trace-receipt", "node", req.Header.Get("X-Satellite-Time"), nonce, body), resp.Header.Get("X-Satellite-Signature"))
+		files, _, _, err := q.backlog()
+		require.NoError(t, err)
+		assert.Equal(t, i+1, files)
+	}
+	assert.EqualValues(t, 2, connections.Load())
 }
 
 func TestInboxDurableReceipt(t *testing.T) {
