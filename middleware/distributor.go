@@ -32,7 +32,7 @@ type ModelRequest struct {
 }
 
 func Distribute() func(c *gin.Context) {
-	return WithUserConcurrency(func(c *gin.Context) {
+	return WithUserQoS(func(c *gin.Context) {
 		var channel *model.Channel
 		defer func() {
 			if c.Writer.Status() >= 400 {

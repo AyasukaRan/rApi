@@ -2870,8 +2870,13 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Create(&Option{Key: "WorkerValidKey", Value: "relay-worker-secret"}).Error)
 			require.NoError(t, db.Create(&Option{Key: "task_plugin.private_key", Value: "relay-plugin-secret"}).Error)
 			previousLimits := publishedUserConcurrency.Load()
+			previousBilling := publishedBillingLimits.Load()
+			t.Cleanup(func() { publishedBillingLimits.Store(previousBilling) })
 			t.Cleanup(func() { publishedUserConcurrency.Store(previousLimits) })
 			require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+				if err := UpdateMinuteBillingLimitWithTx(tx, user.Id, 127500); err != nil {
+					return err
+				}
 				if err := UpdateUserConcurrencyWithTx(tx, user.Id, map[string]int{"config-test-node": 4, "second": 2}); err != nil {
 					return err
 				}
@@ -2879,6 +2884,9 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 			}))
 			interrupted := errors.New("configuration update interrupted")
 			require.ErrorIs(t, db.Transaction(func(tx *gorm.DB) error {
+				if err := UpdateMinuteBillingLimitWithTx(tx, user.Id, 0); err != nil {
+					return err
+				}
 				if err := UpdateUserConcurrencyWithTx(tx, user.Id, map[string]int{"config-test-node": 1}); err != nil {
 					return err
 				}
@@ -2939,6 +2947,9 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, user.DailyQuotaLimit, gotUser.DailyQuotaLimit)
 			assert.Equal(t, user.DailyQuotaRevision, gotUser.DailyQuotaRevision, "private daily-limit revision is replicated even though the public user DTO omits it")
 			require.NoError(t, PublishUserConcurrencyLimits())
+			require.NoError(t, PublishMinuteBillingLimits())
+			assert.Equal(t, int64(127500), UserMinuteBillingLimit(gotUser.Id))
+			assert.Equal(t, []int{gotUser.Id}, MinuteBillingUsers())
 			assert.Equal(t, 4, UserConcurrencyLimit(gotUser.Id, common.SatelliteNodeID()))
 			assert.Equal(t, map[string]int{"config-test-node": 4, "third": 3}, UserConcurrencyLimits(gotUser.Id))
 			var gotToken Token

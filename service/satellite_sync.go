@@ -555,6 +555,20 @@ func (p *SatelliteSyncProgress) traceFlightWindow(now int64, limit int) int {
 	return 6
 }
 
+// The dedicated importer accepts eight starts per second. Leave headroom
+// for jitter and retries, and keep the existing rate without fresh telemetry.
+func (b traceUpload) startInterval(flights int, load common.SystemStatus) time.Duration {
+	if !b.catchUp || b.reserved > 16<<20 {
+		return 250 * time.Millisecond
+	}
+	age := b.started.Sub(load.SampledAt)
+	if flights == 12 && age >= 0 && age < 30*time.Second &&
+		load.CPUUsage < 80 && load.MemoryUsage < 75 && !load.CPUOverloaded && !load.MemoryOverloaded {
+		return 143 * time.Millisecond
+	}
+	return 167 * time.Millisecond
+}
+
 // A single dispatcher selects disjoint outbox rows. Reserve them before
 // compression, including candidates not yet submitted to the local egress.
 func selectTraceUpload(ctx context.Context, fifo bool, inFlight []int64) (traceUpload, error) {
@@ -652,8 +666,8 @@ func (b *traceUploadBackoff) record(started, finished time.Time, err error) {
 func runTraceUploads(ctx context.Context) {
 	parallel := SatelliteTraceFlightLimit()
 	const mode = SatelliteSyncModeTraces
-	// More requests may wait for a distant receipt without adding compressor
-	// workers, raising the start rate, or increasing the SQL parameter limit.
+	// More batches may wait for a distant receipt without adding compressor
+	// workers or increasing the SQL parameter limit.
 	const maxEncoders = 2
 	prepared := make(chan traceUpload, maxEncoders)
 	results := make(chan traceUpload, parallel)
@@ -764,12 +778,9 @@ func runTraceUploads(ctx context.Context) {
 			bytesInFlight += batch.reserved
 			turn = (turn + 1) % 8
 			encoders = 1
-			next = batch.started.Add(250 * time.Millisecond)
+			next = batch.started.Add(batch.startInterval(flights, common.GetSystemStatus()))
 			if batch.catchUp && batch.reserved <= 16<<20 {
 				encoders = maxEncoders
-				// Six starts per second remains below both the dedicated
-				// importer rate (eight) and the receiver quota (ten).
-				next = batch.started.Add(167 * time.Millisecond)
 			}
 			recordSatelliteSyncProgress(mode, true, batch.started, 0, nil)
 			workers.Go(func() {

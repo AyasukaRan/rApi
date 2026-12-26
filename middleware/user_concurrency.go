@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
 	"github.com/google/uuid"
@@ -133,14 +134,26 @@ func (l *userLease) release() {
 	l.local.mu.Unlock()
 }
 
-// WithUserConcurrency runs after authentication, before channel selection,
+// WithUserQoS runs after authentication, before channel selection,
 // retries and billing. Responses WebSocket calls enter once per response.create.
-func WithUserConcurrency(next gin.HandlerFunc) gin.HandlerFunc {
+func WithUserQoS(next gin.HandlerFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if c.Request.Method != http.MethodPost && c.Request.URL.Path != "/v1/realtime" && c.Request.URL.Path != "/v1/tools/tts" {
+			next(c)
+			return
+		}
 		id := c.GetInt("id")
+		if service.MinuteBillingRetryAfter(id) > 0 {
+			perfmetrics.RecordAdmissionRejection("user_minute_billing_limit_exceeded")
+			// A refund, a new cap or an expiring charge may release this
+			// account at the very next sample. Rejections never extend it.
+			c.Header("Retry-After", "1")
+			abortWithOpenAiMessage(c, http.StatusTooManyRequests, i18n.T(c, i18n.MsgUserMinuteBillingLimit), "user_minute_billing_limit_exceeded")
+			return
+		}
 		node := common.NodeName
 		limit := model.UserConcurrencyLimit(id, node)
-		if limit <= 0 || (c.Request.Method != http.MethodPost && c.Request.URL.Path != "/v1/realtime" && c.Request.URL.Path != "/v1/tools/tts") {
+		if limit <= 0 {
 			next(c)
 			return
 		}

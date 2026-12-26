@@ -28,6 +28,29 @@ import (
 	"gorm.io/gorm/schema"
 )
 
+func TestMinuteBillingTracksSettlementsAcrossNodes(t *testing.T) {
+	const midnight = int64(1798214400)
+	var w minuteBillingWindow
+	sample := func(now, today, previous, revision, used, own int64) int64 {
+		local := model.MinuteBillingTotal{Today: today, Previous: previous}
+		remote := model.DailyQuotaAnchor{Revision: revision, Used: used, OwnUsed: own, Reserved: 10000}
+		return w.sample(now, &local, now, remote, 100)
+	}
+	start := midnight - 4
+	assert.Zero(t, sample(start, 400, 300, 1, 900, 400))
+	assert.Zero(t, sample(start+1, 465, 300, 2, 965, 465), "a signed echo cannot count a local settlement twice")
+	assert.Zero(t, sample(start+2, 465, 300, 1, 1500, 465), "stale revision")
+	assert.Equal(t, start+61, sample(start+3, 465, 300, 3, 1000, 465))
+	assert.Equal(t, start+61, sample(midnight, 5, 470, 1, 5, 5), "cross-midnight settlement")
+	assert.Equal(t, start+63, sample(midnight+1, 5, 470, 2, 60, 5), "retry deadline expires when sufficient capacity is free")
+	assert.Equal(t, start+61, sample(midnight+2, 5, 470, 3, 25, 5), "a partial refund leaves 130 spent")
+	assert.Zero(t, sample(midnight+3, 5, 435, 4, 25, 5), "a previous-day correction brings spend below 100")
+	assert.Zero(t, sample(midnight+76, 1000, 470, 100, 8000, 1000), "do not attribute outage backfill to the current window")
+	after := model.MinuteBillingTotal{Today: 1100, Previous: 470}
+	assert.Equal(t, midnight+137, w.sample(midnight+77, &after, midnight+69, model.DailyQuotaAnchor{}, 100), "local admission while the external sample is stale")
+	assert.Zero(t, w.sample(midnight+137, nil, 0, model.DailyQuotaAnchor{}, 100))
+}
+
 func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 	for _, kind := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
 		t.Run(string(kind), func(t *testing.T) {
@@ -532,7 +555,14 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				tampered.Store(true)
 				_, err = exchangeDailyQuota(ctx, nil, day)
 				assert.ErrorIs(t, err, model.ErrDailyQuotaUnavailable)
+				read := SatelliteSyncRequest{Version: 1, Mode: "daily_quota", DailyQuotaLocalAdmission: true, DailyQuotaSnapshotRequested: true}
+				_, err = requestDailyQuota(ctx, read)
+				assert.ErrorIs(t, err, model.ErrDailyQuotaUnavailable)
 				tampered.Store(false)
+				observed, err := requestDailyQuota(ctx, read)
+				require.NoError(t, err)
+				require.NoError(t, model.ValidateDailyQuotaSnapshot(observed.DailyQuotaSnapshot))
+				assert.True(t, observed.DailyQuotaSnapshot.Ready)
 				require.NoError(t, db.Model(&model.User{}).Where("id = ?", owner.Id).Update("daily_quota_limit", 0).Error)
 				before := calls.Load()
 				info.RequestId = "remote-unlimited"
@@ -736,9 +766,17 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				assert.Zero(t, projectedProgress.RemainingCount)
 				assert.EqualValues(t, 2, projectedProgress.PendingSyncCount)
 				assert.False(t, projectedProgress.Ready, "the projection marker is published separately")
+				_, err = model.ReadMinuteBillingTotals(ctx, []int{owner.Id}, day)
+				require.ErrorIs(t, err, model.ErrDailyQuotaInitializing)
 				require.NoError(t, model.MarkDailyQuotaProjectionReady(ctx))
 				snapshot := &model.DailyQuotaSnapshot{Day: day, ObservedAt: now, Ready: true, Users: []model.DailyQuotaAnchor{anchor}}
 				require.NoError(t, model.ApplyDailyQuotaSnapshot(ctx, snapshot))
+				totals, err := model.ReadMinuteBillingTotals(ctx, []int{owner.Id}, day)
+				require.NoError(t, err)
+				assert.Equal(t, model.MinuteBillingTotal{Today: 25}, totals[owner.Id], "ignore all reservations and the external share")
+				tomorrow, err := model.ReadMinuteBillingTotals(ctx, []int{owner.Id}, day+86400)
+				require.NoError(t, err)
+				assert.Equal(t, model.MinuteBillingTotal{Previous: 25}, tomorrow[owner.Id])
 				readyProgress, err := model.GetSatelliteDailyQuotaProgress(ctx)
 				require.NoError(t, err)
 				assert.True(t, readyProgress.Ready)

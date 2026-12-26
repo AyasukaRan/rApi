@@ -51,13 +51,20 @@ func useNodeSync(t *testing.T) *gorm.DB {
 
 func TestComponentAccountingAndWorkerShutdown(t *testing.T) {
 	previousComponent, previousAccounting := common.AppComponent, dailyQuotaAccounting.Load()
+	previousReceiver := common.SatelliteReceiverOnly
 	t.Cleanup(func() {
 		common.AppComponent = previousComponent
+		common.SatelliteReceiverOnly = previousReceiver
 		dailyQuotaAccounting.Store(previousAccounting)
 	})
 	t.Setenv("SYNC_LANE", "")
-	common.AppComponent = common.ComponentGateway
 	dailyQuotaAccounting.Store(false)
+	common.AppComponent = common.ComponentTrace
+	common.SatelliteReceiverOnly = true
+	StartDailyQuotaAccounting(t.Context())
+	assert.False(t, dailyQuotaAccounting.Load(), "an ingress-only worker must not activate accounting for unrelated requests")
+	common.SatelliteReceiverOnly = false
+	common.AppComponent = common.ComponentGateway
 	// Enabling request accounting must not depend on the independent worker.
 	StartDailyQuotaAccounting(context.Background())
 	assert.True(t, dailyQuotaAccounting.Load())
@@ -1878,8 +1885,19 @@ func TestSatelliteTraceCatchUpGivesWayToBilling(t *testing.T) {
 	t.Setenv("SATELLITE_TRACE_INFLIGHT_LIMIT", "12")
 	limit := SatelliteTraceFlightLimit()
 	assert.Equal(t, 12, p.traceFlightWindow(now, limit))
+	batch := traceUpload{started: time.Unix(now, 0), catchUp: true, reserved: 16 << 20}
+	healthy := common.SystemStatus{SampledAt: time.Unix(now-1, 0), CPUUsage: 50, MemoryUsage: 35}
+	normal := batch.startInterval(6, healthy)
+	fast := batch.startInterval(p.traceFlightWindow(now, limit), healthy)
+	assert.Less(t, fast, normal)
+	assert.Greater(t, fast, time.Second/8)
+	assert.Equal(t, normal, batch.startInterval(limit, common.SystemStatus{}))
+	pressure := healthy
+	pressure.CPUUsage = 90
+	assert.Equal(t, normal, batch.startInterval(limit, pressure))
 	logs = 65
 	assert.Equal(t, 6, p.traceFlightWindow(now, limit))
+	assert.Equal(t, normal, batch.startInterval(p.traceFlightWindow(now, limit), healthy))
 	logs = 0
 	p.Logs.LastFailureAt = now - 1
 	assert.Equal(t, 6, p.traceFlightWindow(now, limit))

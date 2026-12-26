@@ -654,7 +654,7 @@ func ExportDailyQuotaSnapshot(ctx context.Context, nodeID string) (*DailyQuotaSn
 	return snapshot, err
 }
 
-func ApplyDailyQuotaSnapshot(ctx context.Context, snapshot *DailyQuotaSnapshot) error {
+func ValidateDailyQuotaSnapshot(snapshot *DailyQuotaSnapshot) error {
 	if !common.IsSatellite() || snapshot == nil || snapshot.Day != DailyQuotaDay(snapshot.Day) || snapshot.Day > DailyQuotaDay(time.Now().Unix()) || snapshot.ObservedAt <= 0 || snapshot.ObservedAt > time.Now().Unix()+90 || DailyQuotaDay(snapshot.ObservedAt) != snapshot.Day || len(snapshot.Users) > 10000 {
 		return ErrDailyQuotaUnavailable
 	}
@@ -667,6 +667,13 @@ func ApplyDailyQuotaSnapshot(ctx context.Context, snapshot *DailyQuotaSnapshot) 
 			return ErrDailyQuotaUnavailable
 		}
 		seen[anchor.UserID] = true
+	}
+	return nil
+}
+
+func ApplyDailyQuotaSnapshot(ctx context.Context, snapshot *DailyQuotaSnapshot) error {
+	if err := ValidateDailyQuotaSnapshot(snapshot); err != nil || !snapshot.Ready {
+		return err
 	}
 	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, anchor := range snapshot.Users {

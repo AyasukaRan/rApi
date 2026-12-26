@@ -34,6 +34,9 @@ func InitDailyQuotaAccounting() {
 }
 
 func StartDailyQuotaAccounting(ctx context.Context) {
+	if common.SatelliteReceiverOnly {
+		return
+	}
 	InitDailyQuotaAccounting()
 	if !componentSyncLaneEnabled("daily_quota") {
 		return
@@ -129,14 +132,30 @@ func StartDailyQuotaAccounting(ctx context.Context) {
 }
 
 func exchangeDailyQuota(ctx context.Context, operations []model.DailyQuotaOperation, readyDay int64, version ...int64) ([]model.DailyQuotaResult, error) {
-	if err := ValidateSatelliteSyncConfiguration(); err != nil {
-		return nil, model.ErrDailyQuotaUnavailable
-	}
 	request := SatelliteSyncRequest{Version: 1, Mode: "daily_quota", DailyQuota: operations, DailyQuotaReadyDay: readyDay, DailyQuotaLocalAdmission: true}
 	request.DailyQuotaSnapshotRequested = len(operations) == 0 && readyDay == 0
 	if len(version) > 0 {
 		request.DailyQuotaVersion = version[0]
 	}
+	result, err := requestDailyQuota(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	if result.DailyQuotaSnapshot != nil {
+		if err := model.ApplyDailyQuotaSnapshot(ctx, result.DailyQuotaSnapshot); err != nil {
+			return nil, err
+		}
+	}
+	return result.DailyQuota, nil
+}
+
+// Reading the signed aggregate for admission does not write daily snapshots,
+// acknowledge an outbox entry or wait for an accounting worker.
+func requestDailyQuota(ctx context.Context, request SatelliteSyncRequest) (*SatelliteSyncResponse, error) {
+	if err := ValidateSatelliteSyncConfiguration(); err != nil {
+		return nil, model.ErrDailyQuotaUnavailable
+	}
+	operations := request.DailyQuota
 	body, err := common.Marshal(request)
 	if err != nil {
 		return nil, err
@@ -180,12 +199,7 @@ func exchangeDailyQuota(ctx context.Context, operations []model.DailyQuotaOperat
 			return nil, model.ErrDailyQuotaUnavailable
 		}
 	}
-	if result.DailyQuotaSnapshot != nil {
-		if err := model.ApplyDailyQuotaSnapshot(ctx, result.DailyQuotaSnapshot); err != nil {
-			return nil, err
-		}
-	}
-	return result.DailyQuota, nil
+	return &result, nil
 }
 
 func dailyQuotaResultError(code string) error {

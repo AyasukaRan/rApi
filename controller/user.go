@@ -472,8 +472,11 @@ func GetUser(c *gin.Context) {
 	user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
 	var access *model.UserGroupAccess
 	var concurrency map[string]int
+	var minuteLimit *int64
 	if myRole == common.RoleRootUser {
 		concurrency = userConcurrencyNodes(id)
+		limit := model.UserMinuteBillingLimit(id)
+		minuteLimit = &limit
 		access = &model.UserGroupAccess{Mode: "inherit", Groups: []string{}}
 		if groups, restricted := ratio_setting.GetGroupRatioSetting().UserAllowedGroups.Get(user.Id); restricted {
 			access.Mode = "restricted"
@@ -493,7 +496,8 @@ func GetUser(c *gin.Context) {
 		GroupAccess           *model.UserGroupAccess     `json:"group_access,omitempty"`
 		DailyQuota            *model.UserDailyQuotaUsage `json:"daily_quota"`
 		NodeConcurrencyLimits map[string]int             `json:"node_concurrency_limits,omitempty"`
-	}{user, access, dailyQuota, concurrency})
+		MinuteBillingLimit    *int64                     `json:"minute_billing_limit,omitempty"`
+	}{user, access, dailyQuota, concurrency, minuteLimit})
 	return
 }
 
@@ -700,6 +704,7 @@ func UpdateUser(c *gin.Context) {
 		DailyQuotaLimit       *int                   `json:"daily_quota_limit"`
 		GroupAccess           *model.UserGroupAccess `json:"group_access"`
 		NodeConcurrencyLimits map[string]*int        `json:"node_concurrency_limits"`
+		MinuteBillingLimit    *int64                 `json:"minute_billing_limit"`
 	}
 	err := common.DecodeJson(c.Request.Body, &request)
 	updatedUser := request.User
@@ -740,11 +745,17 @@ func UpdateUser(c *gin.Context) {
 		return
 	}
 	var limits map[string]int
-	if request.NodeConcurrencyLimits != nil {
+	if request.NodeConcurrencyLimits != nil || request.MinuteBillingLimit != nil {
 		if myRole != common.RoleRootUser || common.IsSatellite() {
 			common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 			return
 		}
+	}
+	if v := request.MinuteBillingLimit; v != nil && (*v < 0 || *v > common.MaxWalletQuota) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if request.NodeConcurrencyLimits != nil {
 		known := userConcurrencyNodes(originUser.Id)
 		limits = make(map[string]int, len(request.NodeConcurrencyLimits))
 		for node, n := range request.NodeConcurrencyLimits {
@@ -787,8 +798,11 @@ func UpdateUser(c *gin.Context) {
 	if limits != nil {
 		auditParams["node_concurrency_limits"] = limits
 	}
+	if request.MinuteBillingLimit != nil {
+		auditParams["minute_billing_limit"] = *request.MinuteBillingLimit
+	}
 	// One proof binds all sensitive edits to this account.
-	if updatePassword || updatedUser.AdminPermissions != nil || request.GroupAccess != nil || limits != nil {
+	if updatePassword || updatedUser.AdminPermissions != nil || request.GroupAccess != nil || limits != nil || request.MinuteBillingLimit != nil {
 		authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserUpdate, service.AdminUserContext{UserID: updatedUser.Id})
 		if authorization == nil {
 			return
@@ -807,6 +821,9 @@ func UpdateUser(c *gin.Context) {
 		authzTouched = touched
 		if err == nil && limits != nil {
 			err = model.UpdateUserConcurrencyWithTx(tx, updatedUser.Id, limits)
+		}
+		if err == nil && request.MinuteBillingLimit != nil {
+			err = model.UpdateMinuteBillingLimitWithTx(tx, updatedUser.Id, *request.MinuteBillingLimit)
 		}
 		if err != nil || request.GroupAccess == nil {
 			return err
@@ -828,6 +845,9 @@ func UpdateUser(c *gin.Context) {
 	}
 	if limits != nil {
 		postCommitErr = errors.Join(postCommitErr, model.PublishUserConcurrencyLimits())
+	}
+	if request.MinuteBillingLimit != nil {
+		postCommitErr = errors.Join(postCommitErr, model.PublishMinuteBillingLimits())
 	}
 	auditParams["group_access_updated"] = groupAccessChanged
 	if authzTouched {

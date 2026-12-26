@@ -1,12 +1,14 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -280,7 +282,7 @@ func TestAdminUserConcurrencyLimits(t *testing.T) {
 		c.Request = httptest.NewRequest("POST", path, strings.NewReader("{}"))
 		c.Set("id", userID)
 		c.Set("token_id", tokenID)
-		middleware.WithUserConcurrency(func(c *gin.Context) { calls++; next(c) })(c)
+		middleware.WithUserQoS(func(c *gin.Context) { calls++; next(c) })(c)
 		return w
 	}
 	ok := func(c *gin.Context) { c.Status(http.StatusOK) }
@@ -313,6 +315,100 @@ func TestAdminUserConcurrencyLimits(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, target.AuthVersion, reloaded.AuthVersion)
 	assert.Equal(t, target.Quota, reloaded.Quota)
+}
+
+func TestAdminMinuteBillingLimit(t *testing.T) {
+	_, identity, target := setupAdminUserTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.UserDailyQuota{}, &model.DailyQuotaHistoryState{}))
+	require.NoError(t, authz.Init(model.DB))
+	submit := func(role int, value, proof string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"id":%d,"username":"managed-user","group":"default","minute_billing_limit":%s}`, target.Id, value)
+		return adminUserRequest(http.MethodPut, "/api/user/", body, proof, identity, role, nil, UpdateUser)
+	}
+	operation := service.VerificationOperation{Scope: service.VerificationScopeAdminUserUpdate, Context: []byte(fmt.Sprintf(`{"user_id":%d}`, target.Id))}
+	require.Equal(t, http.StatusForbidden, submit(common.RoleRootUser, "12500", "").Code)
+	proof := issueSecurityEnrollmentProof(t, identity, operation, service.VerificationMethodPassword)
+	var result struct {
+		Success bool `json:"success"`
+	}
+	for _, bad := range []string{"-1", "2.5", "9007199254740992", `"100"`} {
+		require.NoError(t, common.Unmarshal(submit(common.RoleRootUser, bad, proof).Body.Bytes(), &result))
+		assert.False(t, result.Success)
+	}
+	require.NoError(t, common.Unmarshal(submit(common.RoleAdminUser, "12500", proof).Body.Bytes(), &result))
+	assert.False(t, result.Success)
+	require.NoError(t, common.Unmarshal(submit(common.RoleRootUser, "12500", proof).Body.Bytes(), &result))
+	require.True(t, result.Success)
+	require.Equal(t, http.StatusForbidden, submit(common.RoleRootUser, "0", proof).Code)
+	assert.Error(t, model.UpdateOption("UserMinuteBillingLimits", "{}"))
+	assert.Error(t, model.UpdateOptionsBulk(map[string]string{"UserMinuteBillingLimits": "{}"}))
+	for _, role := range []int{common.RoleAdminUser, common.RoleRootUser} {
+		var detail struct {
+			Data struct {
+				Limit *int64 `json:"minute_billing_limit"`
+			} `json:"data"`
+		}
+		resp := adminUserRequest(http.MethodGet, "/api/user/2", "", "", identity, role, gin.Params{{Key: "id", Value: fmt.Sprint(target.Id)}}, GetUser)
+		require.NoError(t, common.Unmarshal(resp.Body.Bytes(), &detail))
+		if role == common.RoleRootUser {
+			require.NotNil(t, detail.Data.Limit)
+			assert.Equal(t, int64(12500), *detail.Data.Limit)
+		} else {
+			assert.Nil(t, detail.Data.Limit)
+		}
+	}
+	t.Setenv("SATELLITE_ROLE", "primary")
+	require.NoError(t, model.MarkDailyQuotaProjectionReady(t.Context()))
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		budget := model.UserDailyQuota{UserID: target.Id, Day: model.DailyQuotaDay(time.Now().Unix()), Used: 200000, Reserved: 90000}
+		require.NoError(t, model.DB.Create(&budget).Error)
+		service.StartMinuteBillingLimits(ctx)
+		synctest.Wait()
+		calls := 0
+		request := func(id, token int, method string) *httptest.ResponseRecorder {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(method, "/v1/responses", nil)
+			c.Set("id", id)
+			c.Set("token_id", token)
+			middleware.WithUserQoS(func(c *gin.Context) { calls++; c.Status(http.StatusOK) })(c)
+			return w
+		}
+		assert.Equal(t, http.StatusOK, request(target.Id, 5, "POST").Code)
+		require.NoError(t, model.DB.Model(&budget).Update("used", 210000).Error)
+		time.Sleep(50 * time.Second) // First charge at t=1, second at t=51.
+		synctest.Wait()
+		assert.Equal(t, http.StatusOK, request(target.Id, 5, "POST").Code)
+		require.NoError(t, model.DB.Model(&budget).Update("used", 212500).Error)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		for _, token := range []int{5, 6} {
+			w := request(target.Id, token, "POST")
+			require.Equal(t, http.StatusTooManyRequests, w.Code)
+			assert.Contains(t, w.Body.String(), "user_minute_billing_limit_exceeded")
+			assert.Equal(t, "1", w.Header().Get("Retry-After"))
+		}
+		assert.Equal(t, 2, calls)
+		assert.Equal(t, http.StatusOK, request(target.Id+1, 6, "POST").Code)
+		assert.Equal(t, http.StatusOK, request(target.Id, 5, "GET").Code)
+		time.Sleep(9 * time.Second)
+		synctest.Wait()
+		assert.Equal(t, http.StatusTooManyRequests, request(target.Id, 5, "POST").Code, "a calendar minute boundary cannot reset spend")
+		time.Sleep(time.Second)
+		synctest.Wait()
+		assert.Equal(t, http.StatusOK, request(target.Id, 6, "POST").Code, "the first charge aged out ten seconds after the rejection")
+	})
+	clear := issueSecurityEnrollmentProof(t, identity, operation, service.VerificationMethodPassword)
+	require.NoError(t, common.Unmarshal(submit(common.RoleRootUser, "0", clear).Body.Bytes(), &result))
+	require.True(t, result.Success)
+	assert.Zero(t, model.UserMinuteBillingLimit(target.Id))
+	unchanged, err := model.GetUserById(target.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, target.Quota, unchanged.Quota)
+	assert.Equal(t, target.DailyQuotaLimit, unchanged.DailyQuotaLimit)
+	assert.Equal(t, target.AuthVersion, unchanged.AuthVersion)
 }
 
 func TestAdminUserGroupAccess(t *testing.T) {

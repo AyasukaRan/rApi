@@ -230,7 +230,7 @@
             "headers": {}
           },
           "429": {
-            "description": "请求频率限制",
+            "description": "请求频率、用户最近 60 秒已结算金额或当前节点的用户并发达到上限。金额限制的错误码是 user_minute_billing_limit_exceeded，并发限制的错误码是 user_concurrency_limit_exceeded。",
             "content": {
               "application/json": {
                 "schema": {
@@ -238,7 +238,12 @@
                 }
               }
             },
-            "headers": {}
+            "headers": {
+              "Retry-After": {
+                "description": "金额和并发限流均建议 1 秒后重试。金额按最近 60 秒滚动计算，重试不会延长限流。",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            }
           }
         },
         "security": [
@@ -391,7 +396,7 @@
             "description": "搜索参数或图片无效。"
           },
           "429": {
-            "description": "同一账号的文本和图片搜索共用限额。"
+            "description": "同一账号的文本和图片搜索共用限额。用户每分钟计费上限和节点并发上限也适用。"
           }
         },
         "security": [

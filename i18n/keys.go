@@ -19,9 +19,10 @@ const (
 	MsgAuthTokenGroupDeprecated   = "auth.token_group_deprecated"
 	MsgAuthChannelSelectForbidden = "auth.channel_select_forbidden"
 
-	MsgRateLimitReached      = "rate_limit.reached"
-	MsgRateLimitTotalReached = "rate_limit.total_reached"
-	MsgUserConcurrencyLimit  = "rate_limit.user_concurrency"
+	MsgRateLimitReached       = "rate_limit.reached"
+	MsgRateLimitTotalReached  = "rate_limit.total_reached"
+	MsgUserConcurrencyLimit   = "rate_limit.user_concurrency"
+	MsgUserMinuteBillingLimit = "rate_limit.user_minute_billing"
 
 	MsgDistributorInvalidRequest               = "distributor.invalid_request"
 	MsgFileReferenceLimit                      = "file.reference_limit"

@@ -190,6 +190,9 @@ func main() {
 	service.StartNodeSyncContext(workerCtx)
 	service.InitKeyUsageHistory()
 	service.InitDailyQuotaAccounting()
+	if !common.SatelliteReceiverOnly && common.ComponentEnabled(common.ComponentGateway) {
+		service.StartMinuteBillingLimits(workerCtx)
+	}
 	if common.ComponentEnabled(common.ComponentSync) {
 		service.StartKeyUsageArchive(workerCtx)
 		service.StartDailyQuotaAccounting(workerCtx)

@@ -96,7 +96,7 @@ func newPrometheusMetrics(secret string) *prometheusMetrics {
 		}, []string{"stage", "cause", "client_context", "protocol"}),
 	}
 	rejections := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_admission_rejections_total", Help: "Relay requests rejected before upstream dispatch by node concurrency or resource limits."}, []string{"reason"})
-	for _, reason := range []string{"user_concurrency_limit_exceeded", "system_cpu_overloaded", "system_memory_overloaded", "system_disk_overloaded"} {
+	for _, reason := range []string{"user_minute_billing_limit_exceeded", "user_concurrency_limit_exceeded", "system_cpu_overloaded", "system_memory_overloaded", "system_disk_overloaded"} {
 		p.rejected[reason] = rejections.WithLabelValues(reason)
 	}
 	p.registry.MustRegister(p.active, p.started, rejections, p.requests, p.attempts, p.latency, p.ttft, p.generation, p.output, p.tokens, p.requestTokens, p.cache, p.cacheHit, p.cacheHitStart, p.cacheHitDrops, p.cacheHitLastDrop, p.tasks, p.billed, p.refunded, p.upstreamHTTP, p.upstreamEnd,
