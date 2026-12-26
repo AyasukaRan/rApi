@@ -3035,6 +3035,12 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 			assert.Greater(t, pace.Hours[20], pace.Hours[1])
 			assert.Equal(t, pace.Hours[1], pace.Hours[0], "ignore today and other accounts")
 			assert.Positive(t, pace.Hours[0], "quiet hours still have a budget")
+			var left uint32
+			for hour := len(pace.Hours) - 1; hour >= 0; hour-- {
+				left += pace.Hours[hour]
+				assert.GreaterOrEqual(t, pace.Hours[hour]*uint32(24-hour), left,
+					"the signed profile must not hold back today's spend for a projected evening peak at hour %d", hour)
+			}
 			assert.Equal(t, []int{gotUser.Id}, MinuteBillingUsers())
 			assert.Equal(t, 4, UserConcurrencyLimit(gotUser.Id, common.SatelliteNodeID()))
 			assert.Equal(t, map[string]int{"config-test-node": 4, "third": 3}, UserConcurrencyLimits(gotUser.Id))

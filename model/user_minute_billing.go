@@ -240,10 +240,21 @@ func minutePacingWeights(history [14][24]int64) [24]uint32 {
 		}
 	}
 	var weights [24]uint32
-	if days >= 3 {
-		for hour, share := range shape {
-			weights[hour] = uint32(math.Round(1_000_000 * (0.75*share/float64(days) + 0.25/24)))
+	if days < 3 {
+		return weights
+	}
+	// A peak in past evenings may never materialize today. Keep the current
+	// hour at least as heavy as the mean of the hours still to come. Even
+	// partway through an hour, the next minute then receives at least its
+	// even share of the uncommitted budget. Busy hours can still get more.
+	var later uint32
+	for hour := len(weights) - 1; hour >= 0; hour-- {
+		weight := uint32(math.Round(1_000_000 * (0.75*shape[hour]/float64(days) + 0.25/24)))
+		if n := uint32(len(weights) - 1 - hour); n > 0 {
+			weight = max(weight, (later+n-1)/n)
 		}
+		weights[hour] = weight
+		later += weight
 	}
 	return weights
 }
