@@ -15,14 +15,15 @@ import (
 	"github.com/QuantumNous/new-api/service"
 )
 
-const largeDeltaBytes = 4 << 20
+const largeDeltaBytes = 2 << 20
 
 // Only digests already needed to acknowledge this batch are shared. A second
 // upload always keeps its own signed body, nonce and receipt.
 type pendingDelta struct {
-	records []deltaRecord
-	done    chan struct{}
-	cached  bool
+	records   []deltaRecord
+	done      chan struct{}
+	cached    bool
+	waitUntil time.Time
 }
 
 // Count newly transmitted chunks once, by byte size. Local duplicates and
@@ -56,11 +57,15 @@ func (s *inbox) matchDeltaUpload(records []deltaRecord) *pendingDelta {
 	return nil
 }
 
-func (s *inbox) startDeltaUpload(ctx context.Context, records []deltaRecord) (*pendingDelta, bool) {
+func (s *inbox) startDeltaUpload(ctx context.Context, records []deltaRecord, wireBytes int) (*pendingDelta, bool) {
 	s.uploadMu.Lock()
 	previous := s.matchDeltaUpload(records)
 	if previous == nil {
-		upload := &pendingDelta{records: records, done: make(chan struct{})}
+		// A second copy of a large attachment can easily catch up with the
+		// first one over a slow link. Allow 3 s per MiB on the wire.
+		// Late followers share the leader's deadline and cannot extend it.
+		wait := min(32*time.Second, time.Duration(wireBytes)*3*time.Second/(1<<20))
+		upload := &pendingDelta{records: records, done: make(chan struct{}), waitUntil: time.Now().Add(wait)}
 		if s.uploads == nil {
 			s.uploads = make(map[*pendingDelta]struct{})
 		}
@@ -76,10 +81,15 @@ func (s *inbox) startDeltaUpload(ctx context.Context, records []deltaRecord) (*p
 		s.uploadMu.Unlock()
 	}()
 	// Never wait on another waiter or restart the outer upload deadline.
+	wait := time.Until(previous.waitUntil)
+	if deadline, ok := ctx.Deadline(); ok {
+		// Leave time to send independently when the first upload fails.
+		wait = min(wait, time.Until(deadline)-16*time.Second)
+	}
 	select {
 	case <-previous.done:
 		return nil, previous.cached
-	case <-time.After(8 * time.Second):
+	case <-time.After(wait):
 	case <-ctx.Done():
 	}
 	return nil, false
@@ -142,7 +152,7 @@ func (s *inbox) sendBatch(w http.ResponseWriter, r *http.Request, raw []byte, se
 		}
 		var retry bool
 		waitStarted := time.Now()
-		upload, retry = s.startDeltaUpload(ctx, records)
+		upload, retry = s.startDeltaUpload(ctx, records, len(encoded))
 		if upload != nil {
 			defer func() {
 				s.uploadMu.Lock()

@@ -921,12 +921,13 @@ func TestTraceConcurrentLargeRequestsShareOnlyReceiptedChunks(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string
 		status                 int
-		timeout, legacy, mixed bool
+		legacy, mixed, stalled bool
+		followAfter, wait      time.Duration
 		wantBytes, wantFiles   int
 	}{
-		{name: "signed receipt", status: http.StatusOK, wantBytes: len(warm), wantFiles: 3},
+		{name: "slow signed receipt", status: http.StatusOK, wait: 18 * time.Second, wantBytes: len(warm), wantFiles: 3},
 		{name: "first failed", status: http.StatusServiceUnavailable, wantBytes: len(cold), wantFiles: 1},
-		{name: "first stalled", status: http.StatusOK, timeout: true, wantBytes: len(cold), wantFiles: 2},
+		{name: "late copy of stalled upload", status: http.StatusOK, stalled: true, followAfter: 14 * time.Second, wait: 19 * time.Second, wantBytes: len(cold), wantFiles: 2},
 		{name: "legacy receiver", status: http.StatusOK, legacy: true, wantBytes: len(nextRaw), wantFiles: 2},
 		{name: "partial overlap", status: http.StatusOK, mixed: true, wantBytes: len(partialCold), wantFiles: 2},
 	} {
@@ -976,12 +977,19 @@ func TestTraceConcurrentLargeRequestsShareOnlyReceiptedChunks(t *testing.T) {
 				follow.Header.Set("X-Satellite-Trace-Codec", service.TraceGzipCodec)
 				go sender.ServeHTTP(a, start)
 				<-started
+				if tc.followAfter > 0 {
+					<-time.After(tc.followAfter)
+				}
 				go sender.ServeHTTP(b, follow)
 				synctest.Wait()
 				if tc.mixed {
 					assert.NotEmpty(t, b.Header().Get("X-Satellite-Signature"))
 				} else {
 					assert.Empty(t, sent)
+				}
+				if tc.wait > 0 {
+					<-time.After(tc.wait)
+					synctest.Wait()
 				}
 				if tc.wantFiles == 3 {
 					// A waiting batch must leave the sole codec available.
@@ -992,9 +1000,7 @@ func TestTraceConcurrentLargeRequestsShareOnlyReceiptedChunks(t *testing.T) {
 					assert.NotEmpty(t, other.Header().Get("X-Satellite-Signature"))
 					assert.Empty(t, sent)
 				}
-				if tc.timeout {
-					<-time.After(8 * time.Second)
-					synctest.Wait()
+				if tc.stalled {
 					assert.NotEmpty(t, b.Header().Get("X-Satellite-Signature"))
 				}
 				close(release)
