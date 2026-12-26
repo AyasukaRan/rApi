@@ -14,8 +14,7 @@ import (
 
 const (
 	maxImportWorkers = 12
-	// Large individual envelopes still drain the window, but ordinary
-	// multi-MiB traces can overlap within a single protocol-sized budget.
+	// Large individual envelopes always drain the parallel window.
 	parallelBatchLimit = 32 << 20
 )
 
@@ -121,7 +120,7 @@ func (w *importWindow) awaitPreparation(ctx context.Context, p *preparedImport) 
 func (w *importWindow) awaitStart(ctx context.Context, ready int, size int64) bool {
 	for ctx.Err() == nil {
 		w.waitBelow(min(ready, w.control.limit))
-		if w.active > 0 && w.inflightBytes+size > service.SatelliteSyncBodyLimit {
+		if w.active > 0 && w.inflightBytes+size > w.control.inflightLimit {
 			w.observe(<-w.done)
 			continue
 		}

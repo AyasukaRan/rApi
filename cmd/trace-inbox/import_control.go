@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/QuantumNous/new-api/service"
 )
 
 // Backpressure is local to the trace importer. The signed loopback receipt
@@ -79,6 +81,7 @@ const (
 
 type importControl struct {
 	ceiling, limit            int
+	inflightLimit             int64
 	load                      hostLoad
 	starts                    []time.Time
 	cursor                    int
@@ -90,7 +93,14 @@ type importControl struct {
 
 func newImportControl(maximum, startsPerSecond int) importControl {
 	ceiling := min(maxImportWorkers, max(1, maximum))
-	return importControl{ceiling: ceiling, limit: min(3, ceiling), latency: 225 * time.Millisecond,
+	// Expand only the aggregate budget for a dedicated receiver. Each
+	// envelope keeps its own size limit and exclusive expansion policy.
+	budget := service.SatelliteSyncBodyLimit
+	if mib, err := strconv.ParseInt(os.Getenv("TRACE_IMPORT_INFLIGHT_MIB"), 10, 32); err == nil &&
+		startsPerSecond > defaultTraceStarts && mib >= budget>>20 && mib <= 2*budget>>20 {
+		budget = mib << 20
+	}
+	return importControl{ceiling: ceiling, limit: min(3, ceiling), inflightLimit: budget, latency: 225 * time.Millisecond,
 		starts: make([]time.Time, min(maxTraceStarts, max(1, startsPerSecond)))}
 }
 
@@ -137,7 +147,7 @@ func (c *importControl) adjust(now time.Time, ready int, load hostLoad) {
 	case load.memoryHigh || load.busy || c.slowest >= 3*time.Second:
 		c.limit = max(1, c.limit/2)
 	case bulk && ready >= 8:
-		if samples >= c.limit && c.limit < 5 {
+		if samples >= c.limit && c.limit < int(c.inflightLimit/(16<<20)) {
 			c.limit = min(c.ceiling, c.limit+1)
 		}
 	case !bulk && c.latency >= halve:

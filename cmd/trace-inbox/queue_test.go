@@ -1293,6 +1293,7 @@ func TestQueueFollowsLegacyPublicationAndRecovery(t *testing.T) {
 // Replication shares its server budget with other lanes. Fast ACKs may
 // overlap, but the rolling budget cannot be spent twice across a boundary.
 func TestImportBudgetWaitsOnlyForRequiredCapacity(t *testing.T) {
+	t.Setenv("TRACE_IMPORT_INFLIGHT_MIB", "")
 	synctest.Test(t, func(t *testing.T) {
 		w := importWindow{control: newImportControl(12, 8), active: 2, done: make(chan importResult, 2), inflightBytes: 2 * parallelBatchLimit}
 		// A third full batch would exceed the receiver's byte budget. A
@@ -1305,6 +1306,37 @@ func TestImportBudgetWaitsOnlyForRequiredCapacity(t *testing.T) {
 		w.done <- importResult{plainBytes: parallelBatchLimit, duration: time.Second}
 		require.True(t, <-granted)
 		assert.Equal(t, 1, w.active)
+	})
+	t.Run("only dedicated importers may overlap extra batches", func(t *testing.T) {
+		for _, cfg := range []struct {
+			rate     int
+			budget   string
+			expected int
+		}{{5, "144", 5}, {8, "144", 9}, {8, "4096", 5}, {8, "invalid", 5}} {
+			t.Setenv("TRACE_IMPORT_INFLIGHT_MIB", cfg.budget)
+			control := newImportControl(12, cfg.rate)
+			for step := range 8 {
+				for range 12 {
+					control.observe(importResult{duration: time.Second, plainBytes: 16 << 20})
+				}
+				control.adjust(time.Unix(int64(step)*5, 0), 100, hostLoad{})
+			}
+			if cfg.rate > defaultTraceStarts {
+				assert.Equal(t, cfg.expected, control.limit, cfg.budget)
+			}
+			// Capacity is an independent ceiling even for very fast receipts.
+			control.limit = 12
+			synctest.Test(t, func(t *testing.T) {
+				w := importWindow{control: control, active: cfg.expected - 1, inflightBytes: int64(cfg.expected-1) << 24, done: make(chan importResult, 1)}
+				granted := make(chan bool, 1)
+				go func() { granted <- w.awaitStart(t.Context(), 12, (16<<20)+1) }()
+				synctest.Wait()
+				require.Empty(t, granted)
+				w.done <- importResult{plainBytes: 16 << 20, duration: time.Second}
+				require.True(t, <-granted)
+				assert.Equal(t, cfg.expected-2, w.active)
+			})
+		}
 	})
 }
 
