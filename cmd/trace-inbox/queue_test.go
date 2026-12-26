@@ -1005,6 +1005,54 @@ func TestTraceIncompleteDeltaNeverCommits(t *testing.T) {
 	})
 }
 
+func TestConcurrentFramesRespectReceiverCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		body := make([]byte, deltaSplitMin)
+		release := make(chan struct{})
+		var started atomic.Int32
+		sender := &inbox{slots: make(chan struct{}, 12), client: &http.Client{Transport: importTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			w := httptest.NewRecorder()
+			if strings.HasPrefix(r.Header.Get(deltaPartHeader), "0/") {
+				started.Add(1)
+				<-release
+			} else {
+				w.WriteHeader(http.StatusAccepted)
+			}
+			return w.Result(), nil
+		})}}
+		send := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			r, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1"+service.SatelliteSyncPath, bytes.NewReader(body))
+			require.NoError(t, err)
+			go func() {
+				resp, err := sender.sendDeltaParts(r, testInboxSecret, body)
+				if resp != nil {
+					resp.Body.Close()
+				}
+				done <- err
+			}()
+			return done
+		}
+		first, second := send(t.Context()), send(t.Context())
+		synctest.Wait()
+		assert.EqualValues(t, 2, started.Load())
+		cancelled, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		third, fourth := send(cancelled), send(t.Context())
+		synctest.Wait()
+		assert.EqualValues(t, 2, started.Load(), "a third partial frame would be rejected by the receiver")
+		cancel()
+		synctest.Wait()
+		close(release)
+		assert.ErrorIs(t, <-third, context.Canceled)
+		assert.NoError(t, <-first)
+		assert.NoError(t, <-second)
+		assert.NoError(t, <-fourth)
+		assert.EqualValues(t, 3, started.Load())
+	})
+}
+
 func TestTracePartsNeedExactlyOneFinalResponse(t *testing.T) {
 	body := make([]byte, 8<<20)
 	for _, tc := range []struct {

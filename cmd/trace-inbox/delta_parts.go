@@ -97,9 +97,25 @@ func (a *deltaAssemblies) accept(secret string, h http.Header, data []byte) ([]b
 // All pieces share the same transport pool as normal uploads. Only the last
 // piece to arrive can return a final HTTP response, regardless of its index.
 func (s *inbox) sendDeltaParts(req *http.Request, secret string, data []byte) (*http.Response, error) {
+	// Admission on the receiver counts incomplete frames, not HTTP calls.
+	// An 8–16 MiB delta can use several connections without ever taking a
+	// large-gzip slot. Wait locally within the original upload deadline.
+	s.uploadMu.Lock()
+	if s.splitSlots == nil {
+		s.splitSlots = make(chan struct{}, service.TraceEgressLargeSlots)
+	}
+	s.uploadMu.Unlock()
+	select {
+	case s.splitSlots <- struct{}{}:
+		defer func() { <-s.splitSlots }()
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	}
+
 	var g errgroup.Group
 	var retried atomic.Bool
-	g.SetLimit(max(1, min(4, cap(s.slots)/2)))
+	// Reserve connections for ordinary traffic even on six-link senders.
+	g.SetLimit(max(1, min(4, (cap(s.slots)-2)/service.TraceEgressLargeSlots)))
 	replies := make([]*http.Response, (len(data)+deltaPartSize-1)/deltaPartSize)
 	for i := range replies {
 		g.Go(func() error {

@@ -44,6 +44,7 @@ type inbox struct {
 	partsUntil   atomic.Int64
 	parts        *deltaAssemblies
 	uploadMu     sync.Mutex
+	splitSlots   chan struct{}
 	uploads      map[*pendingDelta]struct{}
 	waiters      int
 }
