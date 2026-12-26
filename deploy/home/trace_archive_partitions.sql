@@ -119,50 +119,82 @@ REVOKE ALL ON SCHEMA rapi_trace_parts FROM PUBLIC;
 GRANT USAGE ON SCHEMA rapi_trace_parts TO rapi_trace_retire;
 CREATE OR REPLACE FUNCTION rapi_trace_parts.maintain()
 RETURNS integer LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = pg_catalog,pg_temp SET lock_timeout = '40ms'
+SET search_path = pg_catalog,pg_temp SET lock_timeout = '40ms' SET enable_seqscan = off
 AS $func$
 DECLARE
     base bigint := (extract(epoch FROM clock_timestamp())::bigint/3600)*3600;
     boundary bigint;
     child text;
     populated boolean;
+    part record;
+    parent_busy boolean := false;
     parent oid := 'public.request_trace_payload_chunks'::regclass;
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid=parent AND relkind='p'
       AND relowner='rapi_trace_partitions'::regrole) THEN
       RAISE EXCEPTION 'invalid archive parent';
     END IF;
-    -- The default partition catches late deliveries and maintenance outages.
-    -- Never lock the parent while rearranging data from that fallback.
+    -- A stale snapshot cannot prove emptiness even after taking a lock.
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+      RETURN 0;
+    END IF;
+    -- ATTACH an empty table instead of CREATE ... PARTITION OF. The weaker
+    -- parent lock is compatible with reads and writes on existing hours.
+    -- The default still receives late rows and is never moved or emptied.
     FOR i IN 1..24 LOOP
       boundary:=base+i*3600;
       child:='h'||boundary;
-      IF to_regclass('rapi_trace_parts.'||child) IS NULL THEN
+      IF to_regclass('rapi_trace_parts.'||child) IS NOT NULL THEN CONTINUE; END IF;
+      BEGIN
+        LOCK TABLE ONLY public.request_trace_payload_chunks IN SHARE UPDATE EXCLUSIVE MODE NOWAIT;
+        LOCK TABLE ONLY rapi_trace_parts.late IN ACCESS EXCLUSIVE MODE NOWAIT;
         IF EXISTS(SELECT 1 FROM ONLY rapi_trace_parts.late WHERE bucket>=boundary AND bucket<boundary+3600) THEN
           CONTINUE;
         END IF;
-        LOCK TABLE ONLY public.request_trace_payload_chunks IN ACCESS EXCLUSIVE MODE NOWAIT;
-        LOCK TABLE ONLY rapi_trace_parts.late IN ACCESS EXCLUSIVE MODE NOWAIT;
-        EXECUTE format('CREATE TABLE rapi_trace_parts.%I PARTITION OF public.request_trace_payload_chunks FOR VALUES FROM (%s) TO (%s)',child,boundary,boundary+3600);
+        EXECUTE format('CREATE TABLE rapi_trace_parts.%I (LIKE public.request_trace_payload_chunks INCLUDING DEFAULTS INCLUDING STORAGE)',child);
+        EXECUTE format('ALTER TABLE public.request_trace_payload_chunks ATTACH PARTITION rapi_trace_parts.%I FOR VALUES FROM (%s) TO (%s)',child,boundary,boundary+3600);
         RETURN 1;
-      END IF;
+      EXCEPTION WHEN lock_not_available OR duplicate_table THEN
+        EXIT; -- A busy default must not starve cleanup of unrelated hours.
+      END;
     END LOOP;
-    FOR child IN
-      SELECT c.relname FROM pg_class c JOIN pg_inherits a ON c.oid=a.inhrelid
+    FOR part IN
+      SELECT c.oid,c.relname FROM pg_class c JOIN pg_inherits a ON c.oid=a.inhrelid
         WHERE a.inhparent=parent AND c.relnamespace='rapi_trace_parts'::regnamespace
           AND c.relowner='rapi_trace_partitions'::regrole AND c.relkind='r'
+          AND c.relispartition AND NOT c.relrowsecurity AND NOT c.relhastriggers
           AND (c.relname='rapi_chunks_before_hourly' OR
                CASE WHEN c.relname ~ '^h[0-9]{10}$' THEN substring(c.relname FROM 2)::bigint<=base-7200 ELSE false END)
         ORDER BY c.relname
     LOOP
-      EXECUTE format('SELECT EXISTS(SELECT 1 FROM ONLY rapi_trace_parts.%I LIMIT 1)', child) INTO populated;
-      IF populated THEN CONTINUE; END IF;
-      LOCK TABLE ONLY public.request_trace_payload_chunks IN ACCESS EXCLUSIVE MODE NOWAIT;
-      EXECUTE format('LOCK TABLE ONLY rapi_trace_parts.%I IN ACCESS EXCLUSIVE MODE NOWAIT',child);
-      EXECUTE format('SELECT EXISTS(SELECT 1 FROM ONLY rapi_trace_parts.%I LIMIT 1)',child) INTO populated;
-      IF populated THEN RETURN 0;END IF;
-      EXECUTE format('DROP TABLE rapi_trace_parts.%I RESTRICT',child);
-      RETURN -1;
+      -- A live writer can continue to use the parent. Check for *any* row,
+      -- including a late delivery, before and after locking this child.
+      child:=part.relname;
+      BEGIN
+        IF parent_busy AND pg_total_relation_size(part.oid) < 1048576 THEN CONTINUE; END IF;
+        EXECUTE format('SELECT true FROM ONLY rapi_trace_parts.%I ORDER BY bucket LIMIT 1',child) INTO populated;
+        IF populated THEN CONTINUE; END IF;
+        EXECUTE format('LOCK TABLE ONLY rapi_trace_parts.%I IN ACCESS EXCLUSIVE MODE NOWAIT',child);
+        IF NOT EXISTS (SELECT FROM pg_inherits WHERE inhparent=parent AND inhrelid=part.oid
+                       AND inhrelid=to_regclass('rapi_trace_parts.'||child)) THEN RETURN 0; END IF;
+        EXECUTE format('SELECT true FROM ONLY rapi_trace_parts.%I ORDER BY bucket LIMIT 1',child) INTO populated;
+        IF populated THEN RETURN 0; END IF;
+        BEGIN
+          LOCK TABLE ONLY public.request_trace_payload_chunks IN ACCESS EXCLUSIVE MODE NOWAIT;
+          EXECUTE format('DROP TABLE rapi_trace_parts.%I RESTRICT',child);
+          RETURN -1;
+        EXCEPTION WHEN lock_not_available THEN
+          parent_busy:=true;
+          -- Reclaim heap, TOAST and indexes without waiting behind imports.
+          -- Leave the empty partition attached until it can be dropped.
+          IF pg_total_relation_size(part.oid) >= 1048576 THEN
+            EXECUTE format('TRUNCATE TABLE ONLY rapi_trace_parts.%I RESTRICT',child);
+            RETURN -2;
+          END IF;
+        END;
+      EXCEPTION WHEN lock_not_available OR undefined_table THEN
+        CONTINUE;
+      END;
     END LOOP;
     RETURN 0;
 EXCEPTION WHEN lock_not_available OR duplicate_table THEN RETURN 0;
