@@ -224,6 +224,11 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 		s.clientWriteMu.Unlock()
 	}()
 	request := s.request.Clone(s.ctx)
+	if appmodel.MinuteBillingEnabled() && parseErr == nil {
+		// Pass the already decoded per-create model through to QoS only.
+		// Channel selection still uses the authorized request below.
+		request = request.WithContext(context.WithValue(request.Context(), appconstant.ContextKeyPacingModel, create.Request.Model))
+	}
 	body := create.Body
 	if parseErr != nil {
 		body = message

@@ -23,6 +23,7 @@ const (
 	MsgRateLimitTotalReached  = "rate_limit.total_reached"
 	MsgUserConcurrencyLimit   = "rate_limit.user_concurrency"
 	MsgUserMinuteBillingLimit = "rate_limit.user_minute_billing"
+	MsgUserSpendPacing        = "rate_limit.user_spend_pacing"
 
 	MsgDistributorInvalidRequest               = "distributor.invalid_request"
 	MsgFileReferenceLimit                      = "file.reference_limit"

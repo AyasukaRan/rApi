@@ -53,6 +53,7 @@ type SatelliteSyncRequest struct {
 	DailyQuotaVersion           int64                            `json:"daily_quota_version,omitempty"`
 	DailyQuotaLocalAdmission    bool                             `json:"daily_quota_local_admission,omitempty"`
 	DailyQuotaSnapshotRequested bool                             `json:"daily_quota_snapshot_requested,omitempty"`
+	PacingDemand                map[int]uint32                   `json:"pacing_demand,omitempty"`
 }
 
 type SatelliteSyncResponse struct {
@@ -65,6 +66,7 @@ type SatelliteSyncResponse struct {
 	OfficialSpend            map[int]keyusage.SpendSnapshot `json:"official_spend,omitempty"`
 	DailyQuotaLocalAdmission bool                           `json:"daily_quota_local_admission,omitempty"`
 	DailyQuotaSnapshot       *model.DailyQuotaSnapshot      `json:"daily_quota_snapshot,omitempty"`
+	Pacing                   *PacingAllocation              `json:"pacing,omitempty"`
 }
 
 // Signing covers the endpoint, identity, expiry window, nonce and exact bytes.

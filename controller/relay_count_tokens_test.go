@@ -373,12 +373,15 @@ func TestRelayMediaEstimateFallbackReachesUpstreamAndSettlesUsage(t *testing.T) 
 			common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only"})
 			c.Set("username", user.Username)
 			c.Set(common.RequestIdKey, "media-"+test.name)
+			var paced atomic.Int64
+			common.SetContextKey(c, constant.ContextKeyPacedSpend, &paced)
 			require.Nil(t, middleware.SetupContextForSelectedChannel(c, ch, ch.Models))
 			traceLaunched = test.tracePressure
 			Relay(c, types.RelayFormatOpenAI)
 			require.Equal(t, test.status, recorder.Code, recorder.Body.String())
 			var after model.User
 			require.NoError(t, db.First(&after, user.Id).Error)
+			assert.EqualValues(t, test.quota-after.Quota, paced.Load(), "only the amount posted to the wallet is visible to the pacer, regardless of trace availability")
 			if test.status != http.StatusOK {
 				assert.Equal(t, beforeCalls, upstreamCalls.Load(), "media fallback must not bypass the balance reservation")
 				assert.Equal(t, test.quota, after.Quota)

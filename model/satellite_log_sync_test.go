@@ -2892,6 +2892,7 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 			initCol()
 			t.Setenv("SATELLITE_ROLE", "primary")
 			t.Setenv("SATELLITE_NODE_ID", "config-test-node")
+			t.Setenv("SATELLITE_SYNC_NODES", `{"config-test-node":"fixture","second":"fixture"}`)
 			var tables []any
 			for _, spec := range satelliteConfigSpecs() {
 				tables = append(tables, spec.model)
@@ -3031,6 +3032,7 @@ func TestSatelliteConfigurationDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, int64(127500), UserMinuteBillingLimit(gotUser.Id))
 			pace := UserMinuteBillingPace(gotUser.Id)
 			assert.EqualValues(t, gotUser.DailyQuotaLimit, pace.Daily)
+			assert.Equal(t, 3, pace.Nodes, "cold gateways share one allowance before the first live demand exchange")
 			assert.Equal(t, profileDay, pace.Day)
 			assert.Greater(t, pace.Hours[20], pace.Hours[1])
 			assert.Equal(t, pace.Hours[1], pace.Hours[0], "ignore today and other accounts")

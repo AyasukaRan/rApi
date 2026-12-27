@@ -13,13 +13,16 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -65,19 +68,19 @@ func TestMinutePacingUsesUncommittedDailyBudget(t *testing.T) {
 	assert.Zero(t, restart.Used)
 	remote := model.DailyQuotaAnchor{Used: 48000, OwnUsed: 30000, Reserved: 12000, OwnReserved: 5000, Revision: 2}
 	w.sample(noon, &local, noon, remote, 0)
-	usage, until := w.pace(noon, plan)
+	usage, rate := w.pace(noon, plan)
 	assert.EqualValues(t, 117, usage.Target)
 	assert.Zero(t, usage.Used)
-	assert.Zero(t, until)
+	assert.InDelta(t, 84000.0/43200, rate, 1e-10)
 	local.Today += 117
 	w.sample(noon+1, &local, noon, remote, 0)
-	usage, until = w.pace(noon+1, plan)
+	usage, rate = w.pace(noon+1, plan)
 	assert.EqualValues(t, 117, usage.Used)
-	assert.Greater(t, until, noon+1)
+	assert.InDelta(t, (84000.0-117)/43199, rate, 1e-10, "previous settlements change the remaining rate without a 60s lockout")
 	local.Today -= 20
 	w.sample(noon+2, &local, noon, remote, 0)
-	_, until = w.pace(noon+2, plan)
-	assert.Zero(t, until, "a refund opens the window immediately")
+	_, refunded := w.pace(noon+2, plan)
+	assert.Greater(t, refunded, rate, "refunds increase the current allowance")
 	w.sample(noon+61, &local, noon, remote, 0)
 	usage, _ = w.pace(noon+61, plan)
 	assert.Zero(t, usage.Used)
@@ -97,17 +100,160 @@ func TestMinutePacingUsesUncommittedDailyBudget(t *testing.T) {
 	usage, _ = w.pace(evening+3570, plan)
 	assert.EqualValues(t, 443, usage.Target, "both hours contribute to the next minute")
 	w.spend = []minuteSpend{{at: day + 86350, amount: 4000}}
-	usage, until = w.pace(day+86399, plan)
-	assert.Zero(t, until, "the final minute can still use the unspent balance")
-	assert.EqualValues(t, 44000, usage.Target)
+	usage, rate = w.pace(day+86399, plan)
+	assert.EqualValues(t, 40000, rate, "the final second can use the unspent balance")
+	assert.EqualValues(t, 40000, usage.Target)
 	w.local.Reserved = 40000
-	usage, until = w.pace(day+86399, plan)
+	usage, rate = w.pace(day+86399, plan)
 	assert.Zero(t, usage.Target)
-	assert.EqualValues(t, day+86400, until, "an empty budget must not lock the new day")
+	assert.Zero(t, rate)
 	w = minuteBillingWindow{remoteAt: day + 86399, external: 144000}
 	usage, _ = w.pace(day+86400, plan)
 	assert.False(t, usage.Weighted)
 	assert.EqualValues(t, 100, usage.Target, "yesterday's remote spend cannot exhaust today's budget")
+}
+
+func TestMinutePacingConcurrentAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var b spendBucket
+		b.configure(time.Now(), 40, 1)
+		var attempts [5]*SpendReservation
+		var retries [5]int64
+		var wg sync.WaitGroup
+		for i := range attempts {
+			wg.Go(func() { attempts[i], retries[i] = b.reserve(time.Now(), "flash", false) })
+		}
+		wg.Wait()
+		var pending []*SpendReservation
+		for i, r := range attempts {
+			if r == nil {
+				require.EqualValues(t, 1, retries[i])
+				continue
+			}
+			require.Zero(t, retries[i])
+			pending = append(pending, r)
+		}
+		require.Len(t, pending, 4, "four forecasts exhaust the first second before any returns")
+		pending[0].Finish()
+		pending[0].Finish()
+		retry, wait := b.reserve(time.Now(), "flash", false)
+		require.NotNil(t, retry)
+		require.Zero(t, wait)
+		_, wait = b.reserve(time.Now(), "flash", false)
+		require.EqualValues(t, 1, wait, "a failed request restores only its own provisional credit")
+		for _, r := range append(pending[1:], retry) {
+			info := &relaycommon.RelayInfo{PacedSpend: &r.Charged, OriginModelName: "flash"}
+			recordRequestBilledQuota(info, 6)
+			recordRequestBilledQuota(info, 10)
+			recordRequestBilledQuota(info, 10)
+			r.Finish()
+		}
+		// The virtual clock does not advance while goroutines are running.
+		time.Sleep(250 * time.Millisecond)
+		first, wait := b.reserve(time.Now(), "flash", false)
+		require.NotNil(t, first, "partial cumulative charges must not multiply the cost")
+		assert.Zero(t, wait)
+		_, wait = b.reserve(time.Now(), "flash", false)
+		assert.EqualValues(t, 1, wait)
+		time.Sleep(10 * time.Second)
+		b.configure(time.Now(), 40, 1)
+		for range 8 {
+			r, _ := b.reserve(time.Now(), "flash", false)
+			require.NotNil(t, r)
+		}
+		_, wait = b.reserve(time.Now(), "flash", false)
+		assert.EqualValues(t, 1, wait, "an idle account can only bank two seconds")
+	})
+}
+
+func TestMinutePacingModelCostsAndLateCharges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var b spendBucket
+		b.configure(time.Now(), 40, 1)
+		high, _ := b.reserve(time.Now(), "long", false)
+		low, _ := b.reserve(time.Now(), "short", false)
+		require.NotNil(t, high)
+		require.NotNil(t, low)
+		high.Charged.Store(18)
+		low.Charged.Store(2)
+		high.Finish()
+		low.Finish()
+		large, _ := b.reserve(time.Now(), "long", false)
+		require.NotNil(t, large)
+		small, _ := b.reserve(time.Now(), "short", false)
+		require.NotNil(t, small, "each model has its own expected cost")
+		_, wait := b.reserve(time.Now(), "short", false)
+		require.Positive(t, wait, "18 and 2 consume the remaining 20 units exactly")
+		large.Charged.Store(118)
+		large.Finish()
+		small.Charged.Store(2)
+		small.Finish()
+		time.Sleep(time.Second)
+		for range 10 {
+			r, _ := b.reserve(time.Now(), "short", false)
+			require.NotNil(t, r, "a late large settlement cannot silence the whole account")
+		}
+		_, wait = b.reserve(time.Now(), "short", false)
+		require.Positive(t, wait, "part of the refill must correct the earlier underestimate")
+		time.Sleep(100 * time.Millisecond)
+		large, _ = b.reserve(time.Now(), "long", false)
+		require.NotNil(t, large, "a cheap stream cannot keep a more expensive request waiting for a full quote")
+		_, wait = b.reserve(time.Now(), "short", false)
+		assert.Positive(t, wait, "the next arrival must respect the cost of the long request")
+		var tiny spendBucket
+		tiny.configure(time.Now(), 0.1, 1)
+		time.Sleep(time.Second)
+		ticket, _ := tiny.reserve(time.Now(), "tiny", false)
+		require.NotNil(t, ticket, "a single request can exceed the burst size")
+		ticket.Charged.Store(1)
+		ticket.Finish()
+		time.Sleep(8 * time.Second)
+		_, wait = tiny.reserve(time.Now(), "tiny", false)
+		require.Positive(t, wait, "the expensive request consumes future budget")
+		time.Sleep(3 * time.Second)
+		ticket, _ = tiny.reserve(time.Now(), "tiny", false)
+		require.NotNil(t, ticket)
+	})
+}
+
+func TestMinutePacingSharesAcrossReceivers(t *testing.T) {
+	oldRedis, enabled, prior := common.RDB, common.RedisEnabled, minuteBillingHolds.Load()
+	client := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	common.RDB, common.RedisEnabled = client, true
+	t.Cleanup(func() {
+		common.RDB, common.RedisEnabled = oldRedis, enabled
+		minuteBillingHolds.Store(prior)
+		require.NoError(t, client.Close())
+	})
+	const id = 17
+	ctx := t.Context()
+	local := map[int]minuteBillingHold{id: {bucket: &spendBucket{pressure: 1}}}
+	minuteBillingHolds.Store(&local)
+	s := minuteBillingSampler{peers: []string{"us1", "us2"}}
+	for node, load := range map[string]uint32{"us1": 3000, "us2": 0} {
+		assert.Nil(t, ExchangePacingDemand(ctx, node, map[int]uint32{id: load}))
+	}
+	s.allocate(ctx)
+	primary := s.allocation.Load()
+	require.NotNil(t, primary)
+	us1 := ExchangePacingDemand(ctx, "us1", map[int]uint32{id: 3000})
+	us2 := ExchangePacingDemand(ctx, "us2", map[int]uint32{id: 0})
+	require.NotNil(t, us1)
+	require.NotNil(t, us2)
+	now := time.Now().Unix()
+	homeShare, a, b := primary.share(now, id, 3), us1.share(now, id, 3), us2.share(now, id, 3)
+	assert.InDelta(t, 1, homeShare+a+b, 1e-9)
+	assert.Greater(t, a, homeShare)
+	assert.Greater(t, homeShare, b)
+	assert.Positive(t, b, "idle nodes can resume")
+	assert.Equal(t, 1.0/3, us1.share(now+9, id, 3), "stale shares return to an equal split")
+	assert.Equal(t, 0.5, us1.share(now, id, 2), "an old roster cannot allocate the next budget")
+	assert.Nil(t, ExchangePacingDemand(ctx, "us1", map[int]uint32{id: 4001}))
+	require.NoError(t, client.Del(ctx, pacingDemandKey+"us1").Err())
+	s.allocate(ctx)
+	missing := ExchangePacingDemand(ctx, "us1", map[int]uint32{id: 0})
+	idle := ExchangePacingDemand(ctx, "us2", map[int]uint32{id: 0})
+	assert.InDelta(t, 1, s.allocation.Load().share(now, id, 3)+missing.share(now, id, 3)+idle.share(now, id, 3), 1e-9)
 }
 
 func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {

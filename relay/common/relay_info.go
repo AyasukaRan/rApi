@@ -257,6 +257,7 @@ type RelayInfo struct {
 	DailyReservedQuota      int
 	DailyRealtimeQuota      int64
 	MetricsBilledQuota      int
+	PacedSpend              *atomic.Int64 `json:"-"`
 	BillingFundingCommitted bool
 	// ForcePreConsume 为 true 时禁用 BillingSession 的信任额度旁路，
 	// 强制预扣全额。用于异步任务（视频/音乐生成等），因为请求返回后任务仍在运行，
@@ -780,7 +781,9 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 	}
 	reasoningEffort := reasoningEffortFromRequest(request)
 	originModelName := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	pacedSpend, _ := common.GetContextKeyType[*atomic.Int64](c, constant.ContextKeyPacedSpend)
 	info := &RelayInfo{
+		PacedSpend:      pacedSpend,
 		Request:         request,
 		ReasoningEffort: reasoningEffort,
 

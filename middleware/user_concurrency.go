@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
@@ -134,23 +135,50 @@ func (l *userLease) release() {
 	l.local.mu.Unlock()
 }
 
-// WithUserQoS runs after authentication, before channel selection,
-// retries and billing. Responses WebSocket calls enter once per response.create.
+func userQoSRequest(c *gin.Context) bool {
+	return c.Request.Method == http.MethodPost || c.Request.URL.Path == "/v1/realtime" || c.Request.URL.Path == "/v1/tools/tts"
+}
+
+func admitUserSpend(c *gin.Context, name string, checkOnly bool) (*service.SpendReservation, bool) {
+	reservation, retry := service.ReserveMinuteSpend(c.GetInt("id"), name, checkOnly)
+	if retry == 0 {
+		if reservation != nil {
+			common.SetContextKey(c, constant.ContextKeyPacedSpend, &reservation.Charged)
+		}
+		return reservation, true
+	}
+	perfmetrics.RecordAdmissionRejection("user_minute_billing_limit_exceeded")
+	c.Header("Retry-After", strconv.FormatInt(retry, 10))
+	message := i18n.MsgUserMinuteBillingLimit
+	if model.UserMinuteBillingPace(c.GetInt("id")).Daily > 0 {
+		message = i18n.MsgUserSpendPacing
+	}
+	abortWithOpenAiMessage(c, http.StatusTooManyRequests, i18n.T(c, message), "user_minute_billing_limit_exceeded")
+	return nil, false
+}
+
+// Responses WebSocket calls enter once per response.create.
 func WithUserQoS(next gin.HandlerFunc) gin.HandlerFunc {
+	return withUserQoS(false, next)
+}
+
+func withUserQoS(distributing bool, next gin.HandlerFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if c.Request.Method != http.MethodPost && c.Request.URL.Path != "/v1/realtime" && c.Request.URL.Path != "/v1/tools/tts" {
+		if !userQoSRequest(c) {
 			next(c)
 			return
 		}
-		id := c.GetInt("id")
-		if service.MinuteBillingRetryAfter(id) > 0 {
-			perfmetrics.RecordAdmissionRejection("user_minute_billing_limit_exceeded")
-			// A refund, a new cap or an expiring charge may release this
-			// account at the very next sample. Rejections never extend it.
-			c.Header("Retry-After", "1")
-			abortWithOpenAiMessage(c, http.StatusTooManyRequests, i18n.T(c, i18n.MsgUserMinuteBillingLimit), "user_minute_billing_limit_exceeded")
-			return
+		if model.MinuteBillingEnabled() {
+			name, _ := c.Request.Context().Value(constant.ContextKeyPacingModel).(string)
+			reservation, allowed := admitUserSpend(c, name, distributing)
+			if !allowed {
+				return
+			}
+			if reservation != nil {
+				defer reservation.Finish()
+			}
 		}
+		id := c.GetInt("id")
 		node := common.NodeName
 		limit := model.UserConcurrencyLimit(id, node)
 		if limit <= 0 {

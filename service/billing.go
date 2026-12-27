@@ -194,4 +194,9 @@ func recordRequestBilledQuota(info *relaycommon.RelayInfo, actual int) {
 	delta := actual - info.MetricsBilledQuota
 	perfmetrics.RecordBilledQuota(info.OriginModelName, info.GetChannelID(), delta)
 	info.MetricsBilledQuota = actual
+	if info.PacedSpend != nil {
+		// Use the same committed cumulative amount as the metrics. Retries,
+		// partial realtime charges and the final event share one observer.
+		info.PacedSpend.Store(int64(actual))
+	}
 }

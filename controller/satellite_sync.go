@@ -102,6 +102,10 @@ func SatelliteSync(c *gin.Context) {
 		c.Status(http.StatusBadRequest)
 		return
 	}
+	if request.PacingDemand != nil && !request.DailyQuotaSnapshotRequested {
+		c.Status(http.StatusBadRequest)
+		return
+	}
 	if len(request.OfficialSpend) > 0 && !request.KeyRoutingRequested ||
 		request.KeyRoutingRequested && (request.Mode != service.SatelliteSyncModeKeyUsage || len(request.Events) != 0) {
 		c.Status(http.StatusBadRequest)
@@ -234,6 +238,9 @@ func SatelliteSync(c *gin.Context) {
 			if err != nil {
 				c.Status(http.StatusServiceUnavailable)
 				return
+			}
+			if len(request.PacingDemand) > 0 {
+				response.Pacing = service.ExchangePacingDemand(c.Request.Context(), nodeID, request.PacingDemand)
 			}
 		}
 	}

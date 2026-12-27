@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"math"
+	"os"
 	"slices"
 	"sync/atomic"
 
@@ -20,11 +21,21 @@ type minuteBillingPolicy map[int]int64
 
 // Keep fixed limits intact when switching modes. The budget is copied from
 // the locked user row by the same transaction that changes the daily limit.
-// Only normalized hour weights travel with the signed configuration.
+// Only the node count travels with the weights. The equal-share fallback
+// works immediately on startup, even before the first allocation arrives.
 type MinuteBillingPace struct {
 	Daily int64      `json:"daily"`
 	Day   int64      `json:"day"`
 	Hours [24]uint32 `json:"hours"`
+	Nodes int        `json:"nodes,omitempty"`
+}
+
+func MinutePacingPeers() []string {
+	var peers map[string]string
+	if common.IsSatellite() || common.UnmarshalJsonStr(os.Getenv("SATELLITE_SYNC_NODES"), &peers) != nil {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(peers))
 }
 
 type minuteBillingPolicies struct {
@@ -86,7 +97,7 @@ func parseMinutePacing(raw string) (map[int]MinuteBillingPace, error) {
 		return nil, common.NewMessage("Invalid parameters")
 	}
 	for id, plan := range plans {
-		if id <= 0 || plan.Daily <= 0 || plan.Daily > common.MaxWalletQuota ||
+		if id <= 0 || plan.Daily <= 0 || plan.Daily > common.MaxWalletQuota || plan.Nodes < 0 ||
 			plan.Day < 0 || plan.Day != 0 && DailyQuotaDay(plan.Day) != plan.Day {
 			return nil, common.NewMessage("Invalid parameters")
 		}
@@ -196,10 +207,12 @@ func UpdateMinutePacingWithTx(tx *gorm.DB, user *User, enable *bool, verified bo
 		if user.DailyQuotaLimit <= 0 || user.DailyQuotaLimit > common.MaxWalletQuota {
 			return common.NewMessage("Set a positive daily billing limit first.")
 		}
-		if plan.Daily == int64(user.DailyQuotaLimit) {
+		nodes := 1 + len(MinutePacingPeers())
+		if plan.Daily == int64(user.DailyQuotaLimit) && plan.Nodes == nodes {
 			return nil
 		}
 		plan.Daily = int64(user.DailyQuotaLimit)
+		plan.Nodes = nodes
 		plans[user.Id] = plan
 	}
 	return saveMinutePacing(tx, &opt, plans)
@@ -267,8 +280,9 @@ func RefreshMinuteBillingProfiles(ctx context.Context, day int64) error {
 		return nil
 	}
 	var ids []int
+	nodes := 1 + len(MinutePacingPeers())
 	for id, plan := range p.dynamic {
-		if plan.Day < day {
+		if plan.Day < day || plan.Nodes != nodes {
 			ids = append(ids, id)
 			if len(ids) == 40 {
 				break
@@ -315,10 +329,11 @@ func RefreshMinuteBillingProfiles(ctx context.Context, day int64) error {
 		changed := false
 		for id, amounts := range history {
 			plan, ok := plans[id]
-			if !ok || plan.Day >= day {
+			if !ok || plan.Day > day || plan.Day == day && plan.Nodes == nodes {
 				continue
 			}
 			plan.Day, plan.Hours = day, minutePacingWeights(*amounts)
+			plan.Nodes = nodes
 			plans[id] = plan
 			changed = true
 		}

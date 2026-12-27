@@ -17,30 +17,15 @@ type MinuteBillingUsage struct {
 	ObservedAt int64 `json:"observed_at"`
 }
 
-// Only the sampler mutates the counters. A request reads a precomputed
-// deadline, never a database, Redis or the primary node.
+// Fixed caps use a precomputed release time. Dynamic caps debit a local
+// bucket. Neither admission path waits for storage or another node.
 type minuteBillingHold struct {
 	limit, daily, until int64
 	usage               MinuteBillingUsage
+	bucket              *spendBucket
 }
 
 var minuteBillingHolds atomic.Pointer[map[int]minuteBillingHold]
-
-func MinuteBillingRetryAfter(userID int) int64 {
-	current := minuteBillingHolds.Load()
-	if current == nil {
-		return 0
-	}
-	hold, ok := (*current)[userID]
-	if !ok || hold.until == 0 || hold.limit != model.UserMinuteBillingLimit(userID) || hold.daily != model.UserMinuteBillingPace(userID).Daily {
-		return 0
-	}
-	remaining := hold.until - time.Now().Unix()
-	if remaining > 60 {
-		return 0
-	}
-	return max(0, remaining)
-}
 
 func CurrentMinuteBillingUsage(userID int) *MinuteBillingUsage {
 	current := minuteBillingHolds.Load()
@@ -66,6 +51,7 @@ type minuteBillingWindow struct {
 	remoteAt, remoteRevision, external int64
 	externalReserved                   int64
 	spend                              []minuteSpend
+	bucket                             *spendBucket
 }
 
 // Establish a baseline on activation or after a prolonged outage. Treat a
@@ -138,9 +124,9 @@ func (w *minuteBillingWindow) releaseAt(limit int64) int64 {
 }
 
 // Allocate the next minute's share of the remaining day, not a fixed
-// ceiling. Integrate partial hours and blend at the boundary. In the last
-// minute the daily budget alone constrains new admissions.
-func (w *minuteBillingWindow) pace(now int64, plan model.MinuteBillingPace) (MinuteBillingUsage, int64) {
+// ceiling. The rolling total is for reporting only. Return an unrounded
+// per-second rate, including when the budget is below one unit per minute.
+func (w *minuteBillingWindow) pace(now int64, plan model.MinuteBillingPace) (MinuteBillingUsage, float64) {
 	day := model.DailyQuotaDay(now)
 	usage := MinuteBillingUsage{ObservedAt: now, Weighted: plan.Day == day && plan.Hours[0] != 0}
 	for _, value := range w.spend {
@@ -157,11 +143,11 @@ func (w *minuteBillingWindow) pace(now int64, plan model.MinuteBillingPace) (Min
 	remaining := max(0, plan.Daily-max(0, settled)-reserved)
 	untilMidnight := day + 86400 - now
 	if remaining == 0 {
-		return usage, min(now+2, day+86400)
+		return usage, 0
 	}
 	if untilMidnight <= 60 {
-		usage.Target = min(int64(common.MaxWalletQuota), usage.Used+remaining)
-		return usage, 0
+		usage.Target = remaining
+		return usage, float64(remaining) / float64(untilMidnight)
 	}
 
 	var minuteWeight, remainingWeight int64
@@ -182,12 +168,14 @@ func (w *minuteBillingWindow) pace(now int64, plan model.MinuteBillingPace) (Min
 		return MinuteBillingUsage{}, 0
 	}
 	usage.Target = max(1, int64(units))
-	return usage, min(w.releaseAt(usage.Target), now+2, day+86400)
+	return usage, float64(remaining) * (float64(minuteWeight) / float64(remainingWeight)) / 60
 }
 
 type minuteBillingSampler struct {
-	remote  atomic.Pointer[model.DailyQuotaSnapshot]
-	windows map[int]*minuteBillingWindow
+	remote     atomic.Pointer[model.DailyQuotaSnapshot]
+	windows    map[int]*minuteBillingWindow
+	allocation atomic.Pointer[PacingAllocation]
+	peers      []string
 }
 
 // Fetch independently so a slow return path cannot delay local observations.
@@ -200,9 +188,13 @@ func (s *minuteBillingSampler) readExternal(ctx context.Context) {
 	defer cancel()
 	result, err := requestDailyQuota(work, SatelliteSyncRequest{
 		Version: 1, Mode: "daily_quota", DailyQuotaLocalAdmission: true, DailyQuotaSnapshotRequested: true,
+		PacingDemand: currentPacingDemand(),
 	})
 	if err == nil && model.ValidateDailyQuotaSnapshot(result.DailyQuotaSnapshot) == nil && result.DailyQuotaSnapshot.Ready {
 		s.remote.Store(result.DailyQuotaSnapshot)
+		if result.Pacing != nil {
+			s.allocation.Store(result.Pacing)
+		}
 	}
 }
 
@@ -230,6 +222,8 @@ func (s *minuteBillingSampler) publish(ctx context.Context) {
 		}
 	}
 	holds := make(map[int]minuteBillingHold)
+	allocation := s.allocation.Load()
+	tick := time.Now()
 	for _, id := range users {
 		limit := model.UserMinuteBillingLimit(id)
 		plan := model.UserMinuteBillingPace(id)
@@ -250,12 +244,27 @@ func (s *minuteBillingSampler) publish(ctx context.Context) {
 		if plan.Daily > 0 {
 			// No guessed daily usage during initialization. The existing
 			// wallet, daily limit and concurrency checks still apply.
-			if total != nil {
-				usage, release := w.pace(now, plan)
-				holds[id] = minuteBillingHold{limit: limit, daily: plan.Daily, until: release, usage: usage}
+			if total == nil {
+				// Preserve the live bucket for brief sampling gaps. No new
+				// restriction if the account has not been initialized.
+				if previous := minuteBillingHolds.Load(); previous != nil {
+					if h, ok := (*previous)[id]; ok && h.daily == plan.Daily && h.bucket == w.bucket && now-h.usage.ObservedAt <= 5 {
+						holds[id] = h
+					}
+				}
+				continue
 			}
-		} else if until > now {
-			holds[id] = minuteBillingHold{limit: limit, until: until}
+			usage, rate := w.pace(now, plan)
+			if w.bucket == nil || w.bucket.day != model.DailyQuotaDay(now) {
+				w.bucket = &spendBucket{day: model.DailyQuotaDay(now)}
+			}
+			w.bucket.configure(tick, rate, allocation.share(now, id, plan.Nodes))
+			holds[id] = minuteBillingHold{limit: limit, daily: plan.Daily, usage: usage, bucket: w.bucket}
+		} else {
+			w.bucket = nil
+			if until > now {
+				holds[id] = minuteBillingHold{limit: limit, until: until}
+			}
 		}
 	}
 	s.windows = next
@@ -263,11 +272,14 @@ func (s *minuteBillingSampler) publish(ctx context.Context) {
 }
 
 func StartMinuteBillingLimits(ctx context.Context) {
-	var sampler minuteBillingSampler
+	sampler := minuteBillingSampler{peers: model.MinutePacingPeers()}
 	workers := []func(context.Context){sampler.publish}
 	if common.IsSatellite() {
 		workers = append(workers, sampler.readExternal)
 	} else {
+		if len(sampler.peers) > 0 {
+			workers = append(workers, sampler.allocate)
+		}
 		startComponentWorker(func() {
 			ticker := time.NewTicker(time.Minute)
 			defer ticker.Stop()

@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -475,27 +476,36 @@ func TestAdminDailyPacing(t *testing.T) {
 				assert.Nil(t, detail.Data.Usage)
 			}
 		}
-		request := func() *httptest.ResponseRecorder {
+		request := func(charge int64) *httptest.ResponseRecorder {
 			out := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(out)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 			c.Set("id", target.Id)
-			middleware.WithUserQoS(func(c *gin.Context) { c.Status(http.StatusOK) })(c)
+			middleware.WithUserQoS(func(c *gin.Context) {
+				info := relaycommon.GenRelayInfoClaude(c, nil)
+				require.NotNil(t, info.PacedSpend)
+				info.PacedSpend.Store(charge)
+				c.Status(http.StatusOK)
+			})(c)
 			return out
 		}
 		require.NoError(t, model.DB.Model(&cost).Update("used", 6).Error)
 		time.Sleep(time.Second)
 		synctest.Wait()
-		assert.Equal(t, http.StatusOK, request().Code, "the fixed cap is inactive")
+		assert.Equal(t, http.StatusOK, request(0).Code, "the fixed cap is inactive")
 		require.NoError(t, model.DB.Model(&cost).Update("used", usage.Target*2).Error)
 		time.Sleep(time.Second)
 		synctest.Wait()
-		w := request()
+		assert.Equal(t, http.StatusOK, request(50).Code, "the rolling total is reported but never freezes dynamic admission")
+		assert.Equal(t, http.StatusOK, request(50).Code)
+		assert.Equal(t, http.StatusOK, request(50).Code)
+		w := request(50)
 		assert.Equal(t, http.StatusTooManyRequests, w.Code)
 		assert.Equal(t, "1", w.Header().Get("Retry-After"))
-		time.Sleep(60 * time.Second)
+		assert.Contains(t, w.Body.String(), "user_minute_billing_limit_exceeded")
+		time.Sleep(2 * time.Second)
 		synctest.Wait()
-		assert.Equal(t, http.StatusOK, request().Code)
+		assert.Equal(t, http.StatusOK, request(50).Code, "the next credits arrive without waiting for the minute to expire")
 	})
 	clear := issueSecurityEnrollmentProof(t, identity, operation, service.VerificationMethodPassword)
 	require.NoError(t, common.Unmarshal(submit(common.RoleRootUser, `"minute_billing_dynamic":false,"daily_quota_limit":0`, clear).Body.Bytes(), &result))
