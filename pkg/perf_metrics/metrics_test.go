@@ -2860,6 +2860,8 @@ func TestClassifyRelayOutcome(t *testing.T) {
 		{"daily service unavailable", context.Background(), types.NewErrorWithStatusCode(errors.New("unavailable"), "daily_billing_limit", 503), OutcomeFailure},
 		{"upstream daily quota lookalike", context.Background(), types.InitOpenAIError("daily_billing_limit", 403), OutcomeFailure},
 		{"upstream rate limit", context.Background(), types.InitOpenAIError("rate_limit_exceeded", 429), OutcomeFailure},
+		{"upstream 429 with a generic validation envelope", context.Background(), types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Message: "Too many requests"}, 429), OutcomeFailure},
+		{"wrapped upstream 429 retains its origin", context.Background(), types.NewErrorWithStatusCode(types.InitOpenAIError("rate_limit_exceeded", 429), types.ErrorCodeInvalidRequest, 429), OutcomeFailure},
 		{"local quota", context.Background(), types.NewError(errors.New("quota"), types.ErrorCodeInsufficientUserQuota), OutcomeIgnored},
 		{"local violation fee", context.Background(), types.NewError(errors.New("csam"), types.ErrorCodeViolationFeeGrokCSAM), OutcomeIgnored},
 		{"upstream quota", context.Background(), types.InitOpenAIError("insufficient_quota", 429), OutcomeFailure},

@@ -144,6 +144,11 @@ func rootAPIError(apiErr *types.NewAPIError) *types.NewAPIError {
 }
 
 func classifyFailure(local bool, code, errorType string, status int, message string) Outcome {
+	// Some providers wrap a 429 in a generic validation error. Its rate
+	// limit still affects availability, including on a failed stream.
+	if !local && status == http.StatusTooManyRequests {
+		return OutcomeFailure
+	}
 	code, errorType = strings.ToLower(code), strings.ToLower(errorType)
 	category := operation_setting.RequestErrorCategory(status, code, errorType, message)
 	if category == operation_setting.ErrorCategoryCanceled || category == operation_setting.ErrorCategoryParameter {
