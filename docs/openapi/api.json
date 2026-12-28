@@ -1917,6 +1917,10 @@
                         "type": "boolean",
                         "description": "默认关闭，省略时保持原设置。开启要求 daily_quota_limit 大于 0，暂停固定分钟上限。每日按北京时间重置，扣除当天已结算和在途预扣，按剩余时段用量计算目标。参考过去 14 个完整自然日，有用量的天数不足 3 天时均匀分配。同一用户所有令牌和节点共享预算，按近期需求分配到各节点，按秒补充，最多积累约 2 秒。请求放行时按近期模型费用暂占限流额度，结束后按实际结算校准，未计费的请求释放暂占。同步和费用估计存在延迟，近 60 秒已结算金额可能短时超过目标。关闭后恢复已保存的固定上限。"
                       },
+                      "request_trace_errors_only": {
+                        "type": "boolean",
+                        "description": "仅主站 Root 可设置，需绑定该用户的 admin.user.update 安全验证。全局请求追踪开启时，true 仅保留错误、断流和失败重试的追踪，false 恢复完整追踪。省略则不修改。消费和计费记录不受影响。"
+                      },
                       "node_concurrency_limits": {
                         "type": "object",
                         "description": "节点 ID 对应的并发上限。同一用户在一个节点的全部令牌共享额度。仅提交变更的节点，0 表示取消限制。超限返回 HTTP 429。",
@@ -2019,7 +2023,7 @@
       "get": {
         "summary": "获取指定用户",
         "deprecated": false,
-        "description": "需要管理员权限。Root 可查看 data.minute_billing_limit 固定分钟上限、data.minute_billing_dynamic 动态调节开关及 data.node_concurrency_limits 各节点并发上限。固定和并发上限为 0 表示不限。动态模式下，采样就绪时 data.minute_billing_usage 包含 used（近 60 秒已结算额度）、target（当前分钟目标）、weighted（是否使用历史时段权重）及 observed_at（Unix 秒）。金额均为内部额度单位。",
+        "description": "需要管理员权限。Root 可查看 data.minute_billing_limit 固定分钟上限、data.minute_billing_dynamic 动态调节开关及 data.node_concurrency_limits 各节点并发上限。主站 Root 还可查看 data.request_trace_errors_only（是否仅保留错误追踪）。固定和并发上限为 0 表示不限。动态模式下，采样就绪时 data.minute_billing_usage 包含 used（近 60 秒已结算额度）、target（当前分钟目标）、weighted（是否使用历史时段权重）及 observed_at（Unix 秒）。金额均为内部额度单位。",
         "tags": [
           "用户管理"
         ],

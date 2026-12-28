@@ -178,6 +178,9 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 // RecordRelayErrorLog writes the error log of a failed relay request when
 // error logs are on. channelId is 0 for a request that reached no channel.
 func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
+	if err != nil {
+		retainFailedTrace(c)
+	}
 	if !constant.ErrorLogEnabled || !types.IsRecordErrorLog(err) {
 		return
 	}

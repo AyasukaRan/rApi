@@ -243,13 +243,21 @@ type traceLeg struct {
 	objectContentType string
 }
 
+// The decision is shared with copied log contexts without retaining any body
+// buffers. It can only transition from pending to retained, even across retries.
+type traceReference struct {
+	id   string
+	keep atomic.Bool
+}
+
 type requestTraceCollector struct {
-	mu       sync.Mutex
-	traceId  string
-	format   string
-	userID   int
-	legs     []*traceLeg
-	clientTo *traceCaptureBuffer
+	reference *traceReference
+	mu        sync.Mutex
+	traceId   string
+	format    string
+	userID    int
+	legs      []*traceLeg
+	clientTo  *traceCaptureBuffer
 	// secrets are scrubbed out of every header value, URL and body before
 	// anything is stored. Collected as the request progresses because the
 	// channel key is only known once a channel has been picked.
@@ -395,9 +403,15 @@ func traceCollectorFrom(c *gin.Context) *requestTraceCollector {
 	return collector
 }
 
-// BeginRequestTrace starts capturing the exchange and returns the trace id that
-// the usage log must carry to make it findable. It returns "" when tracing is
-// off, which every caller treats as "do nothing".
+// An earlier failure still matters when a later attempt succeeds.
+func retainFailedTrace(c *gin.Context) {
+	if collector := traceCollectorFrom(c); collector != nil && collector.reference != nil {
+		collector.reference.keep.Store(true)
+	}
+}
+
+// BeginRequestTrace returns a capture id so the caller can register cleanup.
+// Only RequestTraceId exposes a link for a request that will be retained.
 //
 // The client's response is teed here rather than in a middleware because
 // router.Use on the relay router applies to the whole engine, which would wrap
@@ -412,11 +426,13 @@ func BeginRequestTrace(c *gin.Context, relayFormat string) string {
 		userID:   c.GetInt("id"),
 		clientTo: newTraceCaptureBuffer(common.RequestTraceMaxBytes),
 	}
+	collector.reference = &traceReference{id: collector.traceId}
+	collector.reference.keep.Store(!model.UserTraceErrorsOnly(collector.userID))
 	if tokenKey := common.GetContextKeyString(c, constant.ContextKeyTokenKey); tokenKey != "" {
 		collector.addSecret(tokenKey)
 	}
 	c.Set(requestTraceContextKey, collector)
-	c.Set(requestTraceIdContextKey, collector.traceId)
+	c.Set(requestTraceIdContextKey, collector.reference)
 	c.Writer = &traceResponseWriter{ResponseWriter: c.Writer, collector: collector}
 	return collector.traceId
 }
@@ -426,7 +442,12 @@ func RequestTraceId(c *gin.Context) string {
 	if c == nil {
 		return ""
 	}
-	return c.GetString(requestTraceIdContextKey)
+	value, _ := c.Get(requestTraceIdContextKey)
+	ref, _ := value.(*traceReference)
+	if ref == nil || !ref.keep.Load() {
+		return ""
+	}
+	return ref.id
 }
 
 // CaptureUpstreamRequest records what new-api actually sent to the provider:
@@ -452,6 +473,9 @@ func CaptureUpstreamRequest(c *gin.Context, info *relaycommon.RelayInfo, req *ht
 		record.Url = collector.scrub(relaycommon.SanitizeURLForLog(req.URL.String()))
 	}
 	if info != nil {
+		if info.RetryIndex > 0 {
+			retainFailedTrace(c)
+		}
 		record.Attempt = info.RetryIndex
 		record.ChannelId = info.ChannelId
 		record.Format = string(info.GetFinalRequestRelayFormat())
@@ -537,6 +561,9 @@ func CaptureUpstreamResponse(c *gin.Context, info *relaycommon.RelayInfo, resp *
 	if collector == nil || resp == nil {
 		return
 	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		retainFailedTrace(c)
+	}
 	record := &model.RequestTrace{
 		TraceId:   collector.traceId,
 		Direction: model.TraceDirectionUpstreamResponse,
@@ -576,6 +603,16 @@ func FinishRequestTrace(c *gin.Context) {
 	if collector == nil {
 		return
 	}
+	if collector.reference != nil && !collector.reference.keep.Load() {
+		// This is deferred inside the relay handler, before outer recovery
+		// middleware has a chance to turn a panic into an HTTP 500.
+		if cause := recover(); cause != nil {
+			collector.reference.keep.Store(true)
+			defer panic(cause)
+		} else if c.Writer.Status() >= http.StatusBadRequest || c.IsAborted() || len(c.Errors) != 0 || c.Request.Context().Err() != nil {
+			collector.reference.keep.Store(true)
+		}
+	}
 	// Later legs cannot arrive: the handler has returned and the pinger
 	// goroutines are joined, so this is the only reader left. The trace id is
 	// left on the context so a log written afterwards can still point at it.
@@ -591,6 +628,15 @@ func FinishRequestTrace(c *gin.Context) {
 	legs := collector.legs
 	collector.legs = nil
 	collector.mu.Unlock()
+
+	// On a clean request, release retained readers and any temporary spool
+	// before opening the client body or queuing compression, storage and sync.
+	if collector.reference != nil && !collector.reference.keep.Load() {
+		job := traceWriteJob{legs: legs}
+		job.close()
+		collector.clientTo.Close()
+		return
+	}
 
 	// Client request storage belongs to gin and is released after the handler.
 	// Take only the captured legs and immutable redaction context into the queue.
@@ -1119,6 +1165,9 @@ type traceBodyTee struct {
 
 func (t *traceBodyTee) Read(p []byte) (int, error) {
 	n, err := t.ReadCloser.Read(p)
+	if err != nil && err != io.EOF && t.collector.reference != nil {
+		t.collector.reference.keep.Store(true)
+	}
 	if n > 0 {
 		t.collector.mu.Lock()
 		t.sink.Write(p[:n])
@@ -1145,6 +1194,9 @@ func (w *traceResponseWriter) Unwrap() http.ResponseWriter {
 
 func (w *traceResponseWriter) Write(data []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(data)
+	if (err != nil || n != len(data)) && w.collector.reference != nil {
+		w.collector.reference.keep.Store(true)
+	}
 	w.collector.mu.Lock()
 	w.collector.clientTo.Write(data[:n])
 	w.collector.mu.Unlock()
@@ -1153,6 +1205,9 @@ func (w *traceResponseWriter) Write(data []byte) (int, error) {
 
 func (w *traceResponseWriter) WriteString(data string) (int, error) {
 	n, err := w.ResponseWriter.WriteString(data)
+	if (err != nil || n != len(data)) && w.collector.reference != nil {
+		w.collector.reference.keep.Store(true)
+	}
 	w.collector.mu.Lock()
 	w.collector.clientTo.Write([]byte(data[:n]))
 	w.collector.mu.Unlock()

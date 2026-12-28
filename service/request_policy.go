@@ -161,6 +161,7 @@ func RecordPolicyFailure(c *gin.Context, channelID int, err *types.NewAPIError, 
 	if c == nil || err == nil {
 		return
 	}
+	retainFailedTrace(c)
 	source := RelayErrorSource(err)
 	state := RequestPolicy(c)
 	event := PolicyEvent{ChannelID: channelID, Status: err.StatusCode, ErrorCode: string(err.GetErrorCode()), ErrorSource: source, Decision: PolicyDecision{Action: "failure", Reason: "upstream_failure", Source: source}}
@@ -185,8 +186,13 @@ func MarkRequestPolicySuccess(c *gin.Context, stream *relaycommon.StreamStatus) 
 		return
 	}
 	state.OutcomeRecorded = true
-	state.Successful = stream == nil || stream.IsNormalEnd() && !stream.HasErrors() && (stream.ResponseOutcome() == "" || stream.ResponseOutcome() == "completed")
+	outcome := stream.OutcomeSnapshot()
+	state.Successful = stream == nil || stream.IsNormalEnd() && !outcome.HasErrors && (outcome.Response == relaycommon.ResponseOutcomeUnknown || outcome.Response == relaycommon.ResponseOutcomeCompleted)
 	decision := PolicyDecision{Action: "success", Reason: "request_completed", Source: "upstream"}
+	missingTerminal := outcome.ExpectsTerminal && outcome.Response == relaycommon.ResponseOutcomeUnknown
+	if !state.Successful || state.Attempts > 1 || missingTerminal || c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+		retainFailedTrace(c)
+	}
 	if !state.Successful {
 		decision = PolicyDecision{Action: "stop", Reason: "stream_not_successful", Source: "system"}
 	}
@@ -223,6 +229,7 @@ func RecordRequestPolicyTermination(c *gin.Context, apiErr *types.NewAPIError) {
 	if c == nil || apiErr == nil {
 		return
 	}
+	retainFailedTrace(c)
 	state := RequestPolicy(c)
 	if state.FinalLogged {
 		return

@@ -220,6 +220,152 @@ func TestAdminUserRoutineEditsDoNotRequireProof(t *testing.T) {
 	assert.EqualValues(t, 1, count)
 }
 
+func TestAdminUserTraceRetention(t *testing.T) {
+	t.Setenv("SATELLITE_ROLE", "primary")
+	operator, identity, target := setupAdminUserTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.UserDailyQuota{}, &model.DailyQuotaHistoryState{}))
+	require.NoError(t, authz.Init(model.DB))
+	require.NoError(t, model.LOG_DB.AutoMigrate(&model.Log{}))
+	require.NoError(t, model.MigrateRequestTraces())
+	enabled := common.RequestTraceEnabled
+	common.RequestTraceEnabled = true
+	t.Cleanup(func() {
+		common.RequestTraceEnabled = enabled
+		require.NoError(t, model.DB.Model(&model.Option{}).Where(&model.Option{Key: "UserRequestTraceErrorsOnly"}).Update("value", "{}").Error)
+		require.NoError(t, model.PublishUserTracePolicy())
+	})
+	proof := func() string {
+		op := service.VerificationOperation{Scope: service.VerificationScopeAdminUserUpdate, Context: []byte(fmt.Sprintf(`{"user_id":%d}`, target.Id))}
+		return issueSecurityEnrollmentProof(t, identity, op, service.VerificationMethodPassword)
+	}
+	submit := func(role int, value bool, token string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"id":%d,"username":"managed-user","group":"default","request_trace_errors_only":%t}`, target.Id, value)
+		return adminUserRequest(http.MethodPut, "/api/user/", body, token, identity, role, nil, UpdateUser)
+	}
+	detail := func(role int) *bool {
+		params := gin.Params{{Key: "id", Value: fmt.Sprint(target.Id)}}
+		resp := adminUserRequest(http.MethodGet, "/api/user/2", "", "", identity, role, params, GetUser)
+		var reply struct {
+			Success bool `json:"success"`
+			Data    struct {
+				ErrorsOnly *bool `json:"request_trace_errors_only"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(resp.Body.Bytes(), &reply))
+		require.True(t, reply.Success)
+		return reply.Data.ErrorsOnly
+	}
+	require.False(t, model.UserTraceErrorsOnly(target.Id))
+	require.Equal(t, http.StatusForbidden, submit(common.RoleRootUser, true, "").Code)
+	require.Error(t, model.UpdateOption("UserRequestTraceErrorsOnly", "{}"))
+	require.Error(t, model.UpdateOptionsBulk(map[string]string{"userrequesttraceerrorsonly": "{}"}))
+	var result struct {
+		Success bool `json:"success"`
+	}
+	token := proof()
+	require.NoError(t, common.Unmarshal(submit(common.RoleAdminUser, true, token).Body.Bytes(), &result))
+	require.False(t, result.Success)
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	require.NoError(t, common.Unmarshal(submit(common.RoleRootUser, true, token).Body.Bytes(), &result))
+	require.False(t, result.Success)
+	t.Setenv("SATELLITE_ROLE", "primary")
+	require.NoError(t, common.Unmarshal(submit(common.RoleRootUser, true, token).Body.Bytes(), &result))
+	require.True(t, result.Success)
+	require.Equal(t, http.StatusForbidden, submit(common.RoleRootUser, false, token).Code)
+	assert.Nil(t, detail(common.RoleAdminUser))
+	assert.Equal(t, new(true), detail(common.RoleRootUser))
+	assert.False(t, model.UserTraceErrorsOnly(operator.Id))
+	require.True(t, model.UserTraceErrorsOnly(target.Id))
+
+	start := func(id int) (*gin.Context, string) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Set("id", id)
+		c.Set(common.RequestIdKey, common.NewRequestId())
+		traceID := service.BeginRequestTrace(c, "openai")
+		require.NotEmpty(t, traceID)
+		return c, traceID
+	}
+	clean, cleanID := start(target.Id)
+	completed := relaycommon.NewStreamStatus()
+	completed.RequireTerminal()
+	completed.MarkCompleted()
+	completed.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+	_, err := clean.Writer.WriteString("data: [DONE]\n\n")
+	require.NoError(t, err)
+	service.MarkRequestPolicySuccess(clean, completed)
+	assert.Empty(t, service.RequestTraceId(clean))
+	service.FinishRequestTrace(clean)
+	assert.Empty(t, service.RequestTraceId(clean))
+
+	interrupted := relaycommon.NewStreamStatus()
+	interrupted.SetEndReason(relaycommon.StreamEndReasonScannerErr, errors.New("upstream reset"))
+	unterminated := relaycommon.NewStreamStatus()
+	unterminated.RequireTerminal()
+	unterminated.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+	for _, test := range []struct {
+		name                 string
+		id, status, upstream int
+		stream               *relaycommon.StreamStatus
+	}{
+		{"HTTP error", target.Id, 400, 0, nil},
+		{"scanner failure after headers", target.Id, 200, 0, interrupted},
+		{"client disconnected", target.Id, 499, 0, nil},
+		{"missing required terminal", target.Id, 200, 0, unterminated},
+		{"recovered upstream error", target.Id, 200, 503, nil},
+		{"other user", operator.Id, 200, 0, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c, id := start(test.id)
+			copyContext := c.Copy()
+			if test.upstream != 0 {
+				service.CaptureUpstreamResponse(c, nil, &http.Response{StatusCode: test.upstream})
+			}
+			c.Status(test.status)
+			_, err := c.Writer.WriteString("partial response")
+			require.NoError(t, err)
+			if test.status == 200 {
+				service.MarkRequestPolicySuccess(c, test.stream)
+				assert.Equal(t, id, service.RequestTraceId(c))
+			}
+			service.FinishRequestTrace(c)
+			assert.Equal(t, id, service.RequestTraceId(copyContext))
+			var stored model.RequestTrace
+			require.Eventually(t, func() bool {
+				return model.LOG_DB.Where(&model.RequestTrace{TraceId: id, Direction: model.TraceDirectionClientResponse}).First(&stored).Error == nil
+			}, 5*time.Second, 10*time.Millisecond)
+			assert.Equal(t, test.status, stored.Status)
+			assert.Equal(t, "partial response", stored.Body)
+		})
+	}
+	// Both the partial response and the original panic belong to the outer
+	// recovery middleware when the relay fails after committing HTTP 200.
+	crashed, crashedID := start(target.Id)
+	assert.PanicsWithValue(t, "relay failed", func() {
+		defer service.FinishRequestTrace(crashed)
+		panic("relay failed")
+	})
+	assert.Equal(t, crashedID, service.RequestTraceId(crashed))
+	pending, pendingID := start(target.Id)
+	require.NoError(t, common.Unmarshal(submit(common.RoleRootUser, false, proof()).Body.Bytes(), &result))
+	require.True(t, result.Success)
+	assert.Equal(t, new(false), detail(common.RoleRootUser))
+	service.MarkRequestPolicySuccess(pending, nil)
+	service.FinishRequestTrace(pending)
+	assert.Empty(t, service.RequestTraceId(pending))
+	var count int64
+	require.NoError(t, model.LOG_DB.Model(&model.RequestTrace{}).Where("trace_id IN ?", []string{cleanID, pendingID}).Count(&count).Error)
+	assert.Zero(t, count)
+	require.Eventually(t, func() bool {
+		return model.LOG_DB.Model(&model.RequestTrace{}).Where("trace_id = ?", crashedID).Count(&count).Error == nil && count == 2
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.False(t, model.UserTraceErrorsOnly(target.Id))
+	reloaded, err := model.GetUserById(target.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, target.Quota, reloaded.Quota)
+	assert.Equal(t, target.AuthVersion, reloaded.AuthVersion)
+}
+
 func TestAdminUserConcurrencyLimits(t *testing.T) {
 	_, identity, target := setupAdminUserTest(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}, &model.CasbinRule{}, &model.AuthzRole{}))

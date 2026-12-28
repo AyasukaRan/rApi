@@ -61,7 +61,8 @@ function renderPermissions(
   groupAccess?: UserGroupAccess,
   dailyQuota?: UserDailyQuota | null,
   nodeLimits?: Record<string, number>,
-  dynamic = false
+  dynamic = false,
+  errorsOnly = false
 ) {
   useAuthStore
     .getState()
@@ -114,6 +115,7 @@ function renderPermissions(
           daily_quota_limit: dailyQuotaLimit,
           minute_billing_limit: 500_000,
           minute_billing_dynamic: dynamic,
+          request_trace_errors_only: errorsOnly,
           minute_billing_usage: dynamic
             ? {
                 used: 500_000,
@@ -330,6 +332,63 @@ it.each(['inherit', 'restricted', 'empty'] as const)(
       )
     )
     expect(put.mock.calls[0][1]).not.toHaveProperty('admin_permissions')
+  }
+)
+
+it.each([false, true])(
+  'changes error-only tracing after verifying the selected user (previous=%s)',
+  async (previous) => {
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    vi.spyOn(api, 'post').mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          proof_token: 'trace-proof',
+          method: '2fa',
+          scope: 'admin.user.update',
+          expires_at: Math.floor(Date.now() / 1000) + 60,
+        },
+      },
+    })
+    renderPermissions(
+      100,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      previous
+    )
+    const toggle = await screen.findByRole('switch', {
+      name: 'Keep only error traces',
+    })
+    expect(toggle).toHaveAttribute('aria-checked', String(previous))
+    await userEvent.click(toggle)
+    await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    expect(put).not.toHaveBeenCalled()
+    await userEvent.type(
+      await screen.findByLabelText('Authenticator code or backup code'),
+      '123456'
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Verify' }))
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith(
+        '/api/user/',
+        expect.objectContaining({
+          id: 2,
+          request_trace_errors_only: !previous,
+        }),
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'trace-proof' },
+          singleUseAuthorization: true,
+        })
+      )
+    )
+    expect(put.mock.calls[0][1]).not.toHaveProperty('daily_quota_limit')
+    expect(put.mock.calls[0][1]).not.toHaveProperty('minute_billing_limit')
   }
 )
 
@@ -576,11 +635,15 @@ it('ordinary administrators cannot edit account group restrictions', async () =>
   expect(
     screen.queryByRole('combobox', { name: 'Group access' })
   ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('switch', { name: 'Keep only error traces' })
+  ).not.toBeInTheDocument()
   await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
   expect(put.mock.calls[0][1]).not.toHaveProperty('group_access')
   expect(put.mock.calls[0][1]).not.toHaveProperty('minute_billing_limit')
   expect(put.mock.calls[0][1]).not.toHaveProperty('minute_billing_dynamic')
+  expect(put.mock.calls[0][1]).not.toHaveProperty('request_trace_errors_only')
   expect(put.mock.calls[0][1]).not.toHaveProperty('node_concurrency_limits')
 })
 

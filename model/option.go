@@ -275,6 +275,7 @@ func LoadOptionsFromDatabase() error {
 		}
 	}()
 	passkeyOptions := make(map[string]string)
+	traceUsers := "{}"
 	concurrencyLimits := "{}"
 	minuteLimits := "{}"
 	minutePacing := "{}"
@@ -296,6 +297,10 @@ func LoadOptionsFromDatabase() error {
 			minuteLimits = option.Value
 			continue
 		}
+		if option.Key == userTraceOption {
+			traceUsers = option.Value
+			continue
+		}
 		if option.Key == userConcurrencyOption {
 			concurrencyLimits = option.Value
 			continue
@@ -313,6 +318,9 @@ func LoadOptionsFromDatabase() error {
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
+	if err := loadTraceErrorsOnlyUsers(traceUsers); err != nil {
+		return err
+	}
 	if err := loadUserConcurrencyLimits(concurrencyLimits); err != nil {
 		return err
 	}
@@ -352,7 +360,7 @@ func IsRetiredSelfServiceBillingOption(key string) bool {
 func validateOptionValue(key string, value string) error {
 	// Per-user changes require the target-bound proof on the admin user route.
 	if strings.EqualFold(strings.TrimSpace(key), userConcurrencyOption) || strings.EqualFold(strings.TrimSpace(key), minuteBillingOption) ||
-		strings.EqualFold(strings.TrimSpace(key), minutePacingOption) {
+		strings.EqualFold(strings.TrimSpace(key), minutePacingOption) || strings.EqualFold(strings.TrimSpace(key), userTraceOption) {
 		return common.NewMessage("Invalid parameters")
 	}
 	if key == dailyWeightLogGapAtKey || ((key == "LogConsumeEnabled" || key == "KeyUsageArchiveEnabled") && value != "true" && value != "false") {

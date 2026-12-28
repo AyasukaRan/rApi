@@ -80,6 +80,7 @@ export const userSchema = z.object({
   daily_quota_limit: z.number().optional(),
   minute_billing_limit: z.number().int().nonnegative().optional(),
   minute_billing_dynamic: z.boolean().optional(),
+  request_trace_errors_only: z.boolean().optional(),
   minute_billing_usage: z
     .object({
       used: z.number().int().nonnegative(),
@@ -171,6 +172,7 @@ export interface UserFormData {
   daily_quota_limit?: number // Admin-only update; 0 disables the daily limit
   minute_billing_limit?: number // Root only, quota units across all nodes
   minute_billing_dynamic?: boolean
+  request_trace_errors_only?: boolean
   group?: string // Only used when updating user
   remark?: string // Only used when updating user
   group_access?: UserGroupAccess

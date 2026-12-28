@@ -242,6 +242,11 @@ export function UsersMutateDrawer({
   const nodeLimits = form.watch('nodeLimits')
   const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
   const canEditDailyLimit = isUpdate && (currentUser?.role ?? 0) >= ROLE.ADMIN
+  const canEditTracePolicy =
+    isUpdate &&
+    canEditAdminPermissions &&
+    loadedUserId === currentRow?.id &&
+    form.formState.defaultValues?.request_trace_errors_only !== undefined
   const canEditMinuteLimit =
     isUpdate &&
     canEditAdminPermissions &&
@@ -292,6 +297,12 @@ export function UsersMutateDrawer({
         currentRow?.id,
         permissionCatalog
       )
+      if (
+        canEditTracePolicy &&
+        form.getFieldState('request_trace_errors_only').isDirty
+      ) {
+        payload.request_trace_errors_only = data.request_trace_errors_only
+      }
       if (
         canEditPacing &&
         form.getFieldState('minute_billing_dynamic').isDirty
@@ -348,10 +359,11 @@ export function UsersMutateDrawer({
           )
         }
       }
-      // Account credentials, access and limits use a single target-bound proof.
+      // Sensitive settings share a single proof bound to the target account.
       let proofToken: string | undefined
       if (isUpdate && currentRow) {
-        const changesLimits =
+        const changesPolicy =
+          payload.request_trace_errors_only !== undefined ||
           payload.minute_billing_limit !== undefined ||
           payload.minute_billing_dynamic !== undefined ||
           (data.minute_billing_dynamic &&
@@ -361,12 +373,12 @@ export function UsersMutateDrawer({
           payload.password ||
           payload.admin_permissions ||
           payload.group_access ||
-          changesLimits
+          changesPolicy
         ) {
           const proof = await requestVerification({
             scope: 'admin.user.update',
             context: { user_id: currentRow.id },
-            title: changesLimits
+            title: changesPolicy
               ? t('Verify user changes')
               : t('Verify to update user credentials'),
             description: t(
@@ -916,6 +928,31 @@ export function UsersMutateDrawer({
                         </FieldDescription>
                       </FieldSet>
                     )}
+
+                  {canEditTracePolicy && (
+                    <FormField
+                      control={form.control}
+                      name='request_trace_errors_only'
+                      render={({ field }) => (
+                        <FormItem className={sideDrawerSwitchItemClassName()}>
+                          <div className='flex flex-col gap-1'>
+                            <FormLabel>{t('Keep only error traces')}</FormLabel>
+                            <FormDescription>
+                              {t(
+                                'Skip successful requests. Keep failures, interrupted streams and retries. Billing is unchanged.'
+                              )}
+                            </FormDescription>
+                          </div>
+                          <FormControl>
+                            <Switch
+                              checked={!!field.value}
+                              onCheckedChange={field.onChange}
+                            />
+                          </FormControl>
+                        </FormItem>
+                      )}
+                    />
+                  )}
 
                   <FormField
                     control={form.control}

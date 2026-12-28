@@ -474,8 +474,13 @@ func GetUser(c *gin.Context) {
 	var concurrency map[string]int
 	var minuteLimit *int64
 	var dynamic *bool
+	var traceErrorsOnly *bool
 	var minuteUsage *service.MinuteBillingUsage
 	if myRole == common.RoleRootUser {
+		if !common.IsSatellite() {
+			errorsOnly := model.UserTraceErrorsOnly(id)
+			traceErrorsOnly = &errorsOnly
+		}
 		concurrency = userConcurrencyNodes(id)
 		limit := model.UserMinuteBillingLimit(id)
 		minuteLimit = &limit
@@ -500,13 +505,14 @@ func GetUser(c *gin.Context) {
 	}
 	common.ApiSuccess(c, struct {
 		*model.User
-		GroupAccess           *model.UserGroupAccess      `json:"group_access,omitempty"`
-		DailyQuota            *model.UserDailyQuotaUsage  `json:"daily_quota"`
-		NodeConcurrencyLimits map[string]int              `json:"node_concurrency_limits,omitempty"`
-		MinuteBillingLimit    *int64                      `json:"minute_billing_limit,omitempty"`
-		MinuteBillingDynamic  *bool                       `json:"minute_billing_dynamic,omitempty"`
-		MinuteBillingUsage    *service.MinuteBillingUsage `json:"minute_billing_usage,omitempty"`
-	}{user, access, dailyQuota, concurrency, minuteLimit, dynamic, minuteUsage})
+		GroupAccess            *model.UserGroupAccess      `json:"group_access,omitempty"`
+		DailyQuota             *model.UserDailyQuotaUsage  `json:"daily_quota"`
+		NodeConcurrencyLimits  map[string]int              `json:"node_concurrency_limits,omitempty"`
+		MinuteBillingLimit     *int64                      `json:"minute_billing_limit,omitempty"`
+		MinuteBillingDynamic   *bool                       `json:"minute_billing_dynamic,omitempty"`
+		MinuteBillingUsage     *service.MinuteBillingUsage `json:"minute_billing_usage,omitempty"`
+		RequestTraceErrorsOnly *bool                       `json:"request_trace_errors_only,omitempty"`
+	}{user, access, dailyQuota, concurrency, minuteLimit, dynamic, minuteUsage, traceErrorsOnly})
 	return
 }
 
@@ -745,11 +751,12 @@ func GetUserModels(c *gin.Context) {
 func UpdateUser(c *gin.Context) {
 	var request struct {
 		model.User
-		DailyQuotaLimit       *int                   `json:"daily_quota_limit"`
-		GroupAccess           *model.UserGroupAccess `json:"group_access"`
-		NodeConcurrencyLimits map[string]*int        `json:"node_concurrency_limits"`
-		MinuteBillingLimit    *int64                 `json:"minute_billing_limit"`
-		MinuteBillingDynamic  *bool                  `json:"minute_billing_dynamic"`
+		DailyQuotaLimit        *int                   `json:"daily_quota_limit"`
+		GroupAccess            *model.UserGroupAccess `json:"group_access"`
+		NodeConcurrencyLimits  map[string]*int        `json:"node_concurrency_limits"`
+		MinuteBillingLimit     *int64                 `json:"minute_billing_limit"`
+		MinuteBillingDynamic   *bool                  `json:"minute_billing_dynamic"`
+		RequestTraceErrorsOnly *bool                  `json:"request_trace_errors_only"`
 	}
 	err := common.DecodeJson(c.Request.Body, &request)
 	updatedUser := request.User
@@ -791,7 +798,7 @@ func UpdateUser(c *gin.Context) {
 	}
 	var limits map[string]int
 	pacingEdit := request.MinuteBillingDynamic != nil || request.DailyQuotaLimit != nil && model.UserMinuteBillingPace(updatedUser.Id).Daily > 0
-	if request.NodeConcurrencyLimits != nil || request.MinuteBillingLimit != nil || pacingEdit {
+	if request.NodeConcurrencyLimits != nil || request.MinuteBillingLimit != nil || pacingEdit || request.RequestTraceErrorsOnly != nil {
 		if myRole != common.RoleRootUser || common.IsSatellite() {
 			common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 			return
@@ -854,8 +861,11 @@ func UpdateUser(c *gin.Context) {
 	if request.MinuteBillingDynamic != nil {
 		auditParams["minute_billing_dynamic"] = *request.MinuteBillingDynamic
 	}
+	if request.RequestTraceErrorsOnly != nil {
+		auditParams["request_trace_errors_only"] = *request.RequestTraceErrorsOnly
+	}
 	// One proof binds all sensitive edits to this account.
-	if updatePassword || updatedUser.AdminPermissions != nil || request.GroupAccess != nil || limits != nil || request.MinuteBillingLimit != nil || pacingEdit {
+	if updatePassword || updatedUser.AdminPermissions != nil || request.GroupAccess != nil || limits != nil || request.MinuteBillingLimit != nil || pacingEdit || request.RequestTraceErrorsOnly != nil {
 		authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserUpdate, service.AdminUserContext{UserID: updatedUser.Id})
 		if authorization == nil {
 			return
@@ -881,6 +891,9 @@ func UpdateUser(c *gin.Context) {
 		if err == nil && (request.MinuteBillingDynamic != nil || request.DailyQuotaLimit != nil) {
 			err = model.UpdateMinutePacingWithTx(tx, &updatedUser, request.MinuteBillingDynamic, pacingEdit)
 		}
+		if err == nil && request.RequestTraceErrorsOnly != nil {
+			err = model.UpdateUserTraceWithTx(tx, updatedUser.Id, *request.RequestTraceErrorsOnly)
+		}
 		if err != nil || request.GroupAccess == nil {
 			return err
 		}
@@ -904,6 +917,9 @@ func UpdateUser(c *gin.Context) {
 	}
 	if request.MinuteBillingLimit != nil || pacingEdit {
 		postCommitErr = errors.Join(postCommitErr, model.PublishMinuteBillingLimits())
+	}
+	if request.RequestTraceErrorsOnly != nil {
+		postCommitErr = errors.Join(postCommitErr, model.PublishUserTracePolicy())
 	}
 	auditParams["group_access_updated"] = groupAccessChanged
 	if authzTouched {

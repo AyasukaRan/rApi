@@ -302,6 +302,24 @@ func (r *observedTraceReader) Close() error {
 	return r.ReadCloser.Close()
 }
 
+func TestTraceDiscardClosesUnreadBodiesAfterSuccessfulRelay(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	src := &observedTraceReader{ReadCloser: io.NopCloser(strings.NewReader("private input"))}
+	req, err := http.NewRequest(http.MethodPost, "https://upstream.example", strings.NewReader("private input"))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.GetBody = func() (io.ReadCloser, error) { return src, nil }
+	collector := &requestTraceCollector{reference: &traceReference{}, clientTo: newTraceCaptureBuffer(1024)}
+	c.Set(requestTraceContextKey, collector)
+	CaptureUpstreamRequest(c, nil, req)
+	_, err = c.Writer.WriteString("ok")
+	require.NoError(t, err)
+	FinishRequestTrace(c)
+	assert.Zero(t, src.reads)
+	assert.Equal(t, 1, src.closes)
+}
+
 func TestTraceRequestCaptureDefersReadsAndPreservesBodyOwnership(t *testing.T) {
 	previousConfig := common.GetDiskCacheConfig()
 	previousMax := common.RequestTraceMaxBytes
@@ -559,7 +577,7 @@ func TestTraceResponseObservesOnlyDeliveredBytes(t *testing.T) {
 			buffer := newTraceCaptureBuffer(1024)
 			t.Cleanup(buffer.Close)
 			client := &partialTraceWriter{ResponseWriter: c.Writer, capture: buffer}
-			writer := &traceResponseWriter{ResponseWriter: client, collector: &requestTraceCollector{clientTo: buffer}}
+			writer := &traceResponseWriter{ResponseWriter: client, collector: &requestTraceCollector{clientTo: buffer, reference: &traceReference{}}}
 			var n int
 			var err error
 			if asString {
@@ -570,6 +588,7 @@ func TestTraceResponseObservesOnlyDeliveredBytes(t *testing.T) {
 			assert.Equal(t, 2, n)
 			assert.ErrorIs(t, err, io.ErrClosedPipe)
 			assert.True(t, client.clientFirst)
+			assert.True(t, writer.collector.reference.keep.Load(), "short downstream writes must preserve the trace")
 			body, size, truncated := buffer.Payload()
 			assert.Equal(t, "pa", body)
 			assert.EqualValues(t, 2, size)
