@@ -883,7 +883,7 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 	assert.Zero(t, flow[0].UserID)
 	// Money and its denominator come from the same exact snapshot even when
 	// the old hourly counters have not been exported yet.
-	loaded := loadDashboardConsumedReports(t.Context(), hour, hour+20, "renamed", map[string]bool{"model": true})
+	loaded := loadDashboardConsumedReports(t.Context(), hour, hour+20, "renamed", map[string]bool{"model": true}, 3600)
 	require.NoError(t, loaded["model"].err)
 	report := loaded["model"].report
 	require.True(t, report.LedgerReady)
@@ -898,6 +898,92 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 	require.NotNil(t, value.value("consumed_mean_billed_cny", true))
 	assert.InDelta(t, 150/common.QuotaPerUnit*operation_setting.USDExchangeRate, *value.value("consumed_mean_billed_cny", true), 1e-10)
 	assert.Nil(t, value.value("consumed_upstream_cost_cny", false), "unknown costs stay unknown")
+	t.Run("short trends include both partial hours in one ledger snapshot", func(t *testing.T) {
+		const base int64 = 55 * 86400
+		rows := []Log{
+			{CreatedAt: base + 2699, Type: LogTypeConsume, UserId: 42, Username: "renamed", ModelName: "ds", Quota: 900, Other: `{"client_tool":"cli"}`},
+			{CreatedAt: base + 2700, Type: LogTypeConsume, UserId: 42, Username: "renamed", ModelName: "ds", Quota: 100, Other: `{"client_tool":"cli","free_quota":20,"admin_info":{"cost":{"free_quota":20,"cost_ratio":1,"base_quota":100,"cost_quota":30,"revenue_quota":80,"profit_quota":50,"estimated":true}}}`},
+			{CreatedAt: base + 2710, Type: LogTypeConsume, UserId: 42, Username: "renamed", ModelName: "ds", Quota: 200, Other: `{"client_tool":"cli"}`},
+			{CreatedAt: base + 3600, Type: LogTypeConsume, UserId: 42, Username: "renamed", ModelName: "ds", Quota: 60, Other: `{"client_tool":"cli"}`},
+			{CreatedAt: base + 6299, Type: LogTypeConsume, UserId: 42, Username: "renamed", ModelName: "ds", Quota: 120, Other: `{"client_tool":"cli"}`},
+			{CreatedAt: base + 6300, Type: LogTypeConsume, UserId: 42, Username: "renamed", ModelName: "ds", Quota: 900, Other: `{"client_tool":"cli"}`},
+		}
+		require.NoError(t, db.Create(&rows).Error)
+		for _, h := range []int64{base, base + 3600} {
+			require.NoError(t, refreshDashboardFinanceHour(t.Context(), h))
+		}
+		// The legacy token cache is hourly, with an intentionally different count.
+		require.NoError(t, db.Create(&QuotaData{UserID: 42, Username: "renamed", ModelName: "ds", ClientTool: "cli", CreatedAt: base + 3600, Count: 99, TokenUsed: 990}).Error)
+		q := DashboardQuery{From: (base + 2700) * 1000, To: (base + 6300) * 1000, IntervalMS: 5000, Queries: []DashboardTarget{
+			{RefID: "calls", Metric: "consumed_requests", GroupBy: "source"},
+			{RefID: "table", Metric: "consumed_requests", GroupBy: "model", Instant: true},
+			{RefID: "revenue", Metric: "consumed_revenue_cny", GroupBy: "user", TopN: 10},
+			{RefID: "mean", Metric: "consumed_mean_billed_cny", GroupBy: "model"},
+			{RefID: "tokens", Metric: "consumed_mean_tokens", GroupBy: "model", Instant: true},
+		}}
+		result, err := QueryDashboardConsumedReports(t.Context(), q)
+		require.NoError(t, err)
+		require.Len(t, result.Series, 5)
+		byRef := make(map[string][]DashboardPoint)
+		for _, s := range result.Series {
+			byRef[s.RefID] = s.Points
+		}
+		for _, ref := range []string{"calls", "revenue", "mean"} {
+			points := byRef[ref]
+			require.Len(t, points, 60)
+			assert.Equal(t, q.From, points[0].Ts)
+			assert.Equal(t, q.To-60_000, points[59].Ts)
+		}
+		factor := operation_setting.USDExchangeRate / common.QuotaPerUnit
+		for _, row := range []struct {
+			ref   string
+			at    int
+			value float64
+		}{
+			{"table", 0, 4}, {"calls", 0, 2}, {"calls", 1, 0}, {"calls", 15, 1}, {"calls", 59, 1},
+			{"revenue", 0, 280 * factor}, {"revenue", 15, 60 * factor}, {"revenue", 59, 120 * factor},
+			{"mean", 0, 150 * factor}, {"mean", 59, 120 * factor}, {"tokens", 0, 10},
+		} {
+			p := byRef[row.ref][row.at]
+			require.NotNil(t, p.Value)
+			assert.InDelta(t, row.value, *p.Value, 1e-10, row.ref)
+		}
+		assert.Nil(t, byRef["mean"][1].Value, "an empty minute has no per-request average")
+		assert.Equal(t, "ledger_snapshot", result.Coverage[0].Reason)
+		assert.EqualValues(t, 60000, result.Coverage[0].EffectiveIntervalMS)
+
+		// Closed-hour cache hits must preserve minute positions. An hourly
+		// reader cannot repurpose these cells as separate full hours.
+		q.From, q.To = base*1000, (base+7200)*1000
+		q.Queries = q.Queries[:1]
+		for range 2 {
+			full, err := QueryDashboardConsumedReports(t.Context(), q)
+			require.NoError(t, err)
+			require.Len(t, full.Series, 1)
+			p := full.Series[0].Points
+			require.Len(t, p, 120)
+			for _, i := range []int{44, 45, 60, 104, 105} {
+				require.NotNil(t, p[i].Value)
+			}
+			assert.Equal(t, 1.0, *p[44].Value)
+			assert.Equal(t, 2.0, *p[45].Value)
+			assert.Equal(t, 1.0, *p[60].Value)
+			assert.Equal(t, 1.0, *p[104].Value)
+			assert.Equal(t, 1.0, *p[105].Value)
+		}
+		q.IntervalMS = 3600000
+		q.Queries[0].Metric = "consumed_billed_cny"
+		total, err := QueryDashboardConsumedReports(t.Context(), q)
+		require.NoError(t, err)
+		require.Len(t, total.Series, 1)
+		require.Len(t, total.Series[0].Points, 2)
+		for i, amount := range []float64{1200, 1080} {
+			paid := total.Series[0].Points[i].Value
+			require.NotNil(t, paid)
+			assert.InDelta(t, amount*factor, *paid, 1e-10)
+		}
+	})
+
 	t.Run("monthly model and source charts keep every group and the instant table", func(t *testing.T) {
 		const start = 90 * 86400
 		// Even a single populated hour produces 78 complete trend series
@@ -1192,7 +1278,7 @@ func testDashboardLedgerReports(t *testing.T, db *gorm.DB) {
 				tx.AddError(context.DeadlineExceeded)
 			}
 		}))
-		_, _, err := visitDashboardLedger(t.Context(), start, start+7*3600, true, func(_ dashboardLedgerKey, _ dashboardLedgerUsage, _ int64) error {
+		_, _, err := visitDashboardLedger(t.Context(), start, start+7*3600, 3600, func(_ dashboardLedgerKey, _ dashboardLedgerUsage, _ int64) error {
 			seen = true
 			return nil
 		})

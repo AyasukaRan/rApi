@@ -127,12 +127,13 @@ func (values dashboardConsumedValues) value(metric string, instant bool) *float6
 }
 
 type dashboardConsumedKey struct {
-	Hour      int64
+	Bucket    int64
 	Dimension string
 }
 
 type dashboardConsumedReport struct {
 	Values       map[dashboardConsumedKey]dashboardConsumedValues
+	Ledger       map[dashboardConsumedKey]dashboardConsumedValues
 	FinanceReady bool
 	LedgerReady  bool
 }
@@ -212,6 +213,7 @@ func (report *dashboardConsumedReport) attachLedger(ctx context.Context, family 
 			return nil
 		}
 	}
+	report.Ledger = make(map[dashboardConsumedKey]dashboardConsumedValues)
 	for key, usage := range facts {
 		dimension := key.Model
 		if family == "user" {
@@ -219,7 +221,20 @@ func (report *dashboardConsumedReport) attachLedger(ctx context.Context, family 
 		} else if family == "source" {
 			dimension = key.ClientTool
 		}
+		// Keep exact bucket totals separate from the hourly token cache and
+		// supplier adjustments. No raw log scan or per-panel read is needed.
 		index := dashboardConsumedKey{key.Minute, dimension}
+		point := report.Ledger[index]
+		point.Count += float64(usage.Count)
+		point.LedgerCount += float64(usage.Count)
+		point.Quota += float64(usage.Quota)
+		point.Free += float64(usage.Finance.FreeQuota)
+		point.Revenue = max(0, point.Quota-point.Free)
+		if !point.valid() {
+			return ErrDashboardInvalid
+		}
+		report.Ledger[index] = point
+		index.Bucket -= index.Bucket % 3600
 		values := report.Values[index]
 		values.LedgerCount += float64(usage.Count)
 		values.Quota += float64(usage.Quota)
@@ -286,7 +301,7 @@ type dashboardReportResult struct {
 // Every family in a scope uses the same exact ledger snapshot, including the
 // current partial hour. Only the summaries of completed hours are cached.
 // A pending report must not mask a subsequent publication for a fixed range.
-func loadDashboardConsumedReports(ctx context.Context, start, end int64, username string, families map[string]bool) map[string]dashboardReportResult {
+func loadDashboardConsumedReports(ctx context.Context, start, end int64, username string, families map[string]bool, step int64) map[string]dashboardReportResult {
 	results := make(map[string]dashboardReportResult, len(families))
 	needsLedger := false
 	for family, monetary := range families {
@@ -297,7 +312,13 @@ func loadDashboardConsumedReports(ctx context.Context, start, end int64, usernam
 	if !needsLedger {
 		return results
 	}
-	facts, err := loadDashboardLedgerUsage(ctx, start, end+1, username, nil)
+	var facts map[dashboardLedgerKey]dashboardLedgerUsage
+	var err error
+	if step < 3600 {
+		facts, err = readDashboardLedgerUsage(ctx, start, end+1, username, nil, step)
+	} else {
+		facts, err = loadDashboardLedgerUsage(ctx, start, end+1, username, nil)
+	}
 	if err != nil {
 		for family, monetary := range families {
 			if monetary {
@@ -312,6 +333,7 @@ func loadDashboardConsumedReports(ctx context.Context, start, end int64, usernam
 	finance := map[dashboardFinanceKey]DashboardFinance{}
 	for key, usage := range facts {
 		k := key.financeKey()
+		k.CreatedAt -= k.CreatedAt % 3600
 		cost := finance[k]
 		cost.add(usage.Finance)
 		finance[k] = cost
@@ -332,7 +354,7 @@ func loadDashboardConsumedReports(ctx context.Context, start, end int64, usernam
 	return results
 }
 
-func getDashboardConsumedReports(ctx context.Context, start, end int64, username string, families map[string]bool) (map[string]dashboardReportResult, error) {
+func getDashboardConsumedReports(ctx context.Context, start, end int64, username string, families map[string]bool, step int64) (map[string]dashboardReportResult, error) {
 	var names []string
 	if username != "" {
 		names = []string{username}
@@ -348,7 +370,7 @@ func getDashboardConsumedReports(ctx context.Context, start, end int64, username
 	if ctx.Err() != nil {
 		return nil, ErrDashboardConsumedPending
 	}
-	key := fmt.Sprintf("%p/%p/%d/%d/%v/%q/%d", DB, LOG_DB, start, end, families, username, ownerID)
+	key := fmt.Sprintf("%p/%p/%d/%d/%d/%v/%q/%d", DB, LOG_DB, start, end, step, families, username, ownerID)
 	loaded := dashboardConsumedLoads.DoChan(key, func() (any, error) {
 		// Queue behind an existing report within the caller's budget. There
 		// are still at most two active readers across dashboard streams.
@@ -360,7 +382,7 @@ func getDashboardConsumedReports(ctx context.Context, start, end int64, username
 		}
 		work, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return loadDashboardConsumedReports(work, start, end, username, families), nil
+		return loadDashboardConsumedReports(work, start, end, username, families, step), nil
 	})
 	select {
 	case <-ctx.Done():
@@ -371,6 +393,26 @@ func getDashboardConsumedReports(ctx context.Context, start, end int64, username
 		}
 		return result.Val.(map[string]dashboardReportResult), nil
 	}
+}
+
+// Choose divisors of an hour so the original cost and token reports and
+// coarser projections still have exact boundaries. Long history can use the
+// cached hourly summaries. Short ranges keep both partial hours.
+func dashboardReportResolution(query DashboardQuery) int64 {
+	span := query.To - query.From
+	if span > (24*time.Hour).Milliseconds() || !DashboardFinanceRollupEnabled() || common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return 3600
+	}
+	minimum := max(query.IntervalMS, (span+359)/360)
+	if span > (15 * time.Minute).Milliseconds() {
+		minimum = max(minimum, int64(60_000))
+	}
+	for _, seconds := range [...]int64{5, 10, 15, 30, 60, 120, 300, 600, 900, 1800} {
+		if seconds*1000 >= minimum {
+			return seconds
+		}
+	}
+	return 3600
 }
 
 const DashboardMaxPoints = 50_000
@@ -394,7 +436,8 @@ func QueryDashboardConsumedReportsWithBudget(ctx context.Context, query Dashboar
 	defer cancel()
 	result := &DashboardQueryResult{From: query.From, To: query.To, Series: []DashboardSeries{}, Coverage: []DashboardCoverage{}}
 	start, end := (query.From+999)/1000, min((query.To+999)/1000-1, time.Now().Unix())
-	step := max(int64(3600), ((query.IntervalMS+3_599_999)/3_600_000)*3600)
+	hourStep := max(int64(3600), ((query.IntervalMS+3_599_999)/3_600_000)*3600)
+	ledgerStep := dashboardReportResolution(query)
 	plans := map[string]map[string]bool{}
 	for _, target := range query.Queries {
 		if target.Hide || !IsDashboardConsumedMetric(target.Metric) {
@@ -405,7 +448,7 @@ func QueryDashboardConsumedReportsWithBudget(ctx context.Context, query Dashboar
 				plans[scope.username] = map[string]bool{}
 			}
 			plan := plans[scope.username]
-			plan[scope.family] = plan[scope.family] || dashboardReportNeedsLedger(target.Metric)
+			plan[scope.family] = plan[scope.family] || dashboardReportNeedsLedger(target.Metric) || (target.Metric == "consumed_requests" && ledgerStep < 3600)
 		}
 	}
 	loaded := map[consumedReportPlan]dashboardReportResult{}
@@ -414,14 +457,15 @@ func QueryDashboardConsumedReportsWithBudget(ctx context.Context, query Dashboar
 		report       *dashboardConsumedReport
 		coverage     DashboardCoverage
 		needsFinance bool
+		fine         bool
 	}
 	views := make([]reportView, 0, len(query.Queries))
-	instantPoints, trendSeries := 0, 0
+	instantPoints, trendSeries, fineSeries := 0, 0, 0
 	for _, target := range query.Queries {
 		if target.Hide || !IsDashboardConsumedMetric(target.Metric) {
 			continue
 		}
-		coverage := DashboardCoverage{RefID: target.RefID, Metric: target.Metric, Source: "quota_data", Status: "ok", Reason: "consumed_report_hourly", EffectiveIntervalMS: step * 1000, Unit: "short"}
+		coverage := DashboardCoverage{RefID: target.RefID, Metric: target.Metric, Source: "quota_data", Status: "ok", Reason: "consumed_report_hourly", EffectiveIntervalMS: hourStep * 1000, Unit: "short"}
 		if strings.HasSuffix(target.Metric, "_cny") {
 			coverage.Unit = "currency:financial:¥"
 			coverage.Source = "logs"
@@ -441,7 +485,7 @@ func QueryDashboardConsumedReportsWithBudget(ctx context.Context, query Dashboar
 		} else {
 			if _, ok := loaded[scope]; !ok {
 				plan := plans[scope.username]
-				families, err := getDashboardConsumedReports(ctx, start, end, scope.username, plan)
+				families, err := getDashboardConsumedReports(ctx, start, end, scope.username, plan, ledgerStep)
 				for family := range plan {
 					item := families[family]
 					if err != nil {
@@ -453,7 +497,10 @@ func QueryDashboardConsumedReportsWithBudget(ctx context.Context, query Dashboar
 			item := loaded[scope]
 			report = item.report
 			err := item.err
-			if needsLedger && err == nil {
+			// An hourly count can stand in for an unpublished whole hour.
+			// For partial windows it would silently omit the opening minutes.
+			partialCount := target.Metric == "consumed_requests" && ledgerStep < 3600 && (start%3600 != 0 || (end+1)%3600 != 0)
+			if (needsLedger || partialCount) && err == nil {
 				err = item.ledgerErr
 			}
 			if err != nil {
@@ -472,7 +519,19 @@ func QueryDashboardConsumedReportsWithBudget(ctx context.Context, query Dashboar
 		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) && needsLedger {
 			coverage.Status, coverage.Reason = "unavailable", "ledger_scope_unavailable"
 		}
-		views = append(views, reportView{target, report, coverage, needsFinance})
+		fine := false
+		switch target.Metric {
+		case "consumed_requests", "consumed_mean_billed_cny", "consumed_revenue_cny", "consumed_billed_cny":
+			if coverage.Status == "ok" && report != nil && report.LedgerReady && report.Ledger != nil {
+				report = &dashboardConsumedReport{Values: report.Ledger, FinanceReady: true, LedgerReady: true}
+				coverage.Source, coverage.Reason = "logs", "ledger_snapshot"
+				fine = ledgerStep < 3600
+				if fine {
+					coverage.EffectiveIntervalMS = ledgerStep * 1000
+				}
+			}
+		}
+		views = append(views, reportView{target, report, coverage, needsFinance, fine})
 		if coverage.Status == "unavailable" {
 			instantPoints++
 			continue
@@ -495,6 +554,9 @@ func QueryDashboardConsumedReportsWithBudget(ctx context.Context, query Dashboar
 			instantPoints += count
 		} else {
 			trendSeries += count
+			if fine {
+				fineSeries += count
+			}
 		}
 	}
 	if instantPoints > pointBudget || instantPoints+trendSeries > 2048 {
@@ -502,15 +564,33 @@ func QueryDashboardConsumedReportsWithBudget(ctx context.Context, query Dashboar
 	}
 	// Both partial hours count. Coarsen before computing means, ratios,
 	// and Top N so each bucket uses its own exact sums and denominators.
-	for start <= end && int64(instantPoints)+int64(trendSeries)*(end/step-start/step+1) > int64(pointBudget) {
-		if step >= 86400 {
+	for start <= end {
+		needed := int64(instantPoints) + int64(trendSeries-fineSeries)*(end/hourStep-start/hourStep+1) + int64(fineSeries)*(end/ledgerStep-start/ledgerStep+1)
+		if needed <= int64(pointBudget) {
+			break
+		}
+		if fineSeries > 0 && ledgerStep < 3600 {
+			// Each larger interval must consist of whole input buckets.
+			next := ledgerStep * 2
+			for next < 3600 && 3600%next != 0 {
+				next += ledgerStep
+			}
+			ledgerStep = min(next, int64(3600))
+			continue
+		}
+		if hourStep >= 86400 {
 			return nil, ErrDashboardQueryLimit
 		}
-		step += 3600
+		hourStep += 3600
+		ledgerStep = hourStep
 	}
 	pointCount := 0
 	for _, view := range views {
 		target, report, coverage := view.target, view.report, view.coverage
+		step := hourStep
+		if view.fine {
+			step = ledgerStep
+		}
 		if !target.Instant {
 			coverage.EffectiveIntervalMS = step * 1000
 		}
@@ -533,7 +613,7 @@ func QueryDashboardConsumedReportsWithBudget(ctx context.Context, query Dashboar
 			if groups[dimension] == nil {
 				groups[dimension] = map[int64]dashboardConsumedValues{}
 			}
-			bucket := key.Hour - key.Hour%step
+			bucket := key.Bucket - key.Bucket%step
 			sum := groups[dimension][bucket]
 			sum.add(values)
 			groups[dimension][bucket] = sum

@@ -280,7 +280,7 @@ func refreshDashboardFinanceHour(ctx context.Context, hour int64) (err error) {
 				window := state.logWindow(ledger.Source, hour, hour+3599)
 				_, _ = window.cachePublishedTotal(ledger)
 				if hour+3600 <= ledger.ComputedAt/1000 {
-					state.summarizeLedgerHour(ledger)
+					state.summarizeLedgerHour(ledger, false)
 				}
 			}
 			return update.Error

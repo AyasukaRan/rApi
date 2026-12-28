@@ -136,6 +136,40 @@ func dashboardCollectorUp(selector string) string {
 	return "(last_over_time(new_api_local_scrape_up{" + selector + "}[30s]) or on(node) up{" + selector + "})"
 }
 
+// During a handoff the stable scrape address can briefly alternate between
+// processes. A return to the older one makes its lifetime count look like a
+// large positive delta. Only combine samples from one process. For a mixed
+// window prefer a clean pair of five-second scrapes at the end of the window,
+// then the preceding pair. If neither exists leave a gap, never cap real peaks.
+func dashboardProcessRate(series string, seconds int64) string {
+	duration := strconv.FormatInt(max(1, seconds), 10) + "s"
+	full := "rate(" + series + "[" + duration + "])"
+	const identity = " on(job,instance,node,slot) "
+	started := "process_start_time_seconds{" + monitoredTargets + "}"
+	changed := "(changes(" + started + "[" + duration + "]) > 0)"
+	stable := full + " unless" + identity + changed
+	if seconds < 20 {
+		return stable
+	}
+	// A long chart interval may straddle both a rollback and the move to
+	// a different slot. Its last two scrapes alone no longer represent the
+	// interval. Integrate only short same-process slices and weight them by
+	// their duration. Bound each evaluation to at most 75 subquery steps.
+	if seconds >= 60 {
+		stride := max(int64(5), (seconds+374)/375*5)
+		step := strconv.FormatInt(stride, 10)
+		pairWindow := "[" + strconv.FormatInt(stride+5, 10) + "s]"
+		part := "rate(" + series + pairWindow + ") unless" + identity + "(changes(" + started + pairWindow + ") > 0)"
+		integrated := "sum_over_time((" + part + ")[" + duration + ":" + step + "s])*" + step + "/" + strconv.FormatInt(seconds, 10)
+		return stable + " or ((" + integrated + ") and" + identity + changed + ")"
+	}
+	pair := func(offset string) string {
+		window := "[10s]" + offset
+		return "(irate(" + series + window + ") and" + identity + "(changes(" + started + window + ") == 0))"
+	}
+	return stable + " or ((" + pair("") + " or " + pair(" offset 10s") + ") and" + identity + changed + ")"
+}
+
 // A whole-window statistic is computed at the source, never by averaging chart
 // percentiles, success ratios, or per-request token generation rates.
 func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWindow int64) (string, string) {
@@ -236,7 +270,11 @@ func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWin
 	}
 	duration := strconv.FormatInt(max(int64(1), window), 10) + "s"
 	rate := func(name, extra string) string {
-		return sum + "(rate(" + name + "{" + selector + extra + "}[" + duration + "]))"
+		series := name + "{" + selector + extra + "}"
+		if strings.HasPrefix(name, "node_network_") {
+			return sum + "(rate(" + series + "[" + duration + "]))"
+		}
+		return sum + "(" + dashboardProcessRate(series, window) + ")"
 	}
 	increase := func(name, extra string) string {
 		return sum + "(increase(" + name + "{" + selector + extra + "}[" + duration + "]))"
@@ -280,8 +318,8 @@ func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWin
 		// tokens into input. Subtract each read and disjoint write TTL once.
 		// Clamp before grouping so an overlapping prefix on one model/instance
 		// cannot offset another's input. Missing cache series leave input intact.
-		input := `sum without(direction)(rate(new_api_tokens_total{` + selector + `,direction="input"}[` + duration + `]))`
-		cache := `sum without(kind,ttl)(rate(new_api_cache_tokens_total{` + selector + `,kind=~"read|write"}[` + duration + `]))`
+		input := `sum without(direction)(` + dashboardProcessRate(`new_api_tokens_total{`+selector+`,direction="input"}`, window) + `)`
+		cache := `sum without(kind,ttl)(` + dashboardProcessRate(`new_api_cache_tokens_total{`+selector+`,kind=~"read|write"}`, window) + `)`
 		return sum + "(clamp_min((" + input + " - " + cache + ") or " + input + ", 0))", "count:tok/s"
 	case "input_tps", "output_tps", "net_output_tps":
 		// Completion counters only contain generated tokens, never prompt cache.
@@ -326,15 +364,16 @@ func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWin
 		}
 		return rate(name, "") + " and (" + up + " == 1) and (" + collector + " == 1)", "Bps"
 	case "billed_cny", "billing_cny_per_minute":
-		operation := "increase"
 		factor, unit := "", "currency:financial:¥"
+		billed := "increase(new_api_billed_quota_total{" + selector + "}[" + duration + "])"
+		adjustments := "increase(new_api_refunded_quota_total{" + selector + "}[" + duration + "])"
 		if metric == "billing_cny_per_minute" {
-			operation, factor, unit = "rate", "*60", "suffix:¥/min"
+			factor, unit = "*60", "suffix:¥/min"
+			billed = "(" + dashboardProcessRate("new_api_billed_quota_total{"+selector+"}", window) + ")"
+			adjustments = "(" + dashboardProcessRate("new_api_refunded_quota_total{"+selector+"}", window) + ")"
 		}
 		// Convert each instance with its own quota unit before adding it. The
 		// authoritative home's display rate is used consistently across nodes.
-		billed := operation + "(new_api_billed_quota_total{" + selector + "}[" + duration + "])"
-		adjustments := operation + "(new_api_refunded_quota_total{" + selector + "}[" + duration + "])"
 		instanceGroup := "job,instance,node,slot"
 		if group != "" && group != "node" {
 			instanceGroup += "," + group
@@ -633,6 +672,23 @@ func queryDashboardPeaks(ctx context.Context, base, expression string, from, to 
 	return result, nil
 }
 
+// Preserve the beginning and end of a flat window at their sampled times.
+func dashboardWindowExtrema(points []model.DashboardPoint, left, right int) (int, int) {
+	low, high := -1, -1
+	for i := left; i < right; i++ {
+		if points[i].Value == nil {
+			continue
+		}
+		if low < 0 || *points[i].Value < *points[low].Value {
+			low = i
+		}
+		if high < 0 || *points[i].Value >= *points[high].Value {
+			high = i
+		}
+	}
+	return low, high
+}
+
 // A retired or intermittent collector can have more gap edges than the
 // entire chart budget. Keep measured highs and lows in each time slice,
 // with an actual missing sample wherever a line would bridge an outage.
@@ -652,18 +708,7 @@ func dashboardFragmentedPeaks(ctx context.Context, points []model.DashboardPoint
 		}
 		left := 1 + bucket*(len(points)-2)/buckets
 		right := 1 + (bucket+1)*(len(points)-2)/buckets
-		low, high := -1, -1
-		for i := left; i < right; i++ {
-			if points[i].Value == nil {
-				continue
-			}
-			if low < 0 || *points[i].Value < *points[low].Value {
-				low = i
-			}
-			if high < 0 || *points[i].Value >= *points[high].Value {
-				high = i
-			}
-		}
+		low, high := dashboardWindowExtrema(points, left, right)
 		if low >= 0 {
 			indices = append(indices, min(low, high))
 			if low != high {
@@ -1014,6 +1059,33 @@ func dashboardMonitoringShape(ctx context.Context, points []model.DashboardPoint
 	}
 	if low >= 0 {
 		protected[low], protected[high] = true, true
+	}
+	// A single busy period must not use up every point. Reserve the ends
+	// of each gap and enough real local extrema to cover the whole grid,
+	// then let the bend ranking spend the remaining budget on sharp peaks.
+	if len(points) > 2*budget {
+		fixed := 0
+		for i, point := range points {
+			if i == 0 || i == len(points)-1 ||
+				(point.Value == nil) != (points[i-1].Value == nil) ||
+				(point.Value == nil) != (points[i+1].Value == nil) {
+				protected[i] = true
+			}
+			if protected[i] {
+				fixed++
+			}
+		}
+		// At most two extrema per window. One quarter of the discretionary
+		// slots stays available to distinguish multiple peaks in a window.
+		windows := (budget - fixed) * 3 / 8
+		for window := range windows {
+			left := window * len(points) / windows
+			right := (window + 1) * len(points) / windows
+			low, high := dashboardWindowExtrema(points, left, right)
+			if low >= 0 {
+				protected[low], protected[high] = true, true
+			}
+		}
 	}
 	turns := make([]model.DashboardPoint, 0, min(len(points), budget))
 	mandatory := make([]bool, 0, min(len(points), budget))

@@ -279,6 +279,9 @@ func TestDashboardNetThroughputPromQL(t *testing.T) {
 	input.GroupBy = "model"
 	models, _ := dashboardMonitoringExpression(input, 20, 20)
 	output, _ := dashboardMonitoringExpression(model.DashboardTarget{Metric: "monitor_net_output_tps"}, 20, 20)
+	byNode, _ := dashboardMonitoringExpression(model.DashboardTarget{Metric: "monitor_requests_rate", GroupBy: "node"}, 20, 20)
+	overall, _ := dashboardMonitoringExpression(model.DashboardTarget{Metric: "monitor_requests_rate"}, 20, 20)
+	long, _ := dashboardMonitoringExpression(model.DashboardTarget{Metric: "monitor_requests_rate"}, 60, 60)
 	// Model A has two write TTLs, B has overlapping cache counts, C has no
 	// cache series. B must not reduce the effective input on A or C.
 	rules := fmt.Sprintf(`evaluation_interval: 5s
@@ -308,7 +311,32 @@ tests:
   - expr: %q
     eval_time: 20s
     exp_samples: [{labels: '{}', value: 5}]
-`, total, models, output)
+# Test a reused exporter address and a different, genuinely busy instance.
+- interval: 5s
+  input_series:
+  - {series: 'process_start_time_seconds{node="edge",slot="green"}', values: '100 101 101 101 100 100 100 100'}
+  - {series: 'new_api_requests_total{node="edge",slot="green",model="A"}', values: '977250 8 58 108 977350 977400 977450 977500'}
+  - {series: 'process_start_time_seconds{node="busy",slot="blue"}', values: '10+0x7'}
+  - {series: 'new_api_requests_total{node="busy",slot="blue",model="A"}', values: '100+300000x7'}
+  promql_expr_test:
+  - expr: %q
+    eval_time: 20s
+    exp_samples:
+    - {labels: '{node="busy"}', value: 60000}
+    - {labels: '{node="edge"}', value: 10}
+  - expr: %q
+    eval_time: 25s
+    exp_samples: [{labels: '{}', value: 60010}]
+- interval: 5s
+  input_series:
+  - {series: 'process_start_time_seconds{node="edge",slot="green"}', values: '200+0x5 100+0x6'}
+  - {series: 'new_api_requests_total{node="edge",slot="green",model="A"}', values: '700+50x5 900000+50x6'}
+  promql_expr_test:
+  - expr: %q
+    eval_time: 60s
+    # Eleven same-process samples contribute, one mixed sample is unknown.
+    exp_samples: [{labels: '{}', value: 9.166666666666666}]
+`, total, models, output, byNode, overall, long)
 	path := filepath.Join(t.TempDir(), "throughput.yml")
 	require.NoError(t, os.WriteFile(path, []byte(rules), 0o600))
 	logs, err := exec.CommandContext(t.Context(), tool, "test", "rules", path).CombinedOutput()
@@ -1273,6 +1301,34 @@ func TestDashboardSuccessRatePreservesFlatSamplesDropsAndGaps(t *testing.T) {
 		assert.Contains(t, input, point)
 		if i > 0 {
 			assert.Greater(t, point.Ts, selected[i-1].Ts)
+		}
+	}
+}
+
+func TestDashboardConcurrencyKeepsQuietIntervalsAlongsideBursts(t *testing.T) {
+	// The early burst has more bends than the entire display budget.
+	// Both the mid-period peak and the smaller final rises still matter.
+	samples := []float64{
+		2, 411, 6, 432, 1, 421, 2, 418, 9, 412, 2, 433, 3, 449, 5, 442,
+		8, 460, 6, 451, 7, 432, 5, 463, 8, 442, 5, 465, 6, 440, 4, 433,
+		60, 61, 63, 60, 62, 64, 61, 60, 61, 59, 60, 62, 65, 61, 63, 59,
+		61, 64, 60, 62, 65, 61, 60, 63, 62, 61, 63, 60, 64, 63, 62, 64,
+	}
+	points := make([]model.DashboardPoint, len(samples))
+	for i := range samples {
+		points[i] = model.DashboardPoint{Ts: int64(i) * 5000, Value: &samples[i]}
+	}
+	selected, err := dashboardMonitoringShape(t.Context(), points, 24)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(selected), 24)
+	assert.Contains(t, selected, points[27])
+	assert.Contains(t, selected, points[44])
+	assert.Contains(t, selected, points[52])
+	for i, p := range selected {
+		assert.Contains(t, points, p)
+		if i > 0 {
+			assert.Greater(t, p.Ts, selected[i-1].Ts)
+			assert.LessOrEqual(t, p.Ts-selected[i-1].Ts, int64(90000), "no blank middle in a continuous trace")
 		}
 	}
 }
