@@ -1345,7 +1345,7 @@
       "get": {
         "summary": "获取当前用户信息",
         "deprecated": false,
-        "description": "🔐 需要登录（User权限）",
+        "description": "🔐 需要登录（User权限）。主站面板会话且本人每日计费限额大于 0 时，data.minute_billing_dynamic 返回是否开启动态调节。未设置限额或无法核实额度时省略此字段。",
         "tags": [
           "用户管理"
         ],
@@ -1433,6 +1433,44 @@
             "Combination1243": []
           }
         ]
+      }
+    },
+    "/api/user/self/minute-billing": {
+      "put": {
+        "summary": "切换本人的动态分钟额度",
+        "description": "仅主站有效面板登录会话可用，不接受 PAT。用户必须已有大于 0 的每日计费限额。开启动态调节会暂停固定分钟上限，关闭时恢复原值。每日限额、余额、并发上限均不变。",
+        "tags": ["用户管理"],
+        "security": [{ "AccessToken1": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["minute_billing_dynamic"],
+                "properties": {
+                  "minute_billing_dynamic": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已保存，返回当前开关状态",
+            "content": {
+              "application/json": {
+                "example": { "success": true, "message": "", "data": { "minute_billing_dynamic": true } }
+              }
+            }
+          },
+          "400": { "description": "请求体必须仅包含布尔字段 minute_billing_dynamic" },
+          "401": { "description": "未登录或会话无效" },
+          "403": { "description": "无权操作或每日计费限额未设置" },
+          "429": { "description": "操作过于频繁" },
+          "500": { "description": "更新失败，重新读取本人设置以确认状态" }
+        }
       }
     },
     "/api/user/models": {

@@ -523,6 +523,11 @@ func GetSelf(c *gin.Context) {
 	responseData["daily_quota"] = nil
 	if usage, usageErr := model.GetUserDailyQuotaUsage(c.Request.Context(), id, time.Now().Unix()); usageErr == nil {
 		responseData["daily_quota"] = usage
+		if usage.Limit > 0 && !common.IsSatellite() {
+			if _, session := middleware.GetSessionAuthIdentity(c); session {
+				responseData["minute_billing_dynamic"] = model.UserMinuteBillingPace(id).Daily > 0
+			}
+		}
 	} else {
 		logger.LogWarn(c, common.LogText("Failed to read daily quota usage for user %d: %v", id, usageErr))
 	}
@@ -539,6 +544,36 @@ func GetSelf(c *gin.Context) {
 		"data":    responseData,
 	})
 	return
+}
+
+// UpdateSelfMinuteBilling changes only the current session owner's pacing choice.
+// The daily budget and every other admission limit stay under administrator control.
+func UpdateSelfMinuteBilling(c *gin.Context) {
+	identity, ok := requireBrowserSession(c)
+	if !ok {
+		return
+	}
+	if common.IsSatellite() || c.GetHeader("Sec-Fetch-Site") == "cross-site" {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("No permission to perform this action"))
+		return
+	}
+	var input map[string]*bool
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, 1024)
+	if c.ContentType() != "application/json" || common.DecodeJsonBody(body, &input) != nil || len(input) != 1 || input["minute_billing_dynamic"] == nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	enabled := *input["minute_billing_dynamic"]
+	err := model.SetSelfMinutePacing(c.Request.Context(), identity.UserID, enabled)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Set a positive daily billing limit first."))
+		return
+	}
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to update setting"))
+		return
+	}
+	common.ApiSuccess(c, gin.H{"minute_billing_dynamic": enabled})
 }
 
 // buildSelfUserData is the single safe dashboard-user DTO used by GetSelf,

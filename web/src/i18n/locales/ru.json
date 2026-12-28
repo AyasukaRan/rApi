@@ -5778,6 +5778,7 @@
     "P99 cache write tokens per request": "P99 токенов записи кеша на запрос",
     "P99 input tokens per request": "P99 входных токенов на запрос",
     "P99 output tokens per request": "P99 выходных токенов на запрос",
+    "Pace spending against your remaining daily budget. The fixed minute limit is paused while this is on and restored when you turn it off.": "Темп расходов зависит от остатка дневного бюджета. Пока режим включён, фиксированный лимит в минуту не действует. При отключении прежний лимит восстанавливается.",
     "page": "страница",
     "Page": "Страница",
     "Page {{current}} of {{total}}": "Страница {{current}} из {{total}}",

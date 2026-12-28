@@ -174,9 +174,31 @@ func PublishMinuteBillingLimits() error {
 	return loadMinuteBillingLimits(fixed, pacing)
 }
 
-// Called after EditWithTx has locked and reloaded the target user. Check the
-// persisted mode too, in case another administrator just changed it.
-func UpdateMinutePacingWithTx(tx *gorm.DB, user *User, enable *bool, verified bool) error {
+// SetSelfMinutePacing can only switch modes for an existing daily budget.
+// Serialize with administrator edits and derive the budget from the locked row.
+func SetSelfMinutePacing(ctx context.Context, userID int, enabled bool) error {
+	if common.IsSatellite() || userID <= 0 {
+		return gorm.ErrRecordNotFound
+	}
+	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var user User
+		if err := lockForUpdate(tx).Select("id", "daily_quota_limit").
+			Where("status = ? AND daily_quota_limit > 0", common.UserStatusEnabled).
+			First(&user, userID).Error; err != nil {
+			return err
+		}
+		return UpdateMinutePacingWithTx(tx, &user, &enabled, true)
+	})
+	if err != nil {
+		return err
+	}
+	// Republish even on a no-op retry after a previous publication failure.
+	return PublishMinuteBillingLimits()
+}
+
+// Both writers lock the user before the option. Recheck authorization for an
+// active plan in case a concurrent change raced the administrator's edit.
+func UpdateMinutePacingWithTx(tx *gorm.DB, user *User, enable *bool, authorized bool) error {
 	if common.IsSatellite() || user == nil || user.Id <= 0 {
 		return common.NewMessage("Invalid parameters")
 	}
@@ -198,7 +220,7 @@ func UpdateMinutePacingWithTx(tx *gorm.DB, user *User, enable *bool, verified bo
 	if !active && (enable == nil || !*enable) {
 		return nil
 	}
-	if !verified {
+	if !authorized {
 		return common.NewMessage("No permission to update users of same or higher permission level")
 	}
 	if enable != nil && !*enable {

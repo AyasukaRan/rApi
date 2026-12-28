@@ -5778,6 +5778,7 @@
     "P99 cache write tokens per request": "リクエストあたりのキャッシュ書込 Token P99",
     "P99 input tokens per request": "リクエストあたりの入力 Token P99",
     "P99 output tokens per request": "リクエストあたりの出力 Token P99",
+    "Pace spending against your remaining daily budget. The fixed minute limit is paused while this is on and restored when you turn it off.": "今日の残り予算に応じて利用ペースを調整します。オンにすると毎分の固定上限を一時停止し、オフにすると元に戻します。",
     "page": "ページ",
     "Page": "ページ",
     "Page {{current}} of {{total}}": "{{total}} ページ中 {{current}} ページ目",

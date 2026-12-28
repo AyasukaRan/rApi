@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type {
   FlowCoverage,
@@ -33,6 +34,15 @@ import type {
 // ----------------------------------------------------------------------------
 // Quota & Usage Data
 // ----------------------------------------------------------------------------
+
+export async function setSelfMinuteBilling(enabled: boolean) {
+  const res = await api.put<{
+    success: boolean
+    message?: string
+    data: { minute_billing_dynamic: boolean }
+  }>('/api/user/self/minute-billing', { minute_billing_dynamic: enabled })
+  return requireServerSuccess(res.data).data.minute_billing_dynamic
+}
 
 // Get user quota data within a time range
 // Admin users get all users' data by default.

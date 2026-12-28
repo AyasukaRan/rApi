@@ -521,6 +521,15 @@ func TestAdministratorManagedBillingRoutes(t *testing.T) {
 		engine.ServeHTTP(recorder, req)
 		return recorder
 	}
+	for _, credential := range []string{"", credentials[member.Id], credentials[admin.Id]} {
+		res := request(http.MethodPut, "/api/user/self/minute-billing", `{"minute_billing_dynamic":true}`, credential)
+		if credential == "" {
+			assert.Equal(t, http.StatusUnauthorized, res.Code)
+		} else {
+			assert.Equal(t, http.StatusForbidden, res.Code)
+			assert.Contains(t, res.Body.String(), "AUTH_SESSION_REQUIRED")
+		}
+	}
 	retired := []string{
 		"POST /api/user/topup", "POST /api/user/pay", "POST /api/user/amount",
 		"POST /api/user/stripe/pay", "POST /api/user/stripe/amount", "POST /api/user/creem/pay",

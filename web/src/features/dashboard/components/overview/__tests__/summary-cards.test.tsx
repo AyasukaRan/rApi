@@ -45,6 +45,7 @@ import { SummaryCards } from '../summary-cards'
 
 let client: QueryClient
 let dailyQuota: UserDailyQuota | null
+let dynamicPacing: boolean | undefined
 const now = Math.floor(Date.now() / 1000)
 const dailyQuotaFixture: UserDailyQuota = {
   day: now - 3600,
@@ -71,6 +72,7 @@ beforeEach(() => {
   localStorage.clear()
   useSystemConfigStore.setState(useSystemConfigStore.getInitialState(), true)
   dailyQuota = { ...dailyQuotaFixture }
+  dynamicPacing = undefined
   useAuthStore
     .getState()
     .auth.setUser({ id: 1, username: 'member', role: 1, quota: 0 })
@@ -94,6 +96,7 @@ function mockSubscriptions(subscriptions: UserSubscription[]) {
           data: {
             ...useAuthStore.getState().auth.user,
             daily_quota: dailyQuota,
+            minute_billing_dynamic: dynamicPacing,
           },
         },
       }
@@ -432,6 +435,7 @@ it('shows today’s settled use and remaining daily limit including reservations
     await within(card).findByText('Billed today / Daily limit')
   ).toBeVisible()
   expect(await within(card).findByText('¥2.6')).toBeVisible()
+  expect(within(card).queryByRole('switch')).not.toBeInTheDocument()
   expect(within(card).getByText('¥10')).toBeVisible()
   expect(within(card).getByText('¥6.4')).toBeVisible()
   expect(
@@ -448,15 +452,83 @@ it('shows today’s settled use and remaining daily limit including reservations
 
 it('shows unlimited daily allowance with settled use and no percentage when no limit is set', async () => {
   dailyQuota = { ...dailyQuotaFixture, limit: 0, remaining: null, reserved: 0 }
+  dynamicPacing = true
   mockSubscriptions([])
   await renderSummary()
   const card = await screen.findByRole('group', { name: 'Daily billing usage' })
   expect(await within(card).findByText(formatQuota(1300000))).toBeVisible()
   expect(within(card).getAllByText('Unlimited')).toHaveLength(2)
+  expect(within(card).queryByRole('switch')).not.toBeInTheDocument()
   expect(within(card).queryByRole('progressbar')).not.toBeInTheDocument()
   expect(
     within(card).queryByText(/Reserved for in-flight requests/)
   ).not.toBeInTheDocument()
+})
+
+it('saves only the spending preference and waits for confirmation before changing it', async () => {
+  dynamicPacing = false
+  mockSubscriptions([])
+  const user = userEvent.setup()
+  const save = vi.spyOn(api, 'put')
+  let confirm!: () => void
+  save.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        confirm = () => {
+          dynamicPacing = true
+          resolve({
+            data: { success: true, data: { minute_billing_dynamic: true } },
+          })
+        }
+      })
+  )
+  await renderSummary()
+  const control = await screen.findByRole('switch', {
+    name: 'Adjust the minute limit automatically',
+  })
+  expect(control).not.toBeChecked()
+  control.focus()
+  await user.keyboard(' ')
+  await waitFor(() => expect(control).toHaveAttribute('aria-disabled', 'true'))
+  expect(save).toHaveBeenCalledWith('/api/user/self/minute-billing', {
+    minute_billing_dynamic: true,
+  })
+  expect(control).not.toBeChecked()
+  await act(() => confirm())
+  await waitFor(() => expect(control).toBeChecked())
+  save.mockImplementationOnce(async () => {
+    dynamicPacing = false
+    return { data: { success: true, data: { minute_billing_dynamic: false } } }
+  })
+  await user.click(control)
+  await waitFor(() => expect(control).not.toBeChecked())
+  expect(save).toHaveBeenLastCalledWith('/api/user/self/minute-billing', {
+    minute_billing_dynamic: false,
+  })
+})
+
+it('keeps the confirmed preference on failure and hides it if the daily limit is withdrawn', async () => {
+  dynamicPacing = true
+  mockSubscriptions([])
+  const user = userEvent.setup()
+  const save = vi.spyOn(api, 'put').mockResolvedValue({
+    data: { success: false, message: 'Failed to update setting' },
+  })
+  await renderSummary()
+  const control = await screen.findByRole('switch', {
+    name: 'Adjust the minute limit automatically',
+  })
+  expect(control).toBeChecked()
+  await user.click(control)
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+  await waitFor(() =>
+    expect(control).not.toHaveAttribute('aria-disabled', 'true')
+  )
+  expect(control).toBeChecked()
+  dailyQuota = { ...dailyQuotaFixture, limit: 0, remaining: null }
+  dynamicPacing = undefined
+  await act(() => client.invalidateQueries({ queryKey: ['dashboard', 'self'] }))
+  await waitFor(() => expect(control).not.toBeInTheDocument())
 })
 
 it.each(['unavailable', 'initializing'])(

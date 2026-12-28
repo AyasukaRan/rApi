@@ -5778,6 +5778,7 @@
     "P99 cache write tokens per request": "P99 Token ghi bộ nhớ đệm mỗi yêu cầu",
     "P99 input tokens per request": "P99 Token đầu vào mỗi yêu cầu",
     "P99 output tokens per request": "P99 Token đầu ra mỗi yêu cầu",
+    "Pace spending against your remaining daily budget. The fixed minute limit is paused while this is on and restored when you turn it off.": "Điều chỉnh tốc độ chi tiêu theo ngân sách còn lại trong ngày. Bật để tạm dừng hạn mức cố định mỗi phút, tắt để khôi phục hạn mức cũ.",
     "page": "trang",
     "Page": "Trang",
     "Page {{current}} of {{total}}": "Trang {{current}} / {{total}}",

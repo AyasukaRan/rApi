@@ -16,12 +16,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { Progress, ProgressValue } from '@/components/ui/progress'
+import { setSelfMinuteBilling } from '@/features/dashboard/api'
+import { SettingsSwitchField } from '@/features/system-settings/components/settings-form-layout'
 import { getSelf } from '@/lib/api'
 import { formatQuota } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
@@ -32,13 +34,19 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
 export function DailyQuotaSummary() {
   const { t } = useTranslation()
   const userId = useAuthStore((state) => state.auth.user?.id)
+  const client = useQueryClient()
+  const queryKey = ['dashboard', 'self', userId] as const
   useSystemConfigStore((state) => state.config.currency)
   const dailyQuery = useQuery({
-    queryKey: ['dashboard', 'self', userId],
+    queryKey,
     queryFn: async () => {
       const response = requireServerSuccess(await getSelf())
       const user: AuthUser | undefined = response.data
-      return user?.daily_quota ?? null
+      if (!user?.daily_quota || user.id !== userId) return null
+      return {
+        ...user.daily_quota,
+        dynamic: user.minute_billing_dynamic,
+      }
     },
     enabled: userId != null,
     staleTime: 30 * 1000,
@@ -48,6 +56,18 @@ export function DailyQuotaSummary() {
     placeholderData: undefined,
   })
   const daily = dailyQuery.data
+  const pacing = useMutation({
+    mutationKey: [...queryKey, 'minute-billing'],
+    mutationFn: setSelfMinuteBilling,
+    retry: false,
+    onSuccess: (dynamic) => {
+      client.setQueryData<typeof daily>(queryKey, (current) =>
+        current && current.limit > 0 ? { ...current, dynamic } : current
+      )
+    },
+    // A failed save can mean the administrator removed the daily budget.
+    onSettled: () => client.invalidateQueries({ queryKey, exact: true }),
+  })
   const limited = daily != null && daily.limit > 0
   const progress = limited
     ? Math.min(100, Math.max(0, (daily.used / daily.limit) * 100))
@@ -145,6 +165,18 @@ export function DailyQuotaSummary() {
                 amount: formatQuota(daily.reserved),
               })}
             </p>
+          )}
+          {limited && typeof daily.dynamic === 'boolean' && (
+            <SettingsSwitchField
+              className='mt-2 border-t pb-0'
+              label={t('Adjust the minute limit automatically')}
+              description={t(
+                'Pace spending against your remaining daily budget. The fixed minute limit is paused while this is on and restored when you turn it off.'
+              )}
+              checked={daily.dynamic}
+              disabled={pacing.isPending}
+              onCheckedChange={(checked) => pacing.mutate(checked)}
+            />
           )}
         </>
       )}

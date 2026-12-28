@@ -5778,6 +5778,7 @@
     "P99 cache write tokens per request": "P99 des tokens écrits en cache par requête",
     "P99 input tokens per request": "P99 des tokens en entrée par requête",
     "P99 output tokens per request": "P99 des tokens en sortie par requête",
+    "Pace spending against your remaining daily budget. The fixed minute limit is paused while this is on and restored when you turn it off.": "Le rythme des dépenses s’adapte au budget restant pour la journée. La limite fixe par minute est suspendue tant que cette option est activée, puis rétablie à sa désactivation.",
     "page": "page",
     "Page": "Page",
     "Page {{current}} of {{total}}": "Page {{current}} sur {{total}}",

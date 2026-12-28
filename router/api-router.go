@@ -111,6 +111,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/sessions/revoke-others", middleware.DisableCache(), controller.RevokeOtherLoginSessions)
 				selfRoute.GET("/self/groups", controller.GetUserGroups)
 				selfRoute.GET("/self", controller.GetSelf)
+				selfRoute.PUT("/self/minute-billing", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("minute-billing"), controller.UpdateSelfMinuteBilling)
 				selfRoute.GET("/self/dashboards", controller.GetPersonalDashboard)
 				selfRoute.PUT("/self/dashboards", middleware.CriticalRateLimit(), controller.SavePersonalDashboard)
 				selfRoute.GET("/models", controller.GetUserModels)

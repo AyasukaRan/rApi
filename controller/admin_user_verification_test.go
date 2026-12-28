@@ -517,6 +517,94 @@ func TestAdminDailyPacing(t *testing.T) {
 	require.True(t, result.Success)
 }
 
+func TestSelfMinutePacing(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	t.Setenv("SATELLITE_ROLE", "primary")
+	t.Setenv("SATELLITE_SYNC_NODES", `{"east":"fixture","west":"fixture"}`)
+	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}, &model.UserDailyQuota{}, &model.DailyQuotaHistoryState{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(model.DB))
+	require.NoError(t, model.MarkDailyQuotaProjectionReady(t.Context()))
+	require.NoError(t, model.PublishMinuteBillingLimits())
+	const path = "/api/user/self/minute-billing"
+	const on = `{"minute_billing_dynamic":true}`
+	const off = `{"minute_billing_dynamic":false}`
+	read := func() *bool {
+		t.Helper()
+		res := securityEnrollmentRequest(http.MethodGet, "/api/user/self", "", "", identity, GetSelf)
+		var result struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Enabled *bool `json:"minute_billing_dynamic"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(res.Body.Bytes(), &result))
+		require.True(t, result.Success)
+		return result.Data.Enabled
+	}
+	write := func(body string, want int) {
+		t.Helper()
+		res := securityEnrollmentRequest(http.MethodPut, path, body, "", identity, UpdateSelfMinuteBilling)
+		require.Equal(t, want, res.Code, res.Body.String())
+		var result struct {
+			Success bool `json:"success"`
+		}
+		require.NoError(t, common.Unmarshal(res.Body.Bytes(), &result))
+		assert.Equal(t, want == http.StatusOK, result.Success)
+	}
+	require.Nil(t, read(), "unlimited accounts do not receive the option")
+	write(on, http.StatusForbidden)
+	require.NoError(t, model.DB.Model(user).Update("daily_quota_limit", 20000).Error)
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		return model.UpdateMinuteBillingLimitWithTx(tx, user.Id, 500)
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			return model.UpdateMinuteBillingLimitWithTx(tx, user.Id, 0)
+		}))
+		require.NoError(t, model.PublishMinuteBillingLimits())
+	})
+	require.NoError(t, model.PublishMinuteBillingLimits())
+	require.Equal(t, new(false), read())
+	for _, bad := range []string{`{}`, `{"minute_billing_dynamic":null}`, `{"minute_billing_dynamic":"true"}`,
+		`{"minute_billing_dynamic":true,"user_id":2}`, `{"minute_billing_dynamic":true,"daily_quota_limit":1}`,
+		`{"minute_billing_dynamic":true,"minute_billing_limit":0}`, on + off} {
+		write(bad, http.StatusBadRequest)
+	}
+	noSession := identity
+	noSession.SessionID = ""
+	assert.Equal(t, http.StatusForbidden, securityEnrollmentRequest(http.MethodPut, path, on, "", noSession, UpdateSelfMinuteBilling).Code)
+	crossSite := securityEnrollmentRequest(http.MethodPut, path, on, "", identity, func(c *gin.Context) {
+		c.Request.Header.Set("Sec-Fetch-Site", "cross-site")
+		UpdateSelfMinuteBilling(c)
+	})
+	assert.Equal(t, http.StatusForbidden, crossSite.Code)
+	assert.Zero(t, model.UserMinuteBillingPace(user.Id).Daily)
+	write(on, http.StatusOK)
+	write(on, http.StatusOK)
+	require.Equal(t, new(true), read())
+	assert.EqualValues(t, 500, model.UserMinuteBillingLimit(user.Id), "pacing suspends the cap without deleting it")
+	plan := model.UserMinuteBillingPace(user.Id)
+	assert.EqualValues(t, 20000, plan.Daily)
+	assert.Equal(t, 3, plan.Nodes)
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	assert.Nil(t, read())
+	write(off, http.StatusForbidden)
+	t.Setenv("SATELLITE_ROLE", "primary")
+	require.Equal(t, new(true), read())
+	write(off, http.StatusOK)
+	require.Equal(t, new(false), read())
+	assert.EqualValues(t, 500, model.UserMinuteBillingLimit(user.Id))
+	var after model.User
+	require.NoError(t, model.DB.First(&after, user.Id).Error)
+	assert.Equal(t, 20000, after.DailyQuotaLimit)
+	assert.Equal(t, user.Quota, after.Quota)
+	assert.Equal(t, user.AuthVersion, after.AuthVersion)
+	require.NoError(t, model.DB.Model(user).Update("daily_quota_limit", 0).Error)
+	write(on, http.StatusForbidden)
+	write(off, http.StatusForbidden)
+	assert.Nil(t, read(), "a stale tab cannot re-enable a removed budget")
+}
+
 func TestAdminUserGroupAccess(t *testing.T) {
 	_, identity, target := setupAdminUserTest(t)
 	policy := ratio_setting.GetGroupRatioSetting().UserAllowedGroups

@@ -51,6 +51,7 @@ export interface AuthUser {
   used_quota?: number
   request_count?: number
   daily_quota?: UserDailyQuota | null
+  minute_billing_dynamic?: boolean
   github_id?: string
   discord_id?: string
   oidc_id?: string
