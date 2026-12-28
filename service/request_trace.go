@@ -246,8 +246,9 @@ type traceLeg struct {
 // The decision is shared with copied log contexts without retaining any body
 // buffers. It can only transition from pending to retained, even across retries.
 type traceReference struct {
-	id   string
-	keep atomic.Bool
+	id       string
+	keep     atomic.Bool
+	complete atomic.Bool
 }
 
 type requestTraceCollector struct {
@@ -407,6 +408,24 @@ func traceCollectorFrom(c *gin.Context) *requestTraceCollector {
 func retainFailedTrace(c *gin.Context) {
 	if collector := traceCollectorFrom(c); collector != nil && collector.reference != nil {
 		collector.reference.keep.Store(true)
+	}
+}
+
+// A client can close its connection as soon as the last byte arrives. A
+// subsequent context cancellation during settlement is not a failed exchange.
+// An explicit error, including one recorded before completion, always wins.
+func markTraceResponseComplete(c *gin.Context) {
+	if t := traceCollectorFrom(c); t != nil && t.reference != nil {
+		t.reference.complete.Store(true)
+	}
+}
+
+func retainCanceledTrace(c *gin.Context) {
+	if c == nil || c.Request == nil || c.Request.Context().Err() == nil {
+		return
+	}
+	if t := traceCollectorFrom(c); t != nil && t.reference != nil && !t.reference.complete.Load() {
+		t.reference.keep.Store(true)
 	}
 }
 
@@ -609,8 +628,10 @@ func FinishRequestTrace(c *gin.Context) {
 		if cause := recover(); cause != nil {
 			collector.reference.keep.Store(true)
 			defer panic(cause)
-		} else if c.Writer.Status() >= http.StatusBadRequest || c.IsAborted() || len(c.Errors) != 0 || c.Request.Context().Err() != nil {
+		} else if c.Writer.Status() >= http.StatusBadRequest || c.IsAborted() || len(c.Errors) != 0 {
 			collector.reference.keep.Store(true)
+		} else {
+			retainCanceledTrace(c)
 		}
 	}
 	// Later legs cannot arrive: the handler has returned and the pinger

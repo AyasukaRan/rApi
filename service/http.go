@@ -71,7 +71,15 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 		c.Writer.WriteHeader(http.StatusOK)
 	}
 
-	_, err := io.Copy(c.Writer, body)
+	// Once Content-Length bytes have been written, even a successful client
+	// may disconnect before Flush returns and before accounting runs.
+	retainCanceledTrace(c)
+	n, err := io.Copy(c.Writer, body)
+	if err != nil || n != int64(len(data)) {
+		retainFailedTrace(c)
+	} else {
+		markTraceResponseComplete(c)
+	}
 	if err != nil {
 		logger.LogError(c, common.LogText("failed to copy response body: %s", err.Error()))
 	}

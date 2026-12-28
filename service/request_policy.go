@@ -190,8 +190,12 @@ func MarkRequestPolicySuccess(c *gin.Context, stream *relaycommon.StreamStatus) 
 	state.Successful = stream == nil || stream.IsNormalEnd() && !outcome.HasErrors && (outcome.Response == relaycommon.ResponseOutcomeUnknown || outcome.Response == relaycommon.ResponseOutcomeCompleted)
 	decision := PolicyDecision{Action: "success", Reason: "request_completed", Source: "upstream"}
 	missingTerminal := outcome.ExpectsTerminal && outcome.Response == relaycommon.ResponseOutcomeUnknown
-	if !state.Successful || state.Attempts > 1 || missingTerminal || c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+	if !state.Successful || state.Attempts > 1 || missingTerminal {
 		retainFailedTrace(c)
+	} else if outcome.Response == relaycommon.ResponseOutcomeCompleted {
+		markTraceResponseComplete(c)
+	} else {
+		retainCanceledTrace(c)
 	}
 	if !state.Successful {
 		decision = PolicyDecision{Action: "stop", Reason: "stream_not_successful", Source: "system"}

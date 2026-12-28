@@ -302,6 +302,52 @@ func (r *observedTraceReader) Close() error {
 	return r.ReadCloser.Close()
 }
 
+func TestTraceCancellationTracksDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		before, stream, failure, keep bool
+	}{
+		{name: "client closed after reading content length"},
+		{name: "cancelled before response", before: true, keep: true},
+		{name: "late cancellation after terminal event", stream: true},
+		{name: "upstream failure followed by complete reply", failure: true, keep: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", nil)
+			ref := &traceReference{id: "test"}
+			collector := &requestTraceCollector{traceId: ref.id, reference: ref, clientTo: newTraceCaptureBuffer(1024)}
+			c.Set(requestTraceContextKey, collector)
+			c.Set(requestTraceIdContextKey, ref)
+			c.Writer = &traceResponseWriter{ResponseWriter: c.Writer, collector: collector}
+			t.Cleanup(collector.clientTo.Close)
+			if tc.before {
+				cancel()
+			}
+			if tc.failure {
+				CaptureUpstreamResponse(c, nil, &http.Response{StatusCode: 503})
+			}
+			var stream *relaycommon.StreamStatus
+			if tc.stream {
+				stream = relaycommon.NewStreamStatus()
+				stream.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+				stream.MarkCompleted()
+			} else {
+				IOCopyBytesGracefully(c, nil, []byte("full response"))
+			}
+			cancel()
+			MarkRequestPolicySuccess(c, stream)
+			assert.Equal(t, tc.keep, RequestTraceId(c) != "")
+			if !tc.keep {
+				FinishRequestTrace(c)
+				assert.Empty(t, RequestTraceId(c))
+			}
+		})
+	}
+}
+
 func TestTraceDiscardClosesUnreadBodiesAfterSuccessfulRelay(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
