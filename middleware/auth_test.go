@@ -557,6 +557,7 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 }
 
 func TestForkMonitoringAccessTokenScopes(t *testing.T) {
+	withHeaderNavModules(t, `{"rankings":{"enabled":false}}`)
 	setupDashboardAuthMiddlewareTest(t)
 	gin.SetMode(gin.TestMode)
 	root := createMiddlewarePATUser(t, "monitoring-root", "monitoring-legacy")
@@ -572,6 +573,7 @@ func TestForkMonitoringAccessTokenScopes(t *testing.T) {
 		auth                     gin.HandlerFunc
 	}{
 		{http.MethodGet, "/api/perf-metrics/admin", "/api/perf-metrics/admin", "log:read", AdminAuth()},
+		{http.MethodGet, "/api/rankings", "/api/rankings", "log:read", HeaderNavModuleAuth("rankings")},
 		{http.MethodGet, "/api/log/trace", "/api/log/trace", "log:read", AdminAuth()},
 		{http.MethodGet, "/api/log/trace/object", "/api/log/trace/object", "log:read", AdminAuth()},
 		{http.MethodGet, "/api/data/sources", "/api/data/sources", "log:read", AdminAuth()},

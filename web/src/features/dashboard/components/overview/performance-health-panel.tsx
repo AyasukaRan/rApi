@@ -172,6 +172,7 @@ function GatewayMonitorPanel(
   const totals = diagnostics?.total
   const counts = requestHealthCounts(totals)
   const showFetch404 = counts.fetch404 != null && counts.fetch404 > 0
+  const showLimited = counts.limited != null && counts.limited > 0
   const successRate =
     totals?.request_count != null &&
     totals.request_count > 0 &&
@@ -182,6 +183,7 @@ function GatewayMonitorPanel(
     success: { label: t('Success'), color: 'var(--color-emerald-500)' },
     failed: { label: t('Failed'), color: 'var(--color-rose-500)' },
     fetch404: { label: t('Fetch 404'), color: 'var(--color-sky-500)' },
+    limited: { label: t('Rate Limited'), color: 'var(--color-amber-500)' },
     ttft: { label: t('Average TTFT'), color: 'var(--color-violet-500)' },
     latency: { label: t('Average latency'), color: 'var(--color-blue-500)' },
     throughput: { label: t('Throughput'), color: 'var(--color-emerald-500)' },
@@ -234,6 +236,18 @@ function GatewayMonitorPanel(
               : unavailable,
           dot: config.failed.color,
         },
+        ...(showLimited
+          ? [
+              {
+                label: config.limited.label,
+                value: formatNumber(counts.limited, locale),
+                dot: config.limited.color,
+                hint: t(
+                  'Rate and spending limits are excluded from failures and the success rate. Requests rejected before model selection appear only in the total.'
+                ),
+              },
+            ]
+          : []),
         ...(showFetch404
           ? [
               {
@@ -377,7 +391,7 @@ function GatewayMonitorPanel(
             <dl
               className={cn(
                 'bg-muted/55 grid gap-2 rounded-lg px-3 py-2.5',
-                health && !showFetch404
+                health && !showFetch404 && !showLimited
                   ? 'grid-cols-2 sm:grid-cols-4'
                   : 'grid-cols-[repeat(auto-fit,minmax(min(100%,5.5rem),1fr))]'
               )}
@@ -499,6 +513,16 @@ function GatewayMonitorPanel(
                             maxBarSize={20}
                             isAnimationActive={false}
                           />
+                          {showLimited && (
+                            <Bar
+                              dataKey='limited'
+                              name={config.limited.label}
+                              stackId='outcomes'
+                              fill='var(--color-limited)'
+                              maxBarSize={20}
+                              isAnimationActive={false}
+                            />
+                          )}
                           {showFetch404 && (
                             <Bar
                               dataKey='fetch404'

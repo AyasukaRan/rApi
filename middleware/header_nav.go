@@ -16,7 +16,8 @@ type headerNavAccess struct {
 
 func getHeaderNavAccess(module string) headerNavAccess {
 	fallback := headerNavAccess{
-		Enabled:     true,
+		// Missing or malformed settings must not publish site-wide usage.
+		Enabled:     module != "rankings",
 		RequireAuth: false,
 	}
 
@@ -105,6 +106,12 @@ func HeaderNavModuleAuth(module string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		access := getHeaderNavAccess(module)
 		if !access.Enabled {
+			// The rankings switch controls public visibility. Administrator
+			// sessions still need the normal authorization and token checks.
+			if module == "rankings" && c.GetHeader("Authorization") != "" {
+				AdminAuth()(c)
+				return
+			}
 			// Keep root pricing management available without reopening the public model square.
 			if module == "pricing" && c.GetHeader("Authorization") != "" {
 				RootAuth()(c)

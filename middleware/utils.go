@@ -7,6 +7,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 )
@@ -32,6 +33,15 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 		})
 	}
 	c.Abort()
+	if statusCode == http.StatusTooManyRequests {
+		// The model limiter has no wire error code. User limits already
+		// record their own reason before writing the response.
+		if codeStr == "" {
+			perfmetrics.RecordAdmissionRejection("model_request_rate_limit_exceeded")
+		}
+		logger.LogInfo(c.Request.Context(), common.LogText("user %d | %s", userId, message))
+		return
+	}
 	logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, message))
 }
 

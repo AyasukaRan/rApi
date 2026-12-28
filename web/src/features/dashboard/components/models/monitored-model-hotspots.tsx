@@ -73,6 +73,7 @@ export function MonitoredModelHotspots(props: {
   }
 
   const showFetch404 = rows.some((model) => (model.fetch404 ?? 0) > 0)
+  const showLimited = rows.some((model) => (model.limited ?? 0) > 0)
   return (
     <div className='max-h-61 min-h-44 overflow-auto rounded-lg border'>
       <Table
@@ -115,6 +116,11 @@ export function MonitoredModelHotspots(props: {
                 </TableHead>
               )
             })}
+            {showLimited && (
+              <TableHead scope='col' className='text-right'>
+                {t('Rate Limited')}
+              </TableHead>
+            )}
             {showFetch404 && (
               <TableHead scope='col' className='text-right'>
                 {t('Fetch 404')}
@@ -154,6 +160,17 @@ export function MonitoredModelHotspots(props: {
                   ? formatNumber(model.failed, locale)
                   : '—'}
               </TableCell>
+              {showLimited && (
+                <TableCell className='text-right'>
+                  {model.limited != null ? (
+                    <span className='text-amber-700 dark:text-amber-400'>
+                      {formatNumber(model.limited, locale)}
+                    </span>
+                  ) : (
+                    <span className='text-muted-foreground'>—</span>
+                  )}
+                </TableCell>
+              )}
               {showFetch404 && (
                 <TableCell className='text-right'>
                   {model.fetch404 != null ? (

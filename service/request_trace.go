@@ -18,7 +18,9 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
 )
@@ -246,9 +248,10 @@ type traceLeg struct {
 // The decision is shared with copied log contexts without retaining any body
 // buffers. It can only transition from pending to retained, even across retries.
 type traceReference struct {
-	id       string
-	keep     atomic.Bool
-	complete atomic.Bool
+	id          string
+	keep        atomic.Bool
+	complete    atomic.Bool
+	limitStatus atomic.Int32
 }
 
 type requestTraceCollector struct {
@@ -402,6 +405,20 @@ func traceCollectorFrom(c *gin.Context) *requestTraceCollector {
 	}
 	collector, _ := cached.(*requestTraceCollector)
 	return collector
+}
+
+// A known admission rejection can finish with an error HTTP status without
+// constituting an exchange failure. Never clear an earlier failure or a full trace.
+func recordTraceRejection(c *gin.Context, err *types.NewAPIError) {
+	collector := traceCollectorFrom(c)
+	if collector == nil || collector.reference == nil {
+		return
+	}
+	if perfmetrics.IsLocalLimitRejection(err) {
+		collector.reference.limitStatus.Store(int32(err.StatusCode))
+		return
+	}
+	collector.reference.keep.Store(true)
 }
 
 // An earlier failure still matters when a later attempt succeeds.
@@ -628,7 +645,8 @@ func FinishRequestTrace(c *gin.Context) {
 		if cause := recover(); cause != nil {
 			collector.reference.keep.Store(true)
 			defer panic(cause)
-		} else if c.Writer.Status() >= http.StatusBadRequest || c.IsAborted() || len(c.Errors) != 0 {
+		} else if c.IsAborted() || len(c.Errors) != 0 ||
+			(c.Writer.Status() >= http.StatusBadRequest && c.Writer.Status() != int(collector.reference.limitStatus.Load())) {
 			collector.reference.keep.Store(true)
 		} else {
 			retainCanceledTrace(c)

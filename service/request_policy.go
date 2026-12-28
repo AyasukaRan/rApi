@@ -233,7 +233,7 @@ func RecordRequestPolicyTermination(c *gin.Context, apiErr *types.NewAPIError) {
 	if c == nil || apiErr == nil {
 		return
 	}
-	retainFailedTrace(c)
+	recordTraceRejection(c, apiErr)
 	state := RequestPolicy(c)
 	if state.FinalLogged {
 		return

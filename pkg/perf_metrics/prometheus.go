@@ -64,7 +64,7 @@ func newPrometheusMetrics(secret string) *prometheusMetrics {
 		active:     prometheus.NewGauge(prometheus.GaugeOpts{Name: "new_api_requests_active", Help: "Logical synchronous requests currently running, including retry time."}),
 		rejected:   make(map[string]prometheus.Counter),
 		started:    prometheus.NewCounter(prometheus.CounterOpts{Name: "new_api_requests_started_total", Help: "Logical synchronous requests admitted to the relay."}),
-		requests:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_requests_total", Help: "Completed logical requests. Only success and failure count toward health. fetch_404 records missing DeepSeek Fetch targets."}, []string{"model", "channel", "outcome"}),
+		requests:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_requests_total", Help: "Completed logical requests. Only success and failure count toward health. Missing fetch targets and limit rejections are separate."}, []string{"model", "channel", "outcome"}),
 		attempts:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_upstream_attempts_total", Help: "Observed upstream attempts including retries, excluding channel tests."}, []string{"model", "channel", "outcome"}),
 		latency:    prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "new_api_request_duration_seconds", Help: "End-to-end logical request duration for observed health results.", Buckets: []float64{.05, .1, .25, .5, 1, 2, 3, 5, 8, 13, 20, 30, 45, 60, 90, 120, 180, 300, 600, 1200, 3600}}, labels),
 		ttft:       prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "new_api_ttft_seconds", Help: "Measured time to first output on streaming requests; absent when unmeasured.", Buckets: []float64{.05, .1, .2, .35, .5, .75, 1, 1.5, 2, 3, 5, 8, 13, 20, 30, 45, 60, 90, 120, 300}}, labels),
@@ -95,8 +95,8 @@ func newPrometheusMetrics(secret string) *prometheusMetrics {
 			Name: "new_api_deepseek_http_results_total", Help: "DeepSeek HTTP headers and body terminal results. Cause comes from the original transport error; client_context is an independent observation, not an attribution. Closed bodies without EOF are not successful reads.",
 		}, []string{"stage", "cause", "client_context", "protocol"}),
 	}
-	rejections := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_admission_rejections_total", Help: "Relay requests rejected before upstream dispatch by node concurrency or resource limits."}, []string{"reason"})
-	for _, reason := range []string{"user_minute_billing_limit_exceeded", "user_concurrency_limit_exceeded", "system_cpu_overloaded", "system_memory_overloaded", "system_disk_overloaded"} {
+	rejections := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "new_api_admission_rejections_total", Help: "Pre-relay rejections by admission policy or node overload."}, []string{"reason"})
+	for _, reason := range []string{"user_minute_billing_limit_exceeded", "user_concurrency_limit_exceeded", "model_request_rate_limit_exceeded", "system_cpu_overloaded", "system_memory_overloaded", "system_disk_overloaded"} {
 		p.rejected[reason] = rejections.WithLabelValues(reason)
 	}
 	p.registry.MustRegister(p.active, p.started, rejections, p.requests, p.attempts, p.latency, p.ttft, p.generation, p.output, p.tokens, p.requestTokens, p.cache, p.cacheHit, p.cacheHitStart, p.cacheHitDrops, p.cacheHitLastDrop, p.tasks, p.billed, p.refunded, p.upstreamHTTP, p.upstreamEnd,

@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -340,6 +341,49 @@ func TestTraceCancellationTracksDelivery(t *testing.T) {
 			cancel()
 			MarkRequestPolicySuccess(c, stream)
 			assert.Equal(t, tc.keep, RequestTraceId(c) != "")
+			if !tc.keep {
+				FinishRequestTrace(c)
+				assert.Empty(t, RequestTraceId(c))
+			}
+		})
+	}
+}
+
+func TestTraceLimitRejectionKeepsRealFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		status                         int
+		code                           types.ErrorCode
+		upstream, previous, full, keep bool
+	}{
+		{name: "daily limit", status: 403, code: "daily_billing_limit"},
+		{name: "minute limit", status: 429, code: "user_minute_billing_limit_exceeded"},
+		{name: "full tracing", status: 403, code: "daily_billing_limit", full: true, keep: true},
+		{name: "quota service unavailable", status: 503, code: "daily_billing_limit", keep: true},
+		{name: "upstream with same code", status: 403, code: "daily_billing_limit", upstream: true, keep: true},
+		{name: "provider error", status: 429, code: "insufficient_quota", upstream: true, keep: true},
+		{name: "earlier upstream failure", status: 403, code: "daily_billing_limit", previous: true, keep: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", nil)
+			ref := &traceReference{id: "limit-test"}
+			ref.keep.Store(tc.full)
+			collector := &requestTraceCollector{traceId: ref.id, reference: ref, clientTo: newTraceCaptureBuffer(1024)}
+			c.Set(requestTraceContextKey, collector)
+			c.Set(requestTraceIdContextKey, ref)
+			t.Cleanup(collector.clientTo.Close)
+			if tc.previous {
+				CaptureUpstreamResponse(c, nil, &http.Response{StatusCode: 502})
+			}
+			err := types.NewErrorWithStatusCode(errors.New("local"), tc.code, tc.status, types.ErrOptionWithNoRecordErrorLog())
+			if tc.upstream {
+				err = types.InitOpenAIError(tc.code, tc.status, types.ErrOptionWithNoRecordErrorLog())
+			}
+			RecordRequestPolicyTermination(c, err)
+			RecordRelayErrorLog(c, 0, err, nil)
+			c.Status(tc.status)
+			require.Equal(t, tc.keep, RequestTraceId(c) != "")
 			if !tc.keep {
 				FinishRequestTrace(c)
 				assert.Empty(t, RequestTraceId(c))

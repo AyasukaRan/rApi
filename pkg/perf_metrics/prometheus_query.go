@@ -55,6 +55,7 @@ type GlobalLivePoint struct {
 	Concurrency  *float64 `json:"concurrency"`
 	Samples      *float64 `json:"latency_sample_count"`
 	Fetch404     *float64 `json:"fetch_404_count"`
+	Limited      *float64 `json:"limited_count"`
 }
 
 type MonitoringNode struct {
@@ -105,6 +106,7 @@ type globalRequestDiagnostics struct {
 	PeakConcurrency    *float64 `json:"peak_concurrency"`
 	LatencySampleCount *float64 `json:"latency_sample_count"`
 	Fetch404Count      *float64 `json:"fetch_404_count"`
+	LimitedCount       *float64 `json:"limited_count"`
 }
 
 type globalHourDiagnostics struct {
@@ -133,7 +135,8 @@ type GlobalPerformanceSummary struct {
 
 func (point GlobalLivePoint) diagnostics() globalRequestDiagnostics {
 	return globalRequestDiagnostics{RequestCount: point.Requests, SuccessCount: point.SuccessCount, AvgLatencyMs: point.LatencyMs, AvgTtftMs: point.TtftMs, AvgTps: point.Tps,
-		P95LatencyMs: point.P95Ms, PeakConcurrency: point.Concurrency, LatencySampleCount: point.Samples, Fetch404Count: point.Fetch404}
+		P95LatencyMs: point.P95Ms, PeakConcurrency: point.Concurrency, LatencySampleCount: point.Samples,
+		Fetch404Count: point.Fetch404, LimitedCount: point.Limited}
 }
 
 func (result *GlobalLiveDashboard) PerformanceSummary() GlobalPerformanceSummary {
@@ -316,10 +319,18 @@ func prometheusDashboardExpression(seconds int64, modelFilter string, totalRows,
 			return fmt.Sprintf("sum by (%s)(increase(%s{%s%s}[%s]))", group, metric, selector, extra, window)
 		}
 		latencyCount := sum("new_api_request_duration_seconds_count", "")
+		limited := sum("new_api_requests_total", `,outcome="limited"`)
+		if !byModel && modelFilter == "" {
+			// Minute, concurrency and model limits run before the relay starts.
+			// They have no reliable model label. Include them once in the global
+			// total only. Keep node overloads (503) out of this series.
+			limited = fmt.Sprintf(`sum(increase(new_api_requests_total{%s,outcome="limited"}[%s]) or increase(new_api_admission_rejections_total{%s,reason=~"user_minute_billing_limit_exceeded|user_concurrency_limit_exceeded|model_request_rate_limit_exceeded"}[%s]))`, selector, window, selector, window)
+		}
 		fields := []struct{ name, expression string }{
 			{"requests", sum("new_api_requests_total", `,outcome=~"success|failure"`)},
 			{"success", sum("new_api_requests_total", `,outcome="success"`)},
 			{"fetch_404", sum("new_api_requests_total", `,outcome="fetch_404"`)},
+			{"limited", limited},
 			{"latency", "1000*(" + sum("new_api_request_duration_seconds_sum", "") + ")/(" + latencyCount + " > 0)"},
 			{"ttft", "1000*(" + sum("new_api_ttft_seconds_sum", "") + ")/(" + sum("new_api_ttft_seconds_count", "") + " > 0)"},
 			{"tps", "(" + sum("new_api_generated_tokens_total", "") + ")/(" + sum("new_api_generation_seconds_total", "") + " > 0)"},
@@ -748,13 +759,15 @@ func setGlobalPoint(point *GlobalLivePoint, stat string, value float64) {
 		point.Samples = &value
 	case "fetch_404":
 		point.Fetch404 = &value
+	case "limited":
+		point.Limited = &value
 	}
 }
 
 func (point *GlobalLivePoint) completeCounts() {
-	// An interval containing only target misses has traffic, but no health
-	// samples. A zero baseline alone must not fill a gap in monitoring.
-	if point.Requests == nil && point.Fetch404 != nil && *point.Fetch404 > 0 {
+	// A neutral event proves traffic, but is not a health sample.
+	// Zero baselines alone must not fill a gap in monitoring.
+	if point.Requests == nil && (point.Fetch404 != nil && *point.Fetch404 > 0 || point.Limited != nil && *point.Limited > 0) {
 		point.Requests = new(float64)
 	}
 	// A reported completed-request count proves that this model was observed.

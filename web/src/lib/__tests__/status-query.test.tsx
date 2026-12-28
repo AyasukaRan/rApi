@@ -24,6 +24,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { useStatus } from '@/hooks/use-status'
 import { useSystemConfig } from '@/hooks/use-system-config'
+import { useTopNavLinks } from '@/hooks/use-top-nav-links'
 import { api } from '@/lib/api'
 import {
   getModuleAccessForGuard,
@@ -34,6 +35,7 @@ import {
   ensureStatus,
   statusQueryOptions,
 } from '@/lib/status-query'
+import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 /**
@@ -179,6 +181,59 @@ describe('shared status query deduplication', () => {
       ).toBe('refreshed')
     })
     expect(statusRequests).toHaveLength(1)
+  })
+})
+
+describe('rankings navigation', () => {
+  afterEach(() => useAuthStore.getState().auth.reset())
+
+  test.each([
+    { role: 0, visible: false },
+    { role: 1, visible: false },
+    { role: 10, visible: true },
+    { role: 100, visible: true },
+  ])(
+    'private rankings for role $role have visibility $visible',
+    ({ role, visible }) => {
+      const queryClient = createQueryClient()
+      queryClient.setQueryData(STATUS_QUERY_KEY, {
+        HeaderNavModules: JSON.stringify({
+          pricing: { enabled: true, requireAuth: true },
+          rankings: { enabled: false, requireAuth: true },
+        }),
+      })
+      if (role) {
+        useAuthStore.getState().auth.setUser({ id: 1, username: 'test', role })
+      }
+      const links = renderHook(() => useTopNavLinks(), {
+        wrapper: wrapper(queryClient),
+      })
+      expect(
+        links.result.current.some((link) => link.href === '/rankings')
+      ).toBe(visible)
+      expect(
+        links.result.current.some((link) => link.href === '/pricing')
+      ).toBe(true)
+    }
+  )
+
+  test('an old public status does not expose rankings while current access loads', async () => {
+    window.localStorage.setItem(
+      'status',
+      JSON.stringify({ HeaderNavModules: { rankings: true } })
+    )
+    stubStatusEndpoint('no navigation configured')
+    const queryClient = createQueryClient()
+    const links = renderHook(() => useTopNavLinks(), {
+      wrapper: wrapper(queryClient),
+    })
+    expect(links.result.current.some((link) => link.href === '/rankings')).toBe(
+      false
+    )
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0))
+    expect(links.result.current.some((link) => link.href === '/rankings')).toBe(
+      false
+    )
   })
 })
 

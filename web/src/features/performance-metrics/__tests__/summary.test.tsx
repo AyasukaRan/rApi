@@ -387,6 +387,7 @@ describe('server performance summaries', () => {
             request_count: 101,
             success_count: 100,
             fetch_404_count: 12,
+            limited_count: 21,
             avg_ttft_ms: 120,
             avg_latency_ms: 1009,
             avg_tps: 5,
@@ -426,7 +427,9 @@ describe('server performance summaries', () => {
     const health = within(
       screen.getByRole('region', { name: 'Request health' })
     )
-    expect(health.getByText('113')).toBeVisible()
+    expect(health.getByText('134')).toBeVisible()
+    expect(health.getByText('21')).toBeVisible()
+    expect(health.getByRole('button', { name: 'Rate Limited' })).toBeVisible()
     expect(health.getByText('12')).toBeVisible()
     await userEvent.hover(health.getByRole('button', { name: 'Fetch 404' }))
     expect(
@@ -643,9 +646,13 @@ describe('server performance summaries', () => {
     expect(screen.queryByText('50.00%')).not.toBeInTheDocument()
   })
 
-  it.each([0, 8])(
-    'keeps health unknown with no eligible requests and %i Fetch misses',
-    (misses) => {
+  it.each([
+    { misses: 0, limited: 0 },
+    { misses: 8, limited: 0 },
+    { misses: 0, limited: 8 },
+  ])(
+    'keeps health unknown with only $misses Fetch misses and $limited limit rejections',
+    ({ misses, limited }) => {
       client.setQueryData(['perf-metrics-summary', 24, 'diagnostics'], {
         success: true,
         data: {
@@ -656,6 +663,7 @@ describe('server performance summaries', () => {
               request_count: 0,
               success_count: 0,
               fetch_404_count: misses,
+              limited_count: limited,
               avg_ttft_ms: null,
               avg_latency_ms: 0,
               avg_tps: 0,
@@ -671,7 +679,7 @@ describe('server performance summaries', () => {
         </QueryClientProvider>
       )
       expect(screen.getByText('—')).toBeVisible()
-      if (misses) {
+      if (misses || limited) {
         expect(screen.getAllByText('8')).toHaveLength(2)
         expect(
           screen.getByRole('figure', { name: 'Hourly request outcomes' })

@@ -20,8 +20,9 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 import z from 'zod'
 
 import { Rankings } from '@/features/rankings'
+import { resolveAuthentication } from '@/lib/auth-session'
 import { getModuleAccessForGuard } from '@/lib/nav-modules'
-import { useAuthStore } from '@/stores/auth-store'
+import { ROLE } from '@/lib/roles'
 
 const rankingsSearchSchema = z.object({
   period: z
@@ -37,17 +38,17 @@ export const Route = createFileRoute('/rankings/')({
       context.queryClient,
       'rankings'
     )
-    if (!access.enabled) {
-      throw redirect({ to: '/' })
+    if (access.enabled && !access.requireAuth) return
+    const session = await resolveAuthentication()
+    const user = session.kind === 'authenticated' ? session.bundle.user : null
+    if (!access.enabled && (user?.role ?? ROLE.GUEST) < ROLE.ADMIN) {
+      throw redirect({ to: '/', replace: true })
     }
-    if (access.requireAuth) {
-      const { auth } = useAuthStore.getState()
-      if (!auth.user) {
-        throw redirect({
-          to: '/sign-in',
-          search: { redirect: location.href },
-        })
-      }
+    if (access.requireAuth && !user) {
+      throw redirect({
+        to: '/sign-in',
+        search: { redirect: location.href },
+      })
     }
   },
   component: Rankings,

@@ -179,7 +179,7 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 // error logs are on. channelId is 0 for a request that reached no channel.
 func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
 	if err != nil {
-		retainFailedTrace(c)
+		recordTraceRejection(c, err)
 	}
 	if !constant.ErrorLogEnabled || !types.IsRecordErrorLog(err) {
 		return

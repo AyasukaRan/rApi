@@ -18,20 +18,22 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { RequestDiagnostics } from '../types'
 
-// request_count is the health denominator. Fetch misses are visible traffic
-// but do not belong in either side of the success rate.
+// Only request_count is the health denominator. Show neutral traffic separately.
 export function requestHealthCounts(stats?: RequestDiagnostics) {
   const eligible = stats?.request_count
   const success = stats?.success_count
   const fetch404 = stats?.fetch_404_count
+  const limited = stats?.limited_count
   return {
-    requests: eligible == null ? null : eligible + (fetch404 ?? 0),
+    requests:
+      eligible == null ? null : eligible + (fetch404 ?? 0) + (limited ?? 0),
     success,
     failed:
       eligible != null && success != null
         ? Math.max(0, eligible - success)
         : null,
     fetch404,
+    limited,
   }
 }
 

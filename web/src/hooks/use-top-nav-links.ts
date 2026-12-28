@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { useIsAdmin } from '@/hooks/use-admin'
 import { useStatus } from '@/hooks/use-status'
 import { parseHeaderNavModulesFromStatus } from '@/lib/nav-modules'
 import { useAuthStore } from '@/stores/auth-store'
@@ -45,8 +46,9 @@ export type TopNavLink = {
  */
 export function useTopNavLinks(): TopNavLink[] {
   const { t } = useTranslation()
-  const { status } = useStatus()
-  const { auth } = useAuthStore()
+  const { status, isPlaceholderData } = useStatus()
+  const isAdmin = useIsAdmin()
+  const isAuthed = useAuthStore((state) => !!state.auth.user)
 
   // Parse HeaderNavModules
   const modules = useMemo(() => {
@@ -57,8 +59,6 @@ export function useTopNavLinks(): TopNavLink[] {
 
   // Documentation link (may be external)
   const docsLink: string | undefined = status?.docs_link as string | undefined
-
-  const isAuthed = !!auth?.user
 
   const links: TopNavLink[] = []
 
@@ -79,9 +79,9 @@ export function useTopNavLinks(): TopNavLink[] {
     links.push({ title: t('Model Square'), href: '/pricing', requiresAuth })
   }
 
-  // Rankings
-  const rankings = modules?.rankings
-  if (rankings && typeof rankings === 'object' && rankings.enabled) {
+  // Only trust the live public setting, never a previous visit's cached navigation.
+  const rankings = modules.rankings
+  if (isAdmin || (!isPlaceholderData && rankings.enabled)) {
     const requiresAuth = rankings.requireAuth && !isAuthed
     links.push({ title: t('Rankings'), href: '/rankings', requiresAuth })
   }

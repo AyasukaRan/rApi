@@ -99,7 +99,7 @@ func TestHeaderNavModuleAuthRejectsDisabledPricing(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, recorder.Code)
 }
 
-func TestDisabledPricingRequiresRootAuthentication(t *testing.T) {
+func TestPrivateHeaderModulesRequireAuthorizedRoles(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		module     string
@@ -117,7 +117,13 @@ func TestDisabledPricingRequiresRootAuthentication(t *testing.T) {
 		{name: "tampered root token", role: common.RoleRootUser, credential: "tampered", wantStatus: http.StatusUnauthorized},
 		{name: "revoked root session", role: common.RoleRootUser, credential: "revoked", wantStatus: http.StatusUnauthorized},
 		{name: "disabled root account", role: common.RoleRootUser, credential: "banned", wantStatus: http.StatusUnauthorized},
-		{name: "root cannot bypass disabled rankings", module: "rankings", options: `{"rankings":false}`, role: common.RoleRootUser, wantStatus: http.StatusForbidden},
+		{name: "admin rankings", module: "rankings", options: `{"rankings":{"enabled":false,"requireAuth":true}}`, role: common.RoleAdminUser, wantStatus: http.StatusOK},
+		{name: "root private rankings", module: "rankings", options: `{"rankings":false}`, role: common.RoleRootUser, wantStatus: http.StatusOK},
+		{name: "ordinary user private rankings", module: "rankings", options: `{"rankings":{"enabled":false,"requireAuth":true}}`, role: common.RoleCommonUser, wantStatus: http.StatusForbidden},
+		{name: "malformed navigation", module: "rankings", options: `{`, role: common.RoleCommonUser, wantStatus: http.StatusForbidden},
+		{name: "revoked admin rankings", module: "rankings", options: `{"rankings":false}`, role: common.RoleAdminUser, credential: "revoked", wantStatus: http.StatusUnauthorized},
+		{name: "expired admin rankings", module: "rankings", options: `{"rankings":false}`, role: common.RoleAdminUser, credential: "expired", wantStatus: http.StatusUnauthorized},
+		{name: "disabled admin rankings", module: "rankings", options: `{"rankings":false}`, role: common.RoleAdminUser, credential: "banned", wantStatus: http.StatusUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupDashboardAuthMiddlewareTest(t)
@@ -160,7 +166,7 @@ func TestDisabledPricingRequiresRootAuthentication(t *testing.T) {
 			router.GET("/api/"+module, HeaderNavModuleAuth(module), func(c *gin.Context) {
 				handled = true
 				assert.Equal(t, user.Id, c.GetInt("id"))
-				assert.Equal(t, common.RoleRootUser, c.GetInt("role"))
+				assert.Equal(t, tc.role, c.GetInt("role"))
 				c.JSON(http.StatusOK, gin.H{"success": true})
 			})
 
@@ -179,6 +185,14 @@ func TestHeaderNavModuleAuthRequiresLoginForPricing(t *testing.T) {
 	recorder := performHeaderNavRequest(t, HeaderNavModuleAuth("pricing"), false)
 
 	require.Equal(t, http.StatusUnauthorized, recorder.Code)
+}
+
+func TestPrivateRankingsDoNotFallBackToPublicAccess(t *testing.T) {
+	for _, raw := range []string{"", "{", `{}`, `{"rankings":null}`, `{"rankings":{"enabled":"invalid"}}`} {
+		withHeaderNavModules(t, raw)
+		response := performHeaderNavRequest(t, HeaderNavModuleAuth("rankings"), false)
+		assert.Equal(t, http.StatusForbidden, response.Code, raw)
+	}
 }
 
 func TestHeaderNavModuleAuthRequiresLoginForRankings(t *testing.T) {

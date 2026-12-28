@@ -1735,6 +1735,9 @@ func TestGlobalDashboardPrometheusAggregation(t *testing.T) {
 		assert.Contains(t, query, `sum(increase(new_api_requests_total{`)
 		assert.Contains(t, query, `outcome=~"success|failure"`)
 		assert.Contains(t, query, `outcome="fetch_404"`)
+		assert.Contains(t, query, `outcome="limited"`)
+		assert.Contains(t, query, `new_api_admission_rejections_total{`)
+		assert.NotContains(t, query, "system_cpu_overloaded")
 		assert.Contains(t, query, `histogram_quantile(0.95,sum by (le)(increase(`)
 		assert.Contains(t, query, `max_over_time((sum(new_api_requests_active{`)
 		assert.Contains(t, query, `new_api_request_duration_seconds_count`)
@@ -1764,6 +1767,7 @@ func TestGlobalDashboardPrometheusAggregation(t *testing.T) {
 			appendSeries("total", "", "requests", "6")
 			appendSeries("total", "", "success", "4")
 			appendSeries("total", "", "fetch_404", "8")
+			appendSeries("total", "", "limited", "17")
 			appendSeries("total", "", "latency", "2000")
 			appendSeries("total", "", "p95", "5000")
 			appendSeries("total", "", "samples", "6")
@@ -1774,6 +1778,7 @@ func TestGlobalDashboardPrometheusAggregation(t *testing.T) {
 			appendSeries("model", "a", "latency", "1000")
 			appendSeries("model", "b", "requests", "2")
 			appendSeries("model", "b", "fetch_404", "8")
+			appendSeries("model", "b", "limited", "15")
 			appendSeries("model", "b", "latency", "4000")
 			appendSeries("", "ran-110", "up", "1")
 			appendSeries("", "ran-us2", "up", "1")
@@ -1782,6 +1787,7 @@ func TestGlobalDashboardPrometheusAggregation(t *testing.T) {
 			assert.Equal(t, "60", r.Form.Get("step"))
 			appendSeries("total", "", "requests", "1.25", end-120, end)
 			appendSeries("total", "", "fetch_404", "8", end-180)
+			appendSeries("total", "", "limited", "17", end-240)
 			appendSeries("total", "", "latency", "1500", end-120, end)
 			appendSeries("total", "", "p95", "NaN", end-120, end)
 			appendSeries("total", "", "peak", "5", end-120, end)
@@ -1826,6 +1832,12 @@ func TestGlobalDashboardPrometheusAggregation(t *testing.T) {
 	assert.Equal(t, 6.0, *view.Diagnostics.Total.RequestCount)
 	require.NotNil(t, view.Diagnostics.Total.Fetch404Count)
 	assert.Equal(t, 8.0, *view.Diagnostics.Total.Fetch404Count)
+	require.NotNil(t, view.Diagnostics.Total.LimitedCount)
+	assert.Equal(t, 17.0, *view.Diagnostics.Total.LimitedCount)
+	assert.Equal(t, view.Diagnostics.Total.LimitedCount, view.Diagnostics.Hours[55].LimitedCount)
+	assert.Equal(t, common.GetPointer(15.0), view.Diagnostics.Models[1].LimitedCount)
+	assert.Equal(t, common.GetPointer(0.0), view.Diagnostics.Hours[55].RequestCount)
+	assert.Equal(t, common.GetPointer(0.0), view.Diagnostics.Hours[55].SuccessCount)
 	assert.Equal(t, view.Diagnostics.Total.Fetch404Count, view.Diagnostics.Models[1].Fetch404Count)
 	assert.Equal(t, view.Diagnostics.Total.Fetch404Count, view.Diagnostics.Hours[56].Fetch404Count)
 	require.NotNil(t, view.Diagnostics.Hours[56].RequestCount)
@@ -2842,7 +2854,11 @@ func TestClassifyRelayOutcome(t *testing.T) {
 		{"upstream credentials returned as 400", context.Background(), types.InitOpenAIError("invalid_api_key", 400), OutcomeFailure},
 		{"wrapped credentials keep their cause", context.Background(), types.NewErrorWithStatusCode(types.InitOpenAIError("invalid_api_key", 400), types.ErrorCodeInvalidRequest, 400), OutcomeFailure},
 		{"upstream context limit returned as 500", context.Background(), types.InitOpenAIError("context_length_exceeded", 500), OutcomeIgnored},
-		{"local rate limit", context.Background(), types.NewErrorWithStatusCode(errors.New("limited"), types.ErrorCodeInvalidRequest, 429), OutcomeIgnored},
+		{"local rate limit", context.Background(), types.NewErrorWithStatusCode(errors.New("limited"), types.ErrorCodeInvalidRequest, 429), OutcomeLimited},
+		{"local spend pacing", context.Background(), types.NewErrorWithStatusCode(errors.New("limited"), "user_minute_billing_limit_exceeded", 429), OutcomeLimited},
+		{"local daily limit", context.Background(), types.NewErrorWithStatusCode(errors.New("limited"), "daily_billing_limit", 403), OutcomeLimited},
+		{"daily service unavailable", context.Background(), types.NewErrorWithStatusCode(errors.New("unavailable"), "daily_billing_limit", 503), OutcomeFailure},
+		{"upstream daily quota lookalike", context.Background(), types.InitOpenAIError("daily_billing_limit", 403), OutcomeFailure},
 		{"upstream rate limit", context.Background(), types.InitOpenAIError("rate_limit_exceeded", 429), OutcomeFailure},
 		{"local quota", context.Background(), types.NewError(errors.New("quota"), types.ErrorCodeInsufficientUserQuota), OutcomeIgnored},
 		{"local violation fee", context.Background(), types.NewError(errors.New("csam"), types.ErrorCodeViolationFeeGrokCSAM), OutcomeIgnored},
@@ -2862,7 +2878,7 @@ func TestClassifyRelayOutcome(t *testing.T) {
 	assert.Equal(t, OutcomeIgnored, ClassifyRelayOutcome(context.Background(), &relaycommon.RelayInfo{PerformanceBusinessRejection: true}, nil))
 }
 
-func TestPrometheusFetchTargetMissingIsNeutral(t *testing.T) {
+func TestPrometheusNeutralOutcomes(t *testing.T) {
 	old := exportedMetrics
 	p := newPrometheusMetrics("fetch-404-diagnostic-secret")
 	exportedMetrics = p
@@ -2870,12 +2886,16 @@ func TestPrometheusFetchTargetMissingIsNeutral(t *testing.T) {
 	info := &relaycommon.RelayInfo{OriginModelName: constant.DeepSeekFetchModel, PerformanceFetchTarget404: true, StartTime: time.Now()}
 	apiErr := types.WithOpenAIError(types.OpenAIError{Message: "failed to fetch URL", Code: "not_found_error"}, http.StatusNotFound)
 	RecordRelayResult(t.Context(), info, apiErr)
+	limit := types.NewErrorWithStatusCode(errors.New("limit reached"), "daily_billing_limit", http.StatusForbidden)
+	modelInfo := &relaycommon.RelayInfo{OriginModelName: "daily-limit-model", StartTime: time.Now()}
+	RecordRelayResult(t.Context(), modelInfo, limit)
+	require.Nil(t, RelayObservation(t.Context(), modelInfo, limit))
 	families, err := p.registry.Gather()
 	require.NoError(t, err)
 	counts := map[string]float64{}
 	for _, family := range families {
 		if family.GetName() == "new_api_request_duration_seconds" {
-			require.FailNow(t, "a target miss must not contribute a latency sample")
+			require.FailNow(t, "a target miss or a policy rejection must not contribute a latency sample")
 		}
 		if family.GetName() != "new_api_requests_total" {
 			continue
@@ -2888,7 +2908,7 @@ func TestPrometheusFetchTargetMissingIsNeutral(t *testing.T) {
 			}
 		}
 	}
-	assert.Equal(t, map[string]float64{"fetch_404": 1, "success": 0, "failure": 0}, counts)
+	assert.Equal(t, map[string]float64{"fetch_404": 1, "limited": 1, "success": 0, "failure": 0}, counts)
 	assert.Equal(t, OutcomeSuccess, ClassifyRelayOutcome(t.Context(), info, nil))
 	assert.Equal(t, OutcomeFailure, ClassifyRelayOutcome(t.Context(), info, types.NewError(errors.New("relay panic"), types.ErrorCodeBadResponse)))
 }

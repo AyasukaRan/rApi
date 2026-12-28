@@ -33,6 +33,7 @@ it('ranks monitored traffic by volume or failures and leaves unmeasured first-to
           model_name: 'high volume',
           request_count: 100,
           success_count: 99,
+          limited_count: 7,
           avg_latency_ms: 2100,
           avg_ttft_ms: 334,
           avg_tps: 4,
@@ -76,13 +77,19 @@ it('ranks monitored traffic by volume or failures and leaves unmeasured first-to
     'high volume'
   )
   expect(within(rows()[1]).getByText('334ms')).toBeVisible()
+  expect(
+    screen.getByRole('columnheader', { name: 'Rate Limited' })
+  ).toBeVisible()
+  expect(within(rows()[1]).getByText('107')).toBeVisible()
+  expect(within(rows()[1]).getByText('7')).toBeVisible()
+  expect(within(rows()[1]).getByText('1')).toBeVisible()
   await user.click(screen.getByRole('button', { name: 'Failed' }))
   expect(within(rows()[0]).getByRole('rowheader')).toHaveTextContent(
     'most failures'
   )
   expect(within(rows()[0]).getByText('4')).toBeVisible()
   expect(screen.getByRole('columnheader', { name: 'Fetch 404' })).toBeVisible()
-  expect(within(rows()[0]).getAllByText('—')).toHaveLength(2)
+  expect(within(rows()[0]).getAllByText('—')).toHaveLength(3)
   expect(screen.getByRole('columnheader', { name: 'Failed' })).toHaveAttribute(
     'aria-sort',
     'descending'

@@ -3,6 +3,7 @@ package perfmetrics
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/model"
@@ -18,10 +19,29 @@ const (
 	OutcomeFailure  Outcome = "failure"
 	OutcomeIgnored  Outcome = "ignored"
 	OutcomeFetch404 Outcome = "fetch_404"
+	OutcomeLimited  Outcome = "limited"
 )
 
 func (outcome Outcome) countsForHealth() bool {
 	return outcome == OutcomeSuccess || outcome == OutcomeFailure
+}
+
+// IsLocalLimitRejection identifies a normal policy decision, not an unavailable
+// budget service (503) or a provider's quota error. Never match translated text.
+func IsLocalLimitRejection(err *types.NewAPIError) bool {
+	if err == nil || err.GetErrorType() != types.ErrorTypeNewAPIError {
+		return false
+	}
+	switch err.StatusCode {
+	case http.StatusForbidden:
+		return err.GetErrorCode() == "daily_billing_limit" && rootAPIError(err) == err
+	case http.StatusTooManyRequests:
+		switch err.GetErrorCode() {
+		case "user_minute_billing_limit_exceeded", "user_concurrency_limit_exceeded", "model_request_rate_limit_exceeded", types.ErrorCodeInvalidRequest:
+			return rootAPIError(err) == err
+		}
+	}
+	return false
 }
 
 // ClassifyRelayOutcome decides whether one finished relay counts as a health
@@ -69,6 +89,9 @@ func ClassifyRelayOutcome(ctx context.Context, info *relaycommon.RelayInfo, apiE
 	if apiErr != nil {
 		if stream.HasErrors {
 			return OutcomeFailure
+		}
+		if IsLocalLimitRejection(apiErr) {
+			return OutcomeLimited
 		}
 		root := rootAPIError(apiErr)
 		local := root.GetErrorType() == types.ErrorTypeNewAPIError

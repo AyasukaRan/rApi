@@ -126,6 +126,7 @@ export type RequestDiagnostics = {
   avg_latency_ms: number | null
   avg_tps: number | null
   fetch_404_count?: number | null
+  limited_count?: number | null
 }
 
 export type PerformanceMonitoring = {
