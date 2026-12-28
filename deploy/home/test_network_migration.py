@@ -82,36 +82,48 @@ class NetworkMigration(unittest.TestCase):
                     'Gateway': prefix + '1', 'GwPriority': priority, 'Aliases': [alias] if alias else []}
         return network, peers
 
-    def test_us1_telemetry_is_optional_and_pinned_on_both_bridges(self):
-        for node, suffix in (('us1', '11'), ('us1b', '9')):
+    def test_satellite_telemetry_is_pinned_until_its_route_is_retired(self):
+        for node, suffix in (('us1', '11'), ('us1b', '9'), ('us2b', '12')):
             with self.subTest(node=node):
-                self.check_us1_telemetry(node, suffix)
+                self.check_satellite_telemetry(node, suffix)
 
-    def check_us1_telemetry(self, node, suffix):
+    def check_satellite_telemetry(self, node, suffix):
         network, peers = self.fixture()
         name = f'new-api-{node}-metrics-native'
-        network['Containers']['us1-id'] = {'Name': name}
-        peers[name] = {'Id': 'us1-id', 'State': {'Running': True, 'StartedAt': 'unchanged'},
+        network['Containers']['visitor-id'] = {'Name': name}
+        peers[name] = {'Id': 'visitor-id', 'State': {'Running': True, 'StartedAt': 'unchanged'},
                        'NetworkSettings': {'Networks': {}}}
         links = peers[name]['NetworkSettings']['Networks']
         for net, prefix, priority in ((release.NETWORK, '172.17.7.', 0),
                                       (release.APPLICATION_NETWORK, '172.17.8.', -1)):
             links[net] = {'NetworkID': net, 'EndpointID': name + net, 'IPAddress': prefix + suffix,
                           'Gateway': prefix + '1', 'GwPriority': priority, 'Aliases': [f'new-api-ran-{node}-metrics']}
-        with patch.object(release, 'command', return_value=json.dumps([network])), \
+        with patch.object(release, 'command', side_effect=lambda *args: json.dumps([network])), \
                 patch.object(release, 'inspect', side_effect=lambda name: peers[name]):
             binding = release.migration_network_binding(release.APPLICATION_NETWORK, 2)
-            self.assertEqual(binding['peers'][name]['id'], 'us1-id')
-            links[release.APPLICATION_NETWORK]['Aliases'] = ['new-api-ran-us2b-metrics']
+            self.assertEqual(binding['peers'][name]['id'], 'visitor-id')
+            routes = {'DASHBOARD_METRIC_NODES': json.dumps([{'url': f'https://new-api-ran-{node}-metrics:443'}])}
+            release.validate_metric_routes(binding, routes)
+            links[release.APPLICATION_NETWORK]['Aliases'] = ['new-api-ran-other-metrics']
             with self.assertRaisesRegex(RuntimeError, 'migration_dependency_endpoint_changed'):
                 release.migration_network_binding(release.APPLICATION_NETWORK, 2)
+            del network['Containers']['visitor-id'], peers[name]
+            retired = release.migration_network_binding(release.APPLICATION_NETWORK, 2)
+            self.assertNotIn(name, retired['peers'])
+            self.assertNotEqual(binding, retired)
+            with self.assertRaisesRegex(RuntimeError, 'configured_metrics_visitor_missing'):
+                release.validate_metric_routes(retired, routes)
+            release.validate_metric_routes(retired, {
+                'DASHBOARD_BUSINESS_SOURCE': json.dumps({'nodes': [f'ran-{node}']}),
+                'DASHBOARD_METRIC_NODES': json.dumps([{'url': 'https://172.17.8.1:29549'}]),
+            })
 
     def test_exact_dual_attachment_and_resume_identity(self):
         network, peers = self.fixture()
         with patch.object(release, 'command', return_value=json.dumps([network])), \
                 patch.object(release, 'inspect', side_effect=lambda name: peers[name]):
             before = release.migration_network_binding(release.APPLICATION_NETWORK, 2)
-            self.assertEqual(len(before['peers']), 7)
+            self.assertEqual(set(before['peers']), set(peers))
             self.assertEqual(release.migration_network_binding(release.APPLICATION_NETWORK), before)
             peers[release.DB]['NetworkSettings']['Networks'][release.APPLICATION_NETWORK]['EndpointID'] = 'replaced'
             self.assertNotEqual(release.migration_network_binding(release.APPLICATION_NETWORK), before)

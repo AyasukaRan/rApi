@@ -34,6 +34,10 @@ NETWORK_DEPENDENCIES = {
     'new-api-ran-prometheus': (5, 'new-api-ran-prometheus'),
     'new-api-ran-grafana': (6, 'new-api-ran-grafana'),
     'new-api-native-metrics-frp': (7, 'new-api-ran-native-metrics'),
+}
+SATELLITE_METRICS = {
+    'new-api-us1-metrics-native': (11, 'new-api-ran-us1-metrics'),
+    'new-api-us1b-metrics-native': (9, 'new-api-ran-us1b-metrics'),
     'new-api-us2b-metrics-native': (12, 'new-api-ran-us2b-metrics'),
 }
 EDGE_TOOL = Path(__file__).with_name('edge_switch.py')
@@ -76,10 +80,9 @@ def migration_network_binding(target, required_slots=0):
     check(253 - len(network.get('Containers') or {}) >= required_slots, 'application_network_capacity_exhausted')
     dependencies = NETWORK_DEPENDENCIES.copy()
     attached = {item.get('Name') for item in (network.get('Containers') or {}).values()}
-    for node, suffix in (('us1', 11), ('us1b', 9)):
-        name = f'new-api-{node}-metrics-native'
+    for name, binding in SATELLITE_METRICS.items():
         if name in attached:
-            dependencies[name] = (suffix, f'new-api-ran-{node}-metrics')
+            dependencies[name] = binding
     check(all(item.get('Name') in {*dependencies, APP, BRIDGE, MANAGEMENT}
               for item in (network.get('Containers') or {}).values()), 'unexpected_application_network_member')
     peers = {}
@@ -102,6 +105,16 @@ def migration_network_binding(target, required_slots=0):
     if management:
         peers[MANAGEMENT] = management_network_binding(network['Id'], management[0][0])
     return {'id': network['Id'], 'peers': peers}
+
+
+def validate_metric_routes(binding, environment):
+    # A retired node can still own historical data. Only live dashboard URLs
+    # require a visitor. An attached visitor remains pinned during each rollout.
+    if binding is None or not environment.get('DASHBOARD_METRIC_NODES'):
+        return
+    hosts = {urllib.parse.urlsplit(peer['url']).hostname for peer in json.loads(environment['DASHBOARD_METRIC_NODES'])}
+    for name, (_, alias) in SATELLITE_METRICS.items():
+        check(alias not in hosts or name in binding['peers'], 'configured_metrics_visitor_missing')
 
 
 def management_network_binding(network_id, container_id):
@@ -713,6 +726,7 @@ def preflight(release_path, backup_path, target_network=None):
           and compose['networks'][logical] == {'name': current_network, 'external': True}, 'unexpected_compose_network_or_env')
     network_binding = migration_network_binding(target_network, 2 if current_network != target_network else 1)
     env = environment(app['Config']['Env'])
+    validate_metric_routes(network_binding, env)
     check(env.get('NODE_TYPE', 'master') != 'slave' and env.get('NODE_NAME'), 'unexpected_master_role')
     check(not env.get('LOG_SQL_DSN') or env.get('LOG_SQL_DSN') == env.get('SQL_DSN'), 'separate_log_database_needs_guard')
     check(not env.get('UMAMI_WEBSITE_ID') and not env.get('GOOGLE_ANALYTICS_ID'), 'analytics_rendering_needs_review')
@@ -1148,6 +1162,7 @@ def initialize(args):
     observability_values, observability_binding = observability_environment(
         getattr(args, 'observability_env', None), allow_grafana=True)
     release, original, app, state = preflight(args.release, args.backup, getattr(args, 'application_network', None))
+    validate_metric_routes(state.get('network_binding'), environment(app['Config']['Env']) | observability_values)
     if state.get('target_network', NETWORK) == APPLICATION_NETWORK:
         check(args.trusted_https_proxy in (None, '172.17.8.14/32'), 'untrusted_https_proxy')
     state['canary_receipt'] = None
