@@ -37,7 +37,7 @@ func IsLocalLimitRejection(err *types.NewAPIError) bool {
 		return err.GetErrorCode() == "daily_billing_limit" && rootAPIError(err) == err
 	case http.StatusTooManyRequests:
 		switch err.GetErrorCode() {
-		case "user_minute_billing_limit_exceeded", "user_concurrency_limit_exceeded", "model_request_rate_limit_exceeded", types.ErrorCodeInvalidRequest:
+		case "user_billing_queue_busy", "user_minute_billing_limit_exceeded", "user_concurrency_limit_exceeded", "model_request_rate_limit_exceeded", types.ErrorCodeInvalidRequest:
 			return rootAPIError(err) == err
 		}
 	}

@@ -3620,6 +3620,7 @@
     "Gap (pp)": "Chênh lệch (điểm %)",
     "Gap is confirmed official cost share for the selected period minus the current target, in percentage points.": "Chênh lệch là tỷ lệ chi phí đã xác nhận theo giá chính thức trong kỳ đã chọn trừ tỷ lệ mục tiêu hiện tại, tính bằng điểm phần trăm.",
     "Gateway activity": "Hoạt động của cổng",
+    "Gateway billing timed out": "Hết thời gian xử lý tính phí tại cổng",
     "Gateway monitoring period": "Kỳ theo dõi cổng",
     "Gateway usage at official prices": "Mức dùng của cổng theo giá chính thức",
     "Gateways": "Cổng kết nối",

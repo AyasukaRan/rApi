@@ -24,6 +24,43 @@ import { summarizeRequestFailure } from '../request-failure-summary'
 import { getLogTypeConfig } from '../utils'
 
 describe('request failure summaries', () => {
+  test('a local ledger update deadline is distinct from a provider timeout', () => {
+    const message = 'status_code=500, context deadline exceeded'
+    const local = {
+      status_code: 500,
+      error_code: 'update_data_error',
+      error_type: 'new_api_error',
+    }
+    expect(summarizeRequestFailure(message, local)).toEqual({
+      statusCode: 500,
+      label: 'Gateway billing timed out',
+    })
+    expect(
+      summarizeRequestFailure(message, {
+        ...local,
+        error_summary: {
+          label: 'Upstream timed out',
+          status_code: 500,
+          matched: true,
+        },
+      }).label
+    ).toBe('Gateway billing timed out')
+    expect(
+      summarizeRequestFailure(message, {
+        ...local,
+        error_summary: {
+          label: 'Custom timeout',
+          status_code: 500,
+          matched: true,
+        },
+      }).label
+    ).toBe('Custom timeout')
+    expect(
+      summarizeRequestFailure(message, { ...local, error_type: 'openai_error' })
+        .label
+    ).toBe('Upstream timed out')
+  })
+
   test.each<[LogOtherData, string]>([
     [{ status_code: 499 }, 'Request canceled'],
     [{ error_code: 'client_canceled' }, 'Request canceled'],

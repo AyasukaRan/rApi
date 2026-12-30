@@ -18,6 +18,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGatewayBillingTimeoutRecognition(t *testing.T) {
+	original := operation_setting.ErrorRecognitionRulesJSONString()
+	t.Cleanup(func() { require.NoError(t, operation_setting.LoadErrorRecognitionRulesJSON(original)) })
+	require.NoError(t, operation_setting.LoadErrorRecognitionRulesJSON(`[{"name":"timeout","label":"Upstream timed out","enabled":true,"match":"regex","pattern":"deadline exceeded"}]`))
+	const msg = "status_code=500, context deadline exceeded"
+	local := operation_setting.ClassifyRequestError(msg, `{"error_type":"new_api_error","error_code":"update_data_error","status_code":500}`)
+	assert.Equal(t, "Gateway billing timed out", local.Label)
+	assert.Equal(t, 500, local.StatusCode)
+	assert.Equal(t, operation_setting.ErrorCategoryService, local.Category)
+	upstream := operation_setting.ClassifyRequestError(msg, `{"error_type":"openai_error","error_code":"update_data_error","status_code":500}`)
+	assert.Equal(t, "Upstream timed out", upstream.Label)
+}
+
 func TestErrorRecognitionRules(t *testing.T) {
 	previous := operation_setting.ErrorRecognitionRulesJSONString()
 	t.Cleanup(func() { require.NoError(t, operation_setting.LoadErrorRecognitionRulesJSON(previous)) })

@@ -256,6 +256,19 @@ func TestMinutePacingSharesAcrossReceivers(t *testing.T) {
 	assert.InDelta(t, 1, s.allocation.Load().share(now, id, 3)+missing.share(now, id, 3)+idle.share(now, id, 3), 1e-9)
 }
 
+func TestAccountBusyAdmissionResponse(t *testing.T) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	err := dailyQuotaAdmissionError(c, model.ErrAccountAdmissionBusy)
+	require.NotNil(t, err)
+	assert.Equal(t, http.StatusTooManyRequests, err.StatusCode)
+	assert.Equal(t, "user_billing_queue_busy", string(err.GetErrorCode()))
+	assert.Equal(t, "1", w.Header().Get("Retry-After"))
+	assert.Equal(t, http.StatusForbidden, dailyQuotaAdmissionError(c, model.ErrDailyQuotaExceeded).StatusCode)
+	assert.Equal(t, http.StatusServiceUnavailable, dailyQuotaAdmissionError(c, model.ErrDailyQuotaUnavailable).StatusCode)
+}
+
 func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 	for _, kind := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
 		t.Run(string(kind), func(t *testing.T) {
@@ -1199,6 +1212,39 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				unavailable, err := model.GetUsersDailyQuotaUsage(cancelled, page, now)
 				require.Error(t, err)
 				assert.Empty(t, unavailable, "an unavailable ledger must not become zero usage")
+			})
+			t.Run("an exhausted account retries without ledger writes and other users still settle", func(t *testing.T) {
+				t.Setenv("SATELLITE_ROLE", "satellite")
+				t.Setenv("SATELLITE_NODE_ID", "daily-us2")
+				owner := model.User{Username: "limited-account", AffCode: "limited-account", DailyQuotaLimit: 100}
+				other := model.User{Username: "independent-account", AffCode: "independent-account"}
+				require.NoError(t, db.Create(&owner).Error)
+				require.NoError(t, db.Create(&other).Error)
+				require.NoError(t, model.MarkDailyQuotaProjectionReady(ctx))
+				op := model.DailyQuotaOperation{UserID: owner.Id, RequestID: "full", StartedAt: now, Revision: 1, Action: "reserve", Amount: 80}
+				require.NoError(t, model.AdmitDailyQuota(ctx, op, true))
+				require.NoError(t, db.Model(&model.UserDailyQuota{}).Where("user_id = ? AND day = ?", owner.Id, day).Update("external_used", 20).Error)
+				var writes atomic.Int32
+				const hook = "count-over-limit-ledger-writes"
+				require.NoError(t, db.Callback().Create().Before("gorm:create").Register(hook, func(tx *gorm.DB) { writes.Add(1) }))
+				t.Cleanup(func() { require.NoError(t, db.Callback().Create().Remove(hook)) })
+				retry := op
+				retry.RequestID, retry.Amount = "denied", 1
+				require.ErrorIs(t, model.AdmitDailyQuota(ctx, retry, true), model.ErrDailyQuotaExceeded)
+				assert.Zero(t, writes.Load(), "a fresh denied request must not insert rows even temporarily")
+				require.NoError(t, model.AdmitDailyQuota(ctx, op, true), "an already reserved request stays idempotent")
+				retry.UserID, retry.RequestID = other.Id, "other"
+				require.NoError(t, model.AdmitDailyQuota(ctx, retry, true))
+				_, err := model.StageDailyQuotaOperation(ctx, retry.RequestID, other.Id, now, "settle", 7)
+				require.NoError(t, err)
+				usage, err := model.GetUserDailyQuotaUsage(ctx, other.Id, now)
+				require.NoError(t, err)
+				assert.EqualValues(t, 7, usage.Used)
+				assert.Zero(t, usage.Reserved)
+				_, err = model.StageDailyQuotaOperation(ctx, op.RequestID, owner.Id, now, "release", 0)
+				require.NoError(t, err)
+				retry.UserID, retry.RequestID = owner.Id, "recovered"
+				require.NoError(t, model.AdmitDailyQuota(ctx, retry, true), "no denial is cached after a release")
 			})
 			require.NoError(t, db.Migrator().DropTable(tables...))
 		})

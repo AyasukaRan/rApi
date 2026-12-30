@@ -59,13 +59,20 @@ export function summarizeRequestFailure(
   metadata?: LogOtherData | null
 ): RequestFailureSummary {
   const saved = metadata?.error_summary
+  const billingTimeout =
+    metadata?.error_type === 'new_api_error' &&
+    metadata.error_code === 'update_data_error' &&
+    (metadata.status_code ?? saved?.status_code) === 500
   if (
     saved &&
     typeof saved.label === 'string' &&
     typeof saved.matched === 'boolean'
   ) {
     return {
-      label: saved.label || 'Request failed',
+      label:
+        billingTimeout && saved.label === 'Upstream timed out'
+          ? 'Gateway billing timed out'
+          : saved.label || 'Request failed',
       statusCode: saved.status_code,
       contextLimit: saved.context_limit,
       requestedTokens: saved.requested_tokens,
@@ -206,7 +213,9 @@ export function summarizeRequestFailure(
     [408, 504, 524].includes(result.statusCode ?? 0) ||
     metadata?.stream_status?.end_reason === 'timeout'
   ) {
-    result.label = 'Upstream timed out'
+    result.label = billingTimeout
+      ? 'Gateway billing timed out'
+      : 'Upstream timed out'
   } else if (
     /rate[_ ]limit|too many requests|请求.{0,8}频繁|限流/i.test(text) ||
     result.statusCode === 429

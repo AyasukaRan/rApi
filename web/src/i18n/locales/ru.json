@@ -3620,6 +3620,7 @@
     "Gap (pp)": "Разница (п. п.)",
     "Gap is confirmed official cost share for the selected period minus the current target, in percentage points.": "Разница в процентных пунктах равна доле подтверждённых расходов по официальной цене за выбранный период за вычетом текущей целевой доли.",
     "Gateway activity": "Работа шлюза",
+    "Gateway billing timed out": "Тайм-аут расчёта на шлюзе",
     "Gateway monitoring period": "Период мониторинга шлюза",
     "Gateway usage at official prices": "Расход шлюза по официальным тарифам",
     "Gateways": "Шлюзы",

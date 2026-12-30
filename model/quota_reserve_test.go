@@ -952,9 +952,20 @@ func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.
 func TestSatelliteAccountLedgerAdmission(t *testing.T) {
 	t.Setenv("SATELLITE_ROLE", "satellite")
 	synctest.Test(t, func(t *testing.T) {
-		a, err := enterSatelliteAccount(t.Context(), 7)
+		front, err := enterLedgerAccount(t.Context(), 7, true)
 		require.NoError(t, err)
-		b, err := enterSatelliteAccount(t.Context(), 7)
+		shortAdmission, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer stop()
+		waiting, err := enterLedgerAccount(shortAdmission, 7, true)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Nil(t, waiting)
+		terminal, err := enterLedgerAccount(t.Context(), 7, false)
+		require.NoError(t, err, "new requests must leave room for an existing charge")
+		terminal()
+		front()
+		a, err := enterLedgerAccount(t.Context(), 7, false)
+		require.NoError(t, err)
+		b, err := enterLedgerAccount(t.Context(), 7, false)
 		require.NoError(t, err)
 		defer b()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -974,32 +985,29 @@ func TestSatelliteAccountLedgerAdmission(t *testing.T) {
 		}()
 		synctest.Wait()
 		require.Empty(t, waiters, "all three operations wait outside the SQL pool")
-		other, err := enterSatelliteAccount(t.Context(), 8)
+		other, err := enterLedgerAccount(t.Context(), 8, false)
 		require.NoError(t, err)
 		other()
-		// An active user can hold the row for well over a second during
-		// a burst. Advance only the virtual clock. A short independent
-		// deadline must still leave time for the database transaction.
+		// Timing out cannot grant an extra SQL connection. Keep other
+		// accounts independent even beyond the old 2.3 second fallback.
 		short, release := context.WithTimeout(t.Context(), 200*time.Millisecond)
 		defer release()
-		fast, err := enterSatelliteAccount(short, 7)
-		require.NoError(t, err)
-		fast()
-		assert.NoError(t, short.Err())
-		time.Sleep(1200 * time.Millisecond)
+		fast, err := enterLedgerAccount(short, 7, false)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Nil(t, fast)
+		admission := DailyQuotaOperation{UserID: 7, RequestID: "waiting-new", StartedAt: time.Now().Unix(), Action: "reserve", Revision: 1, Amount: 1}
+		require.ErrorIs(t, AdmitDailyQuota(t.Context(), admission, true), ErrAccountAdmissionBusy)
 		synctest.Wait()
 		require.Empty(t, waiters)
+		other, err = enterLedgerAccount(t.Context(), 8, false)
+		require.NoError(t, err)
+		other()
 		cancel()
 		for range 3 {
 			require.ErrorIs(t, <-waiters, context.Canceled)
 		}
-		// The two holders could be delayed by a different deployment.
-		// Virtual time advances without sleeping or hitting the real DB.
-		fallback, err := enterSatelliteAccount(t.Context(), 7)
-		require.NoError(t, err)
-		fallback()
 		a()
-		next, err := enterSatelliteAccount(t.Context(), 7)
+		next, err := enterLedgerAccount(t.Context(), 7, false)
 		require.NoError(t, err)
 		next()
 	})

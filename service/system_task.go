@@ -154,6 +154,7 @@ func RunSystemTaskRunner(ctx context.Context) error {
 	var lastScheduler, lastStaleLockCleanup time.Time
 	var requestSettlementCursor model.RequestSettlementCursor
 	var requestIntentCursor model.RequestIntentCursor
+runner:
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -176,6 +177,20 @@ func RunSystemTaskRunner(ctx context.Context) error {
 		requestSettlementCursor = recoverRequestSettlements(ctx, requestSettlementCursor)
 		runSystemTaskClaimPass(ctx, runnerID, &running)
 		finishAppliedSyncTasks()
+		// Catch up one page at a time without polling other tasks more often.
+		// Stop at the fixed watermark. Failed rows retry on the next regular pass.
+		for requestSettlementCursor.After != "" && requestSettlementCursor.After < requestSettlementCursor.Through {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+				continue runner
+			case <-systemTaskWakeup:
+				continue runner
+			case <-time.After(time.Second):
+				requestSettlementCursor = recoverRequestSettlements(ctx, requestSettlementCursor)
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -582,7 +597,7 @@ func recoverRequestSettlements(ctx context.Context, cursor model.RequestSettleme
 			return cursor
 		}
 		cursor.After = row.RequestID
-		if _, err := model.ApplyRequestSettlement(ctx, row.RequestID); err != nil {
+		if _, err := model.ApplyUserRequestSettlement(ctx, row.RequestID, row.UserID); err != nil {
 			logger.LogWarn(ctx, "request financial settlement remains pending: "+row.RequestID)
 			continue
 		}

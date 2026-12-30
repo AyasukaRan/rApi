@@ -345,6 +345,11 @@ func ClassifyRequestError(content, otherJSON string) ErrorSummary {
 	}
 	text, status := RequestErrorText(content, otherJSON)
 	result := snapshot.classify(text, status, "stream_end_reason="+gjson.Get(otherJSON, "stream_status.end_reason").String(), requestErrorCodeHint(otherJSON), "stream_response_status="+gjson.Get(otherJSON, "stream_status.response_status").String())
+	if result.Label == "Upstream timed out" && status == http.StatusInternalServerError &&
+		gjson.Get(otherJSON, "error_type").String() == string(types.ErrorTypeNewAPIError) &&
+		gjson.Get(otherJSON, "error_code").String() == string(types.ErrorCodeUpdateDataError) {
+		result.Label = "Gateway billing timed out"
+	}
 	if category := RequestErrorCategory(status, gjson.Get(otherJSON, "error_code").String(), gjson.Get(otherJSON, "error_type").String(), text); category != "" {
 		result.Category = category
 	}

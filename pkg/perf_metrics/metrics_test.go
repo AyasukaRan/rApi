@@ -2856,6 +2856,8 @@ func TestClassifyRelayOutcome(t *testing.T) {
 		{"upstream context limit returned as 500", context.Background(), types.InitOpenAIError("context_length_exceeded", 500), OutcomeIgnored},
 		{"local rate limit", context.Background(), types.NewErrorWithStatusCode(errors.New("limited"), types.ErrorCodeInvalidRequest, 429), OutcomeLimited},
 		{"local spend pacing", context.Background(), types.NewErrorWithStatusCode(errors.New("limited"), "user_minute_billing_limit_exceeded", 429), OutcomeLimited},
+		{"account-specific admission queue", context.Background(), types.NewErrorWithStatusCode(errors.New("busy"), "user_billing_queue_busy", 429), OutcomeLimited},
+		{"provider queue rejection", context.Background(), types.InitOpenAIError("user_billing_queue_busy", 429), OutcomeFailure},
 		{"local daily limit", context.Background(), types.NewErrorWithStatusCode(errors.New("limited"), "daily_billing_limit", 403), OutcomeLimited},
 		{"daily service unavailable", context.Background(), types.NewErrorWithStatusCode(errors.New("unavailable"), "daily_billing_limit", 503), OutcomeFailure},
 		{"upstream daily quota lookalike", context.Background(), types.InitOpenAIError("daily_billing_limit", 403), OutcomeFailure},

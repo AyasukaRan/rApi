@@ -271,18 +271,17 @@ func reserveDailyQuota(info *relaycommon.RelayInfo, amount int, enforce bool) er
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	limit, err := model.GetDailyQuotaLimit(ctx, info.UserId)
-	if err != nil {
-		return model.ErrDailyQuotaUnavailable
-	}
 	action := "observe"
-	if enforce && limit > 0 {
+	if enforce {
 		action = "reserve"
 	}
 	amount = max(amount, info.DailyReservedQuota)
-	_, err = model.StageDailyQuotaOperation(ctx, info.RequestId, info.UserId, info.StartTime.Unix(), action, int64(amount), info.TaskRelayInfo != nil)
+	err := model.AdmitDailyQuota(ctx, model.DailyQuotaOperation{
+		RequestID: info.RequestId, UserID: info.UserId, StartedAt: info.StartTime.Unix(),
+		Action: action, Amount: int64(amount), Revision: 1, Retain: info.TaskRelayInfo != nil,
+	}, !info.DailyQuotaTracked && info.Billing == nil)
 	if err != nil {
-		if errors.Is(err, model.ErrDailyQuotaExceeded) {
+		if errors.Is(err, model.ErrDailyQuotaExceeded) || errors.Is(err, model.ErrAccountAdmissionBusy) {
 			return err
 		}
 		return model.ErrDailyQuotaUnavailable
@@ -365,10 +364,16 @@ func recordTaskDailyQuota(task *model.Task, actual, previous int) (bool, *model.
 }
 
 func IsDailyQuotaAdmissionError(err error) bool {
-	return errors.Is(err, model.ErrDailyQuotaExceeded) || errors.Is(err, model.ErrDailyQuotaInitializing) || errors.Is(err, model.ErrDailyQuotaUnavailable)
+	return errors.Is(err, model.ErrDailyQuotaExceeded) || errors.Is(err, model.ErrDailyQuotaInitializing) || errors.Is(err, model.ErrDailyQuotaUnavailable) || errors.Is(err, model.ErrAccountAdmissionBusy)
 }
 
 func dailyQuotaAdmissionError(c *gin.Context, err error) *types.NewAPIError {
+	if errors.Is(err, model.ErrAccountAdmissionBusy) {
+		if c != nil && c.Writer != nil {
+			c.Header("Retry-After", "1")
+		}
+		return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgUserBillingBusy)), types.ErrorCode("user_billing_queue_busy"), http.StatusTooManyRequests, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+	}
 	key := i18n.MsgQuotaDailyUnavailable
 	status := http.StatusServiceUnavailable
 	if errors.Is(err, model.ErrDailyQuotaExceeded) {

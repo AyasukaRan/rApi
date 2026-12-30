@@ -3620,6 +3620,7 @@
     "Gap (pp)": "Écart (pts)",
     "Gap is confirmed official cost share for the selected period minus the current target, in percentage points.": "L’écart en points de pourcentage correspond à la part confirmée au tarif officiel sur la période sélectionnée moins la cible actuelle.",
     "Gateway activity": "Activité de la passerelle",
+    "Gateway billing timed out": "Délai de facturation de la passerelle dépassé",
     "Gateway monitoring period": "Période de suivi de la passerelle",
     "Gateway usage at official prices": "Passerelle aux tarifs officiels",
     "Gateways": "Passerelles",

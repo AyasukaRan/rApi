@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/shopspring/decimal"
@@ -121,58 +120,57 @@ var ErrRequestTokenInsufficient = errors.New("request token quota insufficient")
 
 var requestSettlementStoreReady atomic.Bool
 
-// Satellite requests for the same account already serialize at the user's
+// Requests for the same account already serialize at the user's
 // SQL row. Let one transaction and one successor acquire connections while
-// the other requests wait in FIFO order outside the pool. Keep at least half
-// of the remaining deadline for SQL when a different writer holds the row.
+// the other requests wait in FIFO order outside the pool. A deadline must
+// never turn a queued transaction into an unrestricted connection waiter.
 // These slots are never held during model inference or cache projection.
-type satelliteAccount struct {
-	slots *semaphore.Weighted
-	refs  int
+type ledgerAccount struct {
+	admission *semaphore.Weighted
+	slots     *semaphore.Weighted
+	refs      int
 }
 
-var satelliteAccounts = make(map[int]*satelliteAccount)
-var satelliteAccountsMu sync.Mutex
+var ledgerAccounts = make(map[int]*ledgerAccount)
+var ledgerAccountsMu sync.Mutex
 
-func enterSatelliteAccount(ctx context.Context, userID int) (func(), error) {
-	satelliteAccountsMu.Lock()
-	account := satelliteAccounts[userID]
+func enterLedgerAccount(ctx context.Context, userID int, initial bool) (func(), error) {
+	ledgerAccountsMu.Lock()
+	account := ledgerAccounts[userID]
 	if account == nil {
-		account = &satelliteAccount{slots: semaphore.NewWeighted(2)}
-		satelliteAccounts[userID] = account
+		account = &ledgerAccount{admission: semaphore.NewWeighted(1), slots: semaphore.NewWeighted(2)}
+		ledgerAccounts[userID] = account
 	}
 	account.refs++
-	satelliteAccountsMu.Unlock()
+	ledgerAccountsMu.Unlock()
 	release := func() {
-		satelliteAccountsMu.Lock()
+		ledgerAccountsMu.Lock()
 		account.refs--
 		if account.refs == 0 {
-			delete(satelliteAccounts, userID)
+			delete(ledgerAccounts, userID)
 		}
-		satelliteAccountsMu.Unlock()
+		ledgerAccountsMu.Unlock()
 	}
-	if !account.slots.TryAcquire(1) {
-		// Row-lock stalls can exceed a second. Keep that burst outside the
-		// shared SQL pool and wake each waiter as soon as a slot frees up.
-		budget := 2300 * time.Millisecond
-		if deadline, ok := ctx.Deadline(); ok {
-			budget = min(budget, time.Until(deadline)/2)
-		}
-		wait, cancel := context.WithTimeout(ctx, budget)
-		err := account.slots.Acquire(wait, 1)
-		cancel()
-		if err != nil {
+	// Only one new admission can join the ledger queue at once. A flood
+	// of fresh requests cannot get ahead of the account's terminal work.
+	if initial {
+		if err := account.admission.Acquire(ctx, 1); err != nil {
 			release()
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			// Only the local scheduling hint expired. Fall back to the
-			// original transaction with all balance and ownership checks.
-			return func() {}, nil
+			return nil, err
 		}
+	}
+	if err := account.slots.Acquire(ctx, 1); err != nil {
+		if initial {
+			account.admission.Release(1)
+		}
+		release()
+		return nil, err
 	}
 	return func() {
 		account.slots.Release(1)
+		if initial {
+			account.admission.Release(1)
+		}
 		release()
 	}, nil
 }
@@ -180,8 +178,8 @@ func enterSatelliteAccount(ctx context.Context, userID int) (func(), error) {
 // Admission is process-local. The original database locks, transaction,
 // quota checks and receipt identities remain authoritative across processes.
 func accountLedgerTransaction(ctx context.Context, userID int, fn func(*gorm.DB) error) error {
-	if userID > 0 && common.IsSatellite() {
-		leave, err := enterSatelliteAccount(ctx, userID)
+	if userID > 0 {
+		leave, err := enterLedgerAccount(ctx, userID, false)
 		if err != nil {
 			return err
 		}
@@ -751,7 +749,7 @@ func PendingRequestSettlements(ctx context.Context, cursor RequestSettlementCurs
 		cursor.Through = latest.RequestID
 	}
 	var rows []RequestSettlement
-	query := DB.WithContext(ctx).Select("request_id", "state").Where("state = ? OR (state = ? AND log_delivered = ?)", "pending", "settled", false).Where("request_id <= ?", cursor.Through)
+	query := DB.WithContext(ctx).Select("request_id", "state", "user_id").Where("state = ? OR (state = ? AND log_delivered = ?)", "pending", "settled", false).Where("request_id <= ?", cursor.Through)
 	if cursor.After != "" {
 		query = query.Where("request_id > ?", cursor.After)
 	}

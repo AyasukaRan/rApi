@@ -101,6 +101,7 @@ export const STATIC_I18N_KEYS = [
   'Model unavailable',
   'Client disconnected',
   'Upstream timed out',
+  'Gateway billing timed out',
   'Rate limited',
   'Upstream connection failed',
   'Stream interrupted',

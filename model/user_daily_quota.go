@@ -18,6 +18,7 @@ var ErrDailyQuotaExceeded = errors.New("Daily billing limit exceeded")
 var ErrDailyQuotaUserDeleted = errors.New("Daily billing user no longer exists")
 var ErrDailyQuotaUnavailable = errors.New("Daily billing limit is unavailable")
 var ErrDailyQuotaInitializing = errors.New("Daily usage is initializing; try again shortly")
+var ErrAccountAdmissionBusy = errors.New("account ledger admission queue is busy")
 
 // A primary stores the global ledger. A satellite stores its local ledger plus
 // the last confirmed contribution from other nodes; wallets remain independent.
@@ -172,10 +173,58 @@ func DailyQuotaNodeID() string {
 	return "primary"
 }
 
-func GetDailyQuotaLimit(ctx context.Context, userID int) (int64, error) {
+// Only a fresh request can be rejected without taking the user row lock.
+// One committed snapshot must cover the live limit, local + peer totals,
+// projection readiness and absence of an existing reservation. This read
+// never grants credit. Races on admission are resolved in the locked path.
+func dailyQuotaWouldReject(db *gorm.DB, op DailyQuotaOperation) bool {
+	day, node := DailyQuotaDay(op.StartedAt), DailyQuotaNodeID()
+	ready := db.Model(&DailyQuotaHistoryState{}).Select("1").Where("node_id = ? AND projection_ready = ?", node, true)
+	existing := db.Model(&DailyQuotaOutbox{}).Select("1").Where("request_id = ?", op.RequestID)
+	recorded := db.Model(&DailyQuotaRequest{}).Select("1").Where("node_id = ? AND request_id = ?", node, op.RequestID)
+	budget := db.Model(&UserDailyQuota{}).Select("1").Where("user_id = ? AND day = ?", op.UserID, day).
+		Where("used + external_used >= daily_quota_limit OR used + external_used + reserved + external_reserved + ? > daily_quota_limit", op.Amount)
 	var user User
-	err := DB.WithContext(ctx).Select("id", "daily_quota_limit").First(&user, userID).Error
-	return int64(user.DailyQuotaLimit), err
+	result := db.Select("id").Where("id = ? AND daily_quota_limit > 0", op.UserID).
+		Where("EXISTS (?) AND EXISTS (?) AND NOT EXISTS (?) AND NOT EXISTS (?)", ready, budget, existing, recorded).
+		Limit(1).Find(&user)
+	return result.Error == nil && result.RowsAffected == 1
+}
+
+// AdmitDailyQuota bounds only NEW work. A retry, final charge or refund
+// retains its full transaction deadline and cannot be rejected as a new call.
+func AdmitDailyQuota(ctx context.Context, op DailyQuotaOperation, initial bool) error {
+	if op.Action != "reserve" && op.Action != "observe" {
+		return ErrDailyQuotaUnavailable
+	}
+	if err := ValidateDailyQuotaOperation(op); err != nil {
+		return err
+	}
+	wait := ctx
+	if initial {
+		var cancel context.CancelFunc
+		wait, cancel = context.WithTimeoutCause(ctx, 2300*time.Millisecond, ErrAccountAdmissionBusy)
+		defer cancel()
+	}
+	leave, err := enterLedgerAccount(wait, op.UserID, initial)
+	if err != nil {
+		return context.Cause(wait)
+	}
+	defer leave()
+	if initial && op.Action == "reserve" && dailyQuotaWouldReject(DB.WithContext(ctx), op) {
+		return ErrDailyQuotaExceeded
+	}
+	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var user User
+		if err := lockForUpdate(tx).Select("id", "daily_quota_limit", "daily_quota_revision").First(&user, op.UserID).Error; err != nil {
+			return err
+		}
+		if user.DailyQuotaLimit <= 0 {
+			op.Action = "observe"
+		}
+		_, err := stageDailyQuotaForLockedUser(tx, op, &user)
+		return err
+	})
 }
 
 func dailyQuotaReady(tx *gorm.DB, day, version int64) error {
@@ -462,9 +511,13 @@ func stageDailyQuotaWithAccount(tx *gorm.DB, op DailyQuotaOperation, locked *Sat
 	} else if err := lockForUpdate(tx.Unscoped()).Select("id", "daily_quota_limit", "daily_quota_revision").First(&user, op.UserID).Error; err != nil {
 		return op, err
 	}
+	return stageDailyQuotaForLockedUser(tx, op, &user)
+}
+
+func stageDailyQuotaForLockedUser(tx *gorm.DB, op DailyQuotaOperation, user *User) (DailyQuotaOperation, error) {
 	previous := DailyQuotaOutbox{RequestID: op.RequestID, UserID: op.UserID, StartedAt: op.StartedAt}
 	var initial *DailyQuotaOutbox
-	if op.initialObservation(&user) {
+	if op.initialObservation(user) {
 		initial = &DailyQuotaOutbox{RequestID: op.RequestID, UserID: op.UserID, StartedAt: op.StartedAt, Revision: 1,
 			Action: op.Action, Amount: op.Amount, Pending: true, LocalRevision: 1}
 	}
@@ -485,7 +538,7 @@ func stageDailyQuotaWithAccount(tx *gorm.DB, op DailyQuotaOperation, locked *Sat
 			op.Revision = previous.Revision + 1
 		}
 	}
-	if err := applyDailyQuotaForLockedUser(tx, DailyQuotaNodeID(), op, &user, false, true); err != nil {
+	if err := applyDailyQuotaForLockedUser(tx, DailyQuotaNodeID(), op, user, false, true); err != nil {
 		return op, err
 	}
 	if insertedObservation {

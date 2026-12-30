@@ -3620,6 +3620,7 @@
     "Gap (pp)": "偏差（百分点）",
     "Gap is confirmed official cost share for the selected period minus the current target, in percentage points.": "偏差等于所选区间的已确认官方价消耗占比减去当前目标占比，单位为百分点。",
     "Gateway activity": "网关运行概况",
+    "Gateway billing timed out": "网关计费超时",
     "Gateway monitoring period": "网关监测时段",
     "Gateway usage at official prices": "本站官方价用量",
     "Gateways": "网关",

@@ -3620,6 +3620,7 @@
     "Gap (pp)": "差（ポイント）",
     "Gap is confirmed official cost share for the selected period minus the current target, in percentage points.": "差は、選択期間の公式料金に基づく確定額の割合から現在の目標比率を引いた値です。単位はパーセントポイントです。",
     "Gateway activity": "ゲートウェイの稼働状況",
+    "Gateway billing timed out": "ゲートウェイの課金処理がタイムアウト",
     "Gateway monitoring period": "ゲートウェイの監視期間",
     "Gateway usage at official prices": "公式料金での当サイト使用額",
     "Gateways": "ゲートウェイ",
