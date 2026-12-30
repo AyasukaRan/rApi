@@ -193,7 +193,7 @@ func dailyQuotaWouldReject(db *gorm.DB, op DailyQuotaOperation) bool {
 
 // AdmitDailyQuota bounds only NEW work. A retry, final charge or refund
 // retains its full transaction deadline and cannot be rejected as a new call.
-func AdmitDailyQuota(ctx context.Context, op DailyQuotaOperation, initial bool) error {
+func AdmitDailyQuota(ctx context.Context, op DailyQuotaOperation, initial bool, priorWait time.Duration) error {
 	if op.Action != "reserve" && op.Action != "observe" {
 		return ErrDailyQuotaUnavailable
 	}
@@ -203,7 +203,9 @@ func AdmitDailyQuota(ctx context.Context, op DailyQuotaOperation, initial bool) 
 	wait := ctx
 	if initial {
 		var cancel context.CancelFunc
-		wait, cancel = context.WithTimeoutCause(ctx, 2300*time.Millisecond, ErrAccountAdmissionBusy)
+		// The two queue positions share a single waiting budget. Never cut
+		// short a transaction once it owns its slot.
+		wait, cancel = context.WithTimeoutCause(ctx, ledgerAdmissionTimeout-max(priorWait, 0), ErrAccountAdmissionBusy)
 		defer cancel()
 	}
 	leave, err := enterLedgerAccount(wait, op.UserID, initial)

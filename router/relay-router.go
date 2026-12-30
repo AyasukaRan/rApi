@@ -115,7 +115,7 @@ func SetRelayRouter(router *gin.Engine) {
 	{
 		//http router
 		httpRouter := relayV1Router.Group("")
-		httpRouter.Use(middleware.PrepareDeepSeekFileReferences(), middleware.Distribute())
+		httpRouter.Use(middleware.WaitForUserLedger, middleware.PrepareDeepSeekFileReferences(), middleware.Distribute())
 
 		// claude related routes
 		// TODO: /messages/count_tokens is disabled. The current controller.CountClaudeTokens

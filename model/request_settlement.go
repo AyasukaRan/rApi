@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/shopspring/decimal"
@@ -130,10 +131,41 @@ type ledgerAccount struct {
 	slots      *semaphore.Weighted
 	refs       int
 	admissions int
+	ready      chan struct{}
 }
 
 var ledgerAccounts = make(map[int]*ledgerAccount)
 var ledgerAccountsMu sync.Mutex
+
+const ledgerAdmissionTimeout = 2300 * time.Millisecond
+
+// WaitForLedgerCapacity moves waiting ahead of large request parsing when
+// this account already has several admissions lined up. Only a completed
+// admission wakes a waiter. Emptying the queue releases everyone, including
+// callers whose predecessor was cancelled. No SQL connection is held here.
+func WaitForLedgerCapacity(ctx context.Context, userID int) (time.Duration, error) {
+	ledgerAccountsMu.Lock()
+	account := ledgerAccounts[userID]
+	if account == nil || account.ready == nil && account.admissions < 4 {
+		ledgerAccountsMu.Unlock()
+		return 0, nil
+	}
+	if account.ready == nil {
+		account.ready = make(chan struct{})
+	}
+	ready := account.ready
+	ledgerAccountsMu.Unlock()
+
+	start := time.Now()
+	wait, cancel := context.WithTimeoutCause(ctx, ledgerAdmissionTimeout, ErrAccountAdmissionBusy)
+	defer cancel()
+	select {
+	case <-ready:
+		return time.Since(start), ctx.Err()
+	case <-wait.Done():
+		return time.Since(start), context.Cause(wait)
+	}
+}
 
 // LedgerAdmissionQueued tells the recovery worker when a user has fresh
 // requests waiting outside the pool. It is never a balance or limit check.
@@ -156,11 +188,22 @@ func enterLedgerAccount(ctx context.Context, userID int, initial bool) (func(), 
 		account.admissions++
 	}
 	ledgerAccountsMu.Unlock()
-	release := func() {
+	release := func(entered bool) {
 		ledgerAccountsMu.Lock()
 		account.refs--
 		if initial {
 			account.admissions--
+			if account.ready != nil {
+				if account.admissions == 0 {
+					close(account.ready)
+					account.ready = nil
+				} else if entered {
+					select {
+					case account.ready <- struct{}{}:
+					default:
+					}
+				}
+			}
 		}
 		if account.refs == 0 {
 			delete(ledgerAccounts, userID)
@@ -171,7 +214,7 @@ func enterLedgerAccount(ctx context.Context, userID int, initial bool) (func(), 
 	// of fresh requests cannot get ahead of the account's terminal work.
 	if initial {
 		if err := account.admission.Acquire(ctx, 1); err != nil {
-			release()
+			release(false)
 			return nil, err
 		}
 	}
@@ -179,7 +222,7 @@ func enterLedgerAccount(ctx context.Context, userID int, initial bool) (func(), 
 		if initial {
 			account.admission.Release(1)
 		}
-		release()
+		release(false)
 		return nil, err
 	}
 	return func() {
@@ -187,7 +230,7 @@ func enterLedgerAccount(ctx context.Context, userID int, initial bool) (func(), 
 		if initial {
 			account.admission.Release(1)
 		}
-		release()
+		release(true)
 	}, nil
 }
 

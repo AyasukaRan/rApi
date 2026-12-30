@@ -1003,7 +1003,7 @@ func TestSatelliteAccountLedgerAdmission(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Nil(t, fast)
 		admission := DailyQuotaOperation{UserID: 7, RequestID: "waiting-new", StartedAt: time.Now().Unix(), Action: "reserve", Revision: 1, Amount: 1}
-		require.ErrorIs(t, AdmitDailyQuota(t.Context(), admission, true), ErrAccountAdmissionBusy)
+		require.ErrorIs(t, AdmitDailyQuota(t.Context(), admission, true, 0), ErrAccountAdmissionBusy)
 		synctest.Wait()
 		require.Empty(t, waiters)
 		other, err = enterLedgerAccount(t.Context(), 8, false)
@@ -1017,6 +1017,62 @@ func TestSatelliteAccountLedgerAdmission(t *testing.T) {
 		next, err := enterLedgerAccount(t.Context(), 7, false)
 		require.NoError(t, err)
 		next()
+	})
+}
+
+func TestLedgerWaitBeforeParsing(t *testing.T) {
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	synctest.Test(t, func(t *testing.T) {
+		front, err := enterLedgerAccount(t.Context(), 7, true)
+		require.NoError(t, err)
+		wait, stop := context.WithCancel(t.Context())
+		defer stop()
+		holding := make(chan func(), 3)
+		for range 3 {
+			go func() {
+				release, _ := enterLedgerAccount(wait, 7, true)
+				holding <- release
+			}()
+		}
+		synctest.Wait()
+		otherWait, err := WaitForLedgerCapacity(t.Context(), 8)
+		require.NoError(t, err)
+		assert.Zero(t, otherWait, "another account must not join this queue")
+		cancelled, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err = WaitForLedgerCapacity(cancelled, 7)
+		require.ErrorIs(t, err, context.Canceled)
+		results := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := WaitForLedgerCapacity(t.Context(), 7)
+				results <- err
+			}()
+		}
+		synctest.Wait()
+		require.Empty(t, results)
+		_, err = enterLedgerAccount(cancelled, 7, true)
+		require.ErrorIs(t, err, context.Canceled)
+		synctest.Wait()
+		require.Empty(t, results, "a cancelled waiter did not create ledger capacity")
+		front()
+		synctest.Wait()
+		require.Len(t, results, 1, "one admission completion only allows one more body to be decoded")
+		require.NoError(t, <-results)
+		require.ErrorIs(t, <-results, ErrAccountAdmissionBusy)
+		// A request that spent its budget before parsing must not wait again.
+		op := DailyQuotaOperation{UserID: 7, RequestID: "early", StartedAt: time.Now().Unix(), Action: "reserve", Revision: 1, Amount: 1}
+		require.ErrorIs(t, AdmitDailyQuota(t.Context(), op, true, ledgerAdmissionTimeout), ErrAccountAdmissionBusy)
+		stop()
+		synctest.Wait()
+		for range 3 {
+			if leave := <-holding; leave != nil {
+				leave()
+			}
+		}
+		elapsed, err := WaitForLedgerCapacity(t.Context(), 7)
+		require.NoError(t, err)
+		assert.Zero(t, elapsed, "stale pressure must not outlive the queue")
 	})
 }
 

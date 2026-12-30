@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net/http"
 	"strconv"
@@ -137,6 +138,42 @@ func (l *userLease) release() {
 
 func userQoSRequest(c *gin.Context) bool {
 	return c.Request.Method == http.MethodPost || c.Request.URL.Path == "/v1/realtime" || c.Request.URL.Path == "/v1/tools/tts"
+}
+
+// WaitForUserLedger runs after token authentication and before decoding chat
+// histories. A saturated account pays its existing queue wait here, without
+// occupying a parser, a channel, or another user's database connections.
+func WaitForUserLedger(c *gin.Context) {
+	if c.Request.Method != http.MethodPost || !common.IsSatellite() {
+		return
+	}
+	switch c.Request.URL.Path {
+	case "/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/responses/compact":
+	default:
+		return
+	}
+	id := c.GetInt("id")
+	if id <= 0 || !model.LedgerAdmissionQueued(id) {
+		return
+	}
+	// Preserve the existing bounded body reader. Large HTTP/1 requests must
+	// be fully received before sending a local rejection on this connection.
+	if _, err := common.GetBodyStorage(c); err != nil {
+		abortWithOpenAiMessage(c, invalidRequestStatus(err), "invalid request body")
+		return
+	}
+	waited, err := model.WaitForLedgerCapacity(c.Request.Context(), id)
+	if err == nil {
+		common.SetContextKey(c, constant.ContextKeyLedgerQueueWait, waited)
+		return
+	}
+	if !errors.Is(err, model.ErrAccountAdmissionBusy) {
+		c.AbortWithStatus(499)
+		return
+	}
+	perfmetrics.RecordAdmissionRejection("user_billing_queue_busy")
+	c.Header("Retry-After", "1")
+	abortWithOpenAiMessage(c, http.StatusTooManyRequests, i18n.T(c, i18n.MsgUserBillingBusy), "user_billing_queue_busy")
 }
 
 func admitUserSpend(c *gin.Context, name string, checkOnly bool) (*service.SpendReservation, bool) {

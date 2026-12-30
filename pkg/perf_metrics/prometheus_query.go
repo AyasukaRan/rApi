@@ -324,7 +324,7 @@ func prometheusDashboardExpression(seconds int64, modelFilter string, totalRows,
 			// Minute, concurrency and model limits run before the relay starts.
 			// They have no reliable model label. Include them once in the global
 			// total only. Keep node overloads (503) out of this series.
-			limited = fmt.Sprintf(`sum(increase(new_api_requests_total{%s,outcome="limited"}[%s]) or increase(new_api_admission_rejections_total{%s,reason=~"user_minute_billing_limit_exceeded|user_concurrency_limit_exceeded|model_request_rate_limit_exceeded"}[%s]))`, selector, window, selector, window)
+			limited = fmt.Sprintf(`sum(increase(new_api_requests_total{%s,outcome="limited"}[%s]) or increase(new_api_admission_rejections_total{%s,reason=~"user_minute_billing_limit_exceeded|user_billing_queue_busy|user_concurrency_limit_exceeded|model_request_rate_limit_exceeded"}[%s]))`, selector, window, selector, window)
 		}
 		fields := []struct{ name, expression string }{
 			{"requests", sum("new_api_requests_total", `,outcome=~"success|failure"`)},

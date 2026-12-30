@@ -10,6 +10,7 @@ const (
 	ContextKeyOriginalModel    ContextKey = "original_model"
 	ContextKeyRequestStartTime ContextKey = "request_start_time"
 	ContextKeyPacedSpend       ContextKey = "paced_spend"
+	ContextKeyLedgerQueueWait  ContextKey = "ledger_queue_wait"
 	ContextKeyPacingModel      ContextKey = "pacing_model"
 
 	/* token related keys */

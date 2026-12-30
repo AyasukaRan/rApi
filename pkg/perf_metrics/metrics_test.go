@@ -2435,6 +2435,7 @@ func TestPrometheusExportUsesLiveEventsAndIsolatedCredentials(t *testing.T) {
 	}
 	operation_setting.USDExchangeRate = oldExchangeRate
 	RecordAdmissionRejection("user_concurrency_limit_exceeded")
+	RecordAdmissionRejection("user_billing_queue_busy")
 	RecordAdmissionRejection("user_minute_billing_limit_exceeded")
 	RecordAdmissionRejection("system_cpu_overloaded")
 	RecordAdmissionRejection("untrusted-label")
@@ -2518,6 +2519,7 @@ func TestPrometheusExportUsesLiveEventsAndIsolatedCredentials(t *testing.T) {
 	response := httptest.NewRecorder()
 	p.handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/internal/metrics", nil))
 	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="user_concurrency_limit_exceeded"} 1`)
+	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="user_billing_queue_busy"} 1`)
 	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="user_minute_billing_limit_exceeded"} 1`)
 	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="system_cpu_overloaded"} 1`)
 	assert.NotContains(t, response.Body.String(), "untrusted-label")

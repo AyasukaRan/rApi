@@ -255,6 +255,7 @@ type RelayInfo struct {
 	FinalPreConsumedQuota   int // 最终预消耗的配额
 	DailyQuotaTracked       bool
 	DailyReservedQuota      int
+	LedgerQueueWait         time.Duration `json:"-"`
 	DailyRealtimeQuota      int64
 	MetricsBilledQuota      int
 	PacedSpend              *atomic.Int64 `json:"-"`
@@ -782,8 +783,10 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 	reasoningEffort := reasoningEffortFromRequest(request)
 	originModelName := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 	pacedSpend, _ := common.GetContextKeyType[*atomic.Int64](c, constant.ContextKeyPacedSpend)
+	ledgerQueueWait, _ := common.GetContextKeyType[time.Duration](c, constant.ContextKeyLedgerQueueWait)
 	info := &RelayInfo{
 		PacedSpend:      pacedSpend,
+		LedgerQueueWait: ledgerQueueWait,
 		Request:         request,
 		ReasoningEffort: reasoningEffort,
 

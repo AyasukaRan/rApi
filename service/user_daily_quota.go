@@ -279,7 +279,7 @@ func reserveDailyQuota(info *relaycommon.RelayInfo, amount int, enforce bool) er
 	err := model.AdmitDailyQuota(ctx, model.DailyQuotaOperation{
 		RequestID: info.RequestId, UserID: info.UserId, StartedAt: info.StartTime.Unix(),
 		Action: action, Amount: int64(amount), Revision: 1, Retain: info.TaskRelayInfo != nil,
-	}, !info.DailyQuotaTracked && info.Billing == nil)
+	}, !info.DailyQuotaTracked && info.Billing == nil, info.LedgerQueueWait)
 	if err != nil {
 		if errors.Is(err, model.ErrDailyQuotaExceeded) || errors.Is(err, model.ErrAccountAdmissionBusy) {
 			return err

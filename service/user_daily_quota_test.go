@@ -1222,7 +1222,7 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				require.NoError(t, db.Create(&other).Error)
 				require.NoError(t, model.MarkDailyQuotaProjectionReady(ctx))
 				op := model.DailyQuotaOperation{UserID: owner.Id, RequestID: "full", StartedAt: now, Revision: 1, Action: "reserve", Amount: 80}
-				require.NoError(t, model.AdmitDailyQuota(ctx, op, true))
+				require.NoError(t, model.AdmitDailyQuota(ctx, op, true, 0))
 				require.NoError(t, db.Model(&model.UserDailyQuota{}).Where("user_id = ? AND day = ?", owner.Id, day).Update("external_used", 20).Error)
 				var writes atomic.Int32
 				const hook = "count-over-limit-ledger-writes"
@@ -1230,11 +1230,11 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				t.Cleanup(func() { require.NoError(t, db.Callback().Create().Remove(hook)) })
 				retry := op
 				retry.RequestID, retry.Amount = "denied", 1
-				require.ErrorIs(t, model.AdmitDailyQuota(ctx, retry, true), model.ErrDailyQuotaExceeded)
+				require.ErrorIs(t, model.AdmitDailyQuota(ctx, retry, true, 0), model.ErrDailyQuotaExceeded)
 				assert.Zero(t, writes.Load(), "a fresh denied request must not insert rows even temporarily")
-				require.NoError(t, model.AdmitDailyQuota(ctx, op, true), "an already reserved request stays idempotent")
+				require.NoError(t, model.AdmitDailyQuota(ctx, op, true, 0), "an already reserved request stays idempotent")
 				retry.UserID, retry.RequestID = other.Id, "other"
-				require.NoError(t, model.AdmitDailyQuota(ctx, retry, true))
+				require.NoError(t, model.AdmitDailyQuota(ctx, retry, true, 0))
 				_, err := model.StageDailyQuotaOperation(ctx, retry.RequestID, other.Id, now, "settle", 7)
 				require.NoError(t, err)
 				usage, err := model.GetUserDailyQuotaUsage(ctx, other.Id, now)
@@ -1244,7 +1244,7 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				_, err = model.StageDailyQuotaOperation(ctx, op.RequestID, owner.Id, now, "release", 0)
 				require.NoError(t, err)
 				retry.UserID, retry.RequestID = owner.Id, "recovered"
-				require.NoError(t, model.AdmitDailyQuota(ctx, retry, true), "no denial is cached after a release")
+				require.NoError(t, model.AdmitDailyQuota(ctx, retry, true, 0), "no denial is cached after a release")
 			})
 			require.NoError(t, db.Migrator().DropTable(tables...))
 		})
