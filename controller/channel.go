@@ -523,6 +523,12 @@ func GetChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if channel.Type == constant.ChannelTypeDeepSeek && channel.ChannelInfo.IsMultiKey {
+		if err := model.PopulateChannelBalanceMonitors([]*model.Channel{channel}); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	channel.Key = ""
 	clearChannelInfo(channel)
 	c.JSON(http.StatusOK, gin.H{

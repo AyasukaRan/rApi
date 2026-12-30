@@ -33,10 +33,13 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber, formatTimestampToDate } from '@/lib/format'
 
 import {
+  balanceKeyNumbers,
+  getBalanceAccountRows,
   getBalanceVariant,
   getChannelDisplayBalance,
   getChannelKeyBalanceRows,
   getMultiKeyStatusConfig,
+  type BalanceAccountRow,
   type ChannelKeyBalanceRow,
 } from '../lib'
 import {
@@ -136,6 +139,60 @@ function KeyBalanceGroups(props: { groups?: string[] }) {
   )
 }
 
+export function BalanceAccountLabel(props: { row: BalanceAccountRow }) {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const members = props.row.members
+  const failed = members.filter((member) => member.error)
+  return (
+    <div className='break-words'>
+      {t('Key #{{index}}', { index: balanceKeyNumbers(members, locale) })}
+      {failed.length > 0 && failed.length < members.length && (
+        <div className='text-muted-foreground text-xs'>
+          {t('Query failed')} ·{' '}
+          {t('Key #{{index}}', { index: balanceKeyNumbers(failed, locale) })}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function BalanceAccountStatus(props: { row: BalanceAccountRow }) {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const groups = new Map<number, ChannelKeyBalanceRow[]>()
+  for (const member of props.row.members) {
+    const code = member.status ?? 0
+    const group = groups.get(code) ?? []
+    group.push(member)
+    groups.set(code, group)
+  }
+  return (
+    <div className='flex flex-wrap gap-1'>
+      {[...groups].map(([code, members]) => {
+        const status = getMultiKeyStatusConfig(code)
+        let label = t(status.label)
+        if (groups.size > 1) {
+          const keys = t('Key #{{index}}', {
+            index: balanceKeyNumbers(members, locale),
+          })
+          label = `${keys} · ${label}`
+        }
+        return (
+          <StatusBadge
+            key={code}
+            label={label}
+            variant={status.variant}
+            size='sm'
+            copyable={false}
+            showDot={false}
+          />
+        )
+      })}
+    </div>
+  )
+}
+
 export function ChannelBalanceSummary(props: {
   history?: ChannelBalanceSample[]
   monitor: ChannelBalanceMonitor | null | undefined
@@ -152,7 +209,7 @@ export function ChannelBalanceSummary(props: {
     monitor,
     props.balanceRechargeMultiplier
   )
-  const rows = getChannelKeyBalanceRows(monitor)
+  const rows = getBalanceAccountRows(getChannelKeyBalanceRows(monitor))
   const updatedAt = reported
     ? monitor?.checked_at
     : monitor?.balance_updated_time
@@ -226,12 +283,12 @@ export function ChannelBalanceSummary(props: {
       {!!rows.length && (
         <StaticDataTable
           data={rows}
-          getRowKey={(row) => row.index}
+          getRowKey={(row) => row.historyIndex}
           columns={[
             {
               id: 'account',
               header: t('Account'),
-              cell: (row) => t('Key #{{index}}', { index: row.index + 1 }),
+              cell: (row) => <BalanceAccountLabel row={row} />,
             },
             {
               id: 'groups',
@@ -257,7 +314,7 @@ export function ChannelBalanceSummary(props: {
                   ? null
                   : getKeyDailyBalanceDecrease(
                       props.history ?? [],
-                      row.index,
+                      row.historyIndex,
                       props.balanceRechargeMultiplier
                     )
                 let dailyLabel = t('Waiting for balance observations')
@@ -333,18 +390,7 @@ export function ChannelBalanceSummary(props: {
             {
               id: 'status',
               header: t('Status'),
-              cell: (row) => {
-                const status = getMultiKeyStatusConfig(row.status ?? 0)
-                return (
-                  <StatusBadge
-                    label={t(status.label)}
-                    variant={status.variant}
-                    size='sm'
-                    showDot={false}
-                    copyable={false}
-                  />
-                )
-              },
+              cell: (row) => <BalanceAccountStatus row={row} />,
             },
           ]}
         />

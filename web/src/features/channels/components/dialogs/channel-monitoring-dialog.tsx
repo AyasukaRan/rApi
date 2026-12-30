@@ -42,6 +42,7 @@ import { formatNumber, formatTimestampToDate } from '@/lib/format'
 
 import { getChannelMonitoring } from '../../api'
 import {
+  getBalanceAccountRows,
   getChannelDisplayBalance,
   isMultiKeyChannel,
   parseChannelSettings,
@@ -50,6 +51,7 @@ import { formatChannelBalanceAmount } from '../../lib/channel-balance'
 import { getKeyBalanceHistory } from '../../lib/channel-key-monitoring'
 import type { ChannelMonitoring } from '../../types'
 import {
+  BalanceAccountLabel,
   ChannelBalanceSummary,
   ChannelKeyBalanceValue,
 } from '../channel-balance-summary'
@@ -311,14 +313,14 @@ export function ChannelMonitoringContent(props: {
                   if (!sample.key_balances.length) return t('Not queried')
                   return (
                     <div className='space-y-1'>
-                      {sample.key_balances.map((row) => (
+                      {getBalanceAccountRows(sample.key_balances).map((row) => (
                         <div
-                          key={row.index}
+                          key={row.historyIndex}
                           className='flex flex-wrap items-center gap-2'
                         >
-                          <span className='text-muted-foreground text-xs'>
-                            {t('Key #{{index}}', { index: row.index + 1 })}
-                          </span>
+                          <div className='text-muted-foreground text-xs'>
+                            <BalanceAccountLabel row={row} />
+                          </div>
                           <ChannelKeyBalanceValue
                             row={row}
                             currency={data.balance_currency}

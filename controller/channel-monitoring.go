@@ -49,6 +49,10 @@ func GetChannelMonitoring(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if err := channel.ProjectBalanceHistory(dailyHistory); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	history := make([]model.ChannelBalanceSample, 0)
 	compact := c.Query("compact_balances") == "true" && channel.Type == constant.ChannelTypeDeepSeek
 	start := end - int64(hours)*3600

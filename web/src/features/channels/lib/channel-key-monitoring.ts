@@ -18,7 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { getCurrencyFractionDigits } from '@/lib/currency'
 
-import type { ChannelBalanceSample, ChannelKeyUsageMonitoring } from '../types'
+import type {
+  ChannelBalanceSample,
+  ChannelKeyBalance,
+  ChannelKeyUsageMonitoring,
+} from '../types'
 import { getChannelDisplayBalance } from './channel-utils'
 
 /** Ledger costs are USD amounts, independent of the site's display currency. */
@@ -40,6 +44,25 @@ export function formatKeyUsageUSD(amount: number, locale?: string): string {
     : formatter.format(amount)
 }
 
+function accountReading(
+  rows: ChannelKeyBalance[],
+  identity: string | undefined,
+  keyIndex: number
+): ChannelKeyBalance | undefined {
+  const member = rows.find((key) =>
+    identity ? key.history_identity === identity : key.index === keyIndex
+  )
+  if (member?.account_index == null || member.account_index === member.index) {
+    return member
+  }
+  return (
+    rows.find(
+      (row) =>
+        row.index === member.account_index && row.account_index === row.index
+    ) ?? member
+  )
+}
+
 export function getKeyBalanceHistory(
   history: ChannelBalanceSample[],
   keyIndex: number | null,
@@ -51,9 +74,6 @@ export function getKeyBalanceHistory(
     ?.key_balances.find((key) => key.index === keyIndex)?.history_identity
   let previous: ChannelBalanceSample | undefined
   for (const sample of history) {
-    const row = sample.key_balances.find((key) =>
-      identity ? key.history_identity === identity : key.index === keyIndex
-    )
     // Without a segment marker old index-only observations cannot be joined safely.
     if (
       previous &&
@@ -72,8 +92,11 @@ export function getKeyBalanceHistory(
       if (sample.success && !sample.partial) {
         balance = getChannelDisplayBalance(sample.balance, multiplier)
       }
-    } else if (row && !row.error && Number.isFinite(row.balance)) {
-      balance = getChannelDisplayBalance(row.balance, multiplier)
+    } else {
+      const row = accountReading(sample.key_balances, identity, keyIndex)
+      if (row && !row.error && Number.isFinite(row.balance)) {
+        balance = getChannelDisplayBalance(row.balance, multiplier)
+      }
     }
     points.push({ timestamp: sample.checked_at, balance })
     previous = sample
@@ -135,9 +158,7 @@ export function getKeyDailyBalanceDecrease(
       previous = null
       continue
     }
-    const row = sample.key_balances.find((key) =>
-      identity ? key.history_identity === identity : key.index === keyIndex
-    )
+    const row = accountReading(sample.key_balances, identity, keyIndex)
     const balance =
       row && !row.error
         ? getChannelDisplayBalance(row.balance, multiplier)

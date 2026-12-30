@@ -19,11 +19,15 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import i18next from 'i18next'
+import { I18nextProvider } from 'react-i18next'
 import { toast } from 'sonner'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import { Button } from '@/components/ui/button'
+import { toIntlLocale } from '@/i18n/languages'
 import { api } from '@/lib/api'
+import { formatNumber } from '@/lib/format'
 
 import type {
   Channel,
@@ -31,8 +35,12 @@ import type {
   ChannelDailyWeightResult,
   ChannelMonitoring,
 } from '../../types'
-import { ChannelBalanceSummary } from '../channel-balance-summary'
+import {
+  BalanceAccountLabel,
+  ChannelBalanceSummary,
+} from '../channel-balance-summary'
 import { ChannelDailyWeightSummary } from '../channel-daily-weight-summary'
+import { ChannelKeyBalanceHistory } from '../channel-key-balance-history'
 import { ChannelKeyUsageMonitoring } from '../channel-key-usage-monitoring'
 import { ChannelRowActionsLayoutContext } from '../channel-row-actions-context'
 import { BalanceCell } from '../channels-columns'
@@ -131,13 +139,13 @@ function renderBalance(
   multi = true,
   disabled = false,
   layout: 'table' | 'card' = 'table',
-  mode: 'random' | 'polling' | 'failover' = 'failover',
+  mode: 'random' | 'polling' | 'failover' | 'weighted_usage' = 'failover',
   balanceRechargeMultiplier?: number,
   usedQuota = 0
 ) {
   const channel = {
     id: 1,
-    type: 1,
+    type: mode === 'weighted_usage' ? 43 : 1,
     name: 'multi-key',
     setting: JSON.stringify({
       balance_query_disabled: disabled,
@@ -172,6 +180,166 @@ function renderBalance(
 }
 
 describe('channel balance monitoring', () => {
+  test('shared balances display one row per account and keep independently funded keys with the same balance', async () => {
+    const rows = [
+      { index: 0, balance: 100, account_index: 2 },
+      { index: 1, balance: 99 },
+      { index: 2, balance: 99, account_index: 2 },
+      { index: 3, balance: 50, account_index: 3 },
+      { index: 4, balance: 50, account_index: 3 },
+      { index: 5, balance: 50, account_index: 3 },
+    ]
+    renderBalance(
+      {
+        ...complete,
+        balance: 248,
+        known_balance: 248,
+        key_accounts: rows.map(({ index }) => ({
+          index,
+          status: 1,
+          groups: [index === 2 ? 'Premium' : 'Default'],
+        })),
+        key_balances: rows,
+      },
+      true,
+      false,
+      'table',
+      'weighted_usage'
+    )
+    expect(
+      screen.getByRole('button', { name: 'Update balance' })
+    ).toHaveTextContent('$248')
+    await userEvent.click(
+      screen.getByRole('button', { name: '3 accounts · 6 keys' })
+    )
+    const table = within(screen.getByRole('dialog')).getByRole('table')
+    expect(within(table).getAllByRole('row')).toHaveLength(4)
+    const shared = within(table).getByRole('row', { name: /Key #1,3/ })
+    expect(shared).toHaveTextContent('$99')
+    expect(shared).toHaveTextContent('Premium')
+    expect(
+      within(table).getByRole('row', { name: /Key #2/ })
+    ).toHaveTextContent('$99')
+    expect(
+      within(table).getByRole('row', { name: /Key #4–6/ })
+    ).toHaveTextContent('$50')
+  })
+
+  test('a shared account with one failed probe retains the other reading and identifies the failed key', () => {
+    const balances = [
+      {
+        index: 0,
+        balance: null,
+        error: 'balance_query_failed',
+        account_index: 1,
+      },
+      { index: 1, balance: 81, account_index: 1 },
+    ]
+    render(
+      <ChannelBalanceSummary
+        monitor={{
+          ...complete,
+          success: false,
+          partial: true,
+          balance: 93,
+          key_balances: balances,
+        }}
+      />
+    )
+    const table = within(screen.getByRole('table'))
+    expect(table.getAllByRole('row')).toHaveLength(2)
+    expect(table.getByText('$81')).toBeVisible()
+    expect(table.getByText(/Query failed.*Key #1/)).toBeVisible()
+    expect(table.getByText('Key #1 · Enabled')).toBeVisible()
+    expect(table.getByText('Key #2 · Manual Disabled')).toBeVisible()
+    expect(screen.getByText('$93')).toBeVisible()
+  })
+
+  test('account key numbers follow locale changes and invalid languages fall back safely', async () => {
+    const languageInstance = i18next.createInstance()
+    const key = 'Key #{{index}}'
+    const member = { index: 12344, balance: 10 }
+    const languages = [
+      'zhCN',
+      'zhTW',
+      'fr',
+      'ru',
+      'vi',
+      'ja',
+      'invalid_locale',
+      'en',
+    ]
+    await languageInstance.init({
+      lng: 'en',
+      resources: Object.fromEntries(
+        languages.map((lang) => [lang, { translation: { [key]: key } }])
+      ),
+    })
+    const { container } = render(
+      <I18nextProvider i18n={languageInstance}>
+        <BalanceAccountLabel
+          row={{ ...member, historyIndex: member.index, members: [member] }}
+        />
+      </I18nextProvider>
+    )
+    for (const language of languages) {
+      await act(async () => {
+        await languageInstance.changeLanguage(language)
+      })
+      expect(container.textContent).toBe(
+        `Key #${formatNumber(12345, toIntlLocale(language))}`
+      )
+    }
+  })
+
+  test('the history selector lists each wallet once while rotating its representative', async () => {
+    const history = [0, 2].map((index) => ({
+      ...complete,
+      id: index + 1,
+      channel_id: 1,
+      checked_at: 10000 + index * 300,
+      used_quota: 0,
+      key_balances: [
+        { index: 0, balance: 5, account_index: index },
+        { index: 1, balance: 5 },
+        { index: 2, balance: 5, account_index: index },
+      ],
+    }))
+    render(<ChannelKeyBalanceHistory history={history} />)
+    const selector = screen.getByRole('combobox', {
+      name: 'Balance history key',
+    })
+    expect(selector).toHaveTextContent('Key #1,3')
+    await userEvent.click(selector)
+    expect(await screen.findAllByRole('option')).toHaveLength(2)
+    await userEvent.click(screen.getByRole('option', { name: 'Key #2' }))
+    expect(selector).toHaveTextContent('Key #2')
+  })
+
+  test('a recently added key winning the last check keeps the wallet daily decrease', () => {
+    const key_balances = [
+      { index: 0, balance: 81, history_identity: 'old', account_index: 1 },
+      { index: 1, balance: 80, history_identity: 'new', account_index: 1 },
+    ]
+    const monitor = {
+      ...complete,
+      key_balances,
+      balance: 80,
+      known_balance: 80,
+    }
+    const last = { ...monitor, id: 2, channel_id: 1, used_quota: 0 }
+    const first = {
+      ...last,
+      id: 1,
+      checked_at: last.checked_at - 86400,
+      key_balances: [{ index: 0, balance: 100, history_identity: 'old' }],
+    }
+    render(<ChannelBalanceSummary monitor={monitor} history={[first, last]} />)
+    expect(
+      screen.getByRole('button', { name: /Daily balance decrease:/ })
+    ).toHaveTextContent('$20')
+  })
+
   test.each(['table', 'card'] as const)(
     'the %s total and every key use the same display divisor',
     async (layout) => {

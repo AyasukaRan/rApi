@@ -59,7 +59,7 @@ import {
   formatQuotaWithCurrency,
   getCurrencyLabel,
 } from '@/lib/currency'
-import { formatTimestampToDate } from '@/lib/format'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import {
   createServerError,
@@ -82,6 +82,8 @@ import {
   formatRelativeTime,
   formatResponseTime,
   getBalanceVariant,
+  getBalanceAccountRows,
+  getChannelKeyBalanceRows,
   getChannelDisplayBalance,
   getChannelTypeIcon,
   getChannelTypeLabel,
@@ -519,6 +521,11 @@ export function BalanceCell({ channel }: { channel: Channel }) {
     (isMultiKeyChannel(channel) || keyCount > 1) &&
     channel.type !== 57 &&
     !isInferenceChannel
+  const accountCount =
+    showKeyDetails &&
+    monitor?.key_balances.some((key) => key.account_index != null)
+      ? getBalanceAccountRows(getChannelKeyBalanceRows(monitor)).length
+      : keyCount
   const inferenceStatusLabel =
     channel.type === CHANNEL_TYPE_SGLANG ? t('SGLang status') : t('vLLM status')
 
@@ -784,7 +791,12 @@ export function BalanceCell({ channel }: { channel: Channel }) {
               setOpen('balance-query')
             }}
           >
-            {t('View all {{count}} keys', { count: keyCount })}
+            {accountCount > 0 && accountCount < keyCount
+              ? t('{{accounts}} accounts · {{keys}} keys', {
+                  accounts: formatNumber(accountCount, locale),
+                  keys: formatNumber(keyCount, locale),
+                })
+              : t('View all {{count}} keys', { count: keyCount })}
           </Button>
         )}
         {balanceQueryDisabled && (

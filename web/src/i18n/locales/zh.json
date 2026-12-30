@@ -30,6 +30,7 @@
     "[{\"name\":\"支付宝\",\"type\":\"alipay\",\"color\":\"#1677FF\"}]": "[{\"name\":\"支付宝\",\"type\":\"alipay\",\"color\":\"#1677FF\"}]",
     "[{\"name\":\"支付宝\",\"type\":\"alipay\",\"icon\":\"SiAlipay\"}]": "[{\"name\":\"支付宝\",\"type\":\"alipay\",\"icon\":\"SiAlipay\"}]",
     "{\"original-model\": \"replacement-model\"}": "{\"original-model\": \"replacement-model\"}",
+    "{{accounts}} accounts · {{keys}} keys": "{{accounts}} 个账户 · {{keys}} 个密钥",
     "{{bytes}} bytes": "{{bytes}} 字节",
     "{{category}} Models": "{{category}} 模型",
     "{{channels}} channels, {{tasks}} in-flight tasks": "{{channels}} 个渠道，{{tasks}} 个在途任务",

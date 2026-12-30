@@ -813,6 +813,9 @@ func queryChannelBalanceKeysAtBoundary(ctx context.Context, channel *model.Chann
 		} else if sample.Success {
 			result.Detail = &model.ChannelBalanceDetail{BalanceResult: jsplugin.BalanceResult{Amount: sample.Balance, Currency: channelBalanceUnit(current)}}
 		} else if stored != nil && result.RawResponse == "" {
+			if current.Type == constant.ChannelTypeDeepSeek && current.ChannelInfo.IsMultiKey {
+				stored.Amount = sample.Balance
+			}
 			stored.Error = "balance_query_failed"
 			result.Detail = stored
 		}

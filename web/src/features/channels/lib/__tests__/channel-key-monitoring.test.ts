@@ -49,6 +49,27 @@ const sample: ChannelBalanceSample = {
   key_balances: [{ index: 0, balance: 5 }],
 }
 
+test('a shared wallet uses the latest successful key in each round even if that key changes', () => {
+  const first = [
+    { index: 0, balance: 101, account_index: 1 },
+    { index: 1, balance: 100, account_index: 1 },
+  ]
+  const second = [
+    { index: 0, balance: 89, account_index: 0 },
+    { index: 1, balance: 90, account_index: 0 },
+  ]
+  const history = [
+    { ...sample, checked_at: 100, key_balances: first },
+    { ...sample, checked_at: 86500, key_balances: second },
+  ]
+  for (const index of [0, 1]) {
+    expect(getKeyBalanceHistory(history, index).map((x) => x.balance)).toEqual([
+      100, 89,
+    ])
+    expect(getKeyDailyBalanceDecrease(history, index).amount).toBe(11)
+  }
+})
+
 test('key balance history preserves zero and breaks at failures and replaced accounts without carrying a last-known balance', () => {
   const history = [
     sample,

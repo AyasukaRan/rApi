@@ -18,7 +18,10 @@ import (
 // ChannelKeyBalance identifies an account by its position and an opaque HMAC. Never store
 // credentials, upstream response bodies, or upstream errors in monitoring data.
 type ChannelKeyBalance struct {
-	Index           int      `json:"index"`
+	Index int `json:"index"`
+	// AccountIndex points to the representative Key in this observation only.
+	// All original per-key balances, errors and timestamps remain available.
+	AccountIndex    *int     `json:"account_index,omitempty"`
 	HistoryIdentity string   `json:"history_identity,omitempty"`
 	Balance         *float64 `json:"balance"`
 	RawBalance      string   `json:"raw_balance,omitempty"`
@@ -105,6 +108,9 @@ func (channel *Channel) balanceAggregationMode() string {
 	if channel.ChannelInfo.IsMultiKey && channel.ChannelInfo.MultiKeyMode == constant.MultiKeyModeFailover {
 		return "distinct"
 	}
+	if channel.Type == constant.ChannelTypeDeepSeek && channel.ChannelInfo.IsMultiKey {
+		return "account"
+	}
 	return "sum"
 }
 
@@ -112,9 +118,20 @@ func (channel *Channel) balanceAggregationMode() string {
 // values or last-known values from different checks. Exhausted multi-key
 // accounts cannot reduce the funds available from another account.
 func (channel *Channel) AggregateKeyBalances(keys []ChannelKeyBalance) (float64, error) {
+	accounts, err := channel.balanceAccounts()
+	if err != nil {
+		return 0, err
+	}
+	return channel.aggregateBalances(keys, accounts)
+}
+
+func (channel *Channel) aggregateBalances(keys []ChannelKeyBalance, accounts map[string]string) (float64, error) {
 	var available decimal.Decimal
 	seen := make(map[float64]bool)
-	distinct := channel.balanceAggregationMode() == "distinct"
+	mode := channel.balanceAggregationMode()
+	if mode == "account" {
+		selectBalanceRepresentatives(keys, accounts)
+	}
 	for _, key := range keys {
 		if key.Balance == nil || key.Error != "" {
 			continue
@@ -123,7 +140,8 @@ func (channel *Channel) AggregateKeyBalances(keys []ChannelKeyBalance) (float64,
 		if math.IsNaN(balance) || math.IsInf(balance, 0) {
 			return 0, errors.New("invalid key balance")
 		}
-		if channel.ChannelInfo.IsMultiKey && balance <= 0 || distinct && seen[balance] {
+		if channel.ChannelInfo.IsMultiKey && balance <= 0 || mode == "distinct" && seen[balance] ||
+			mode == "account" && key.AccountIndex != nil && *key.AccountIndex != key.Index {
 			continue
 		}
 		seen[balance] = true
@@ -339,6 +357,7 @@ func RecordChannelBalanceSampleWithDetail(channel *Channel, sample *ChannelBalan
 	}
 	for index := range sample.KeyBalances {
 		key := &sample.KeyBalances[index]
+		key.AccountIndex = nil
 		key.HistoryIdentity = ""
 		if key.Index >= 0 && key.Index < len(identities) {
 			key.HistoryIdentity = identities[key.Index]
@@ -360,15 +379,14 @@ func RecordChannelBalanceSampleWithDetail(channel *Channel, sample *ChannelBalan
 		if currentHash != configurationHash {
 			return ErrChannelBalanceConfigurationChanged
 		}
-		// Mode is a presentation/aggregation choice, not account identity. A
-		// concurrent mode edit must use the locked current choice at commit.
-		if len(sample.KeyBalances) > 0 {
-			sample.KnownBalance, err = current.AggregateKeyBalances(sample.KeyBalances)
-			if err != nil {
-				return err
-			}
-		} else if current.balanceAggregationMode() == "distinct" && sample.Success {
+		// A concurrent mode edit must use the locked current choice at commit.
+		mode := current.balanceAggregationMode()
+		if len(sample.KeyBalances) == 0 && mode == "distinct" && sample.Success {
 			return errors.New("a complete key balance snapshot is required")
+		}
+		accounts, err := current.balanceAccounts()
+		if err != nil {
+			return err
 		}
 		var previous ChannelBalanceSample
 		previousErr := tx.Where("channel_id = ?", channel.Id).Order("id DESC").First(&previous).Error
@@ -380,7 +398,7 @@ func RecordChannelBalanceSampleWithDetail(channel *Channel, sample *ChannelBalan
 		}
 		previousBalances := make(map[int]*float64)
 		if previousErr == nil && previous.ConfigurationHash == configurationHash {
-			if current.balanceAggregationMode() != "distinct" {
+			if mode != "distinct" {
 				sample.Balance = previous.Balance
 				sample.BalanceUpdatedTime = previous.BalanceUpdatedTime
 			}
@@ -388,6 +406,9 @@ func RecordChannelBalanceSampleWithDetail(channel *Channel, sample *ChannelBalan
 				var keys []ChannelKeyBalance
 				if err := common.UnmarshalJsonStr(previous.KeyBalancesJSON, &keys); err != nil {
 					return err
+				}
+				if mode == "account" && accounts == nil {
+					accounts = observedBalanceAccounts(keys)
 				}
 				for _, key := range keys {
 					known := key.LastKnownBalance
@@ -397,12 +418,18 @@ func RecordChannelBalanceSampleWithDetail(channel *Channel, sample *ChannelBalan
 					previousBalances[key.Index] = known
 				}
 			}
-		} else if errors.Is(previousErr, gorm.ErrRecordNotFound) && current.BalanceUpdatedTime > 0 && current.balanceAggregationMode() != "distinct" {
+		} else if errors.Is(previousErr, gorm.ErrRecordNotFound) && current.BalanceUpdatedTime > 0 && mode != "distinct" {
 			// Preserve the last known full balance when upgrading an existing
 			// installation, including if its first monitored check fails.
 			balance := current.Balance
 			sample.Balance = &balance
 			sample.BalanceUpdatedTime = current.BalanceUpdatedTime
+		}
+		if len(sample.KeyBalances) > 0 {
+			sample.KnownBalance, err = current.aggregateBalances(sample.KeyBalances, accounts)
+			if err != nil {
+				return err
+			}
 		}
 		if !sample.Success || sample.Partial {
 			complete := previous
@@ -853,6 +880,12 @@ func (channel *Channel) GetBalanceDetail() *ChannelBalanceDetail {
 	var detail ChannelBalanceDetail
 	if err = common.Unmarshal(encoded, &detail); err != nil {
 		return nil
+	}
+	// Older snapshots recorded the sum of all Keys here. Use the same account
+	// total as the list, including the last complete reading on partial checks.
+	if monitor := channel.BalanceMonitor; channel.Type == constant.ChannelTypeDeepSeek && monitor != nil &&
+		(channel.ChannelInfo.IsMultiKey || len(monitor.KeyAccounts) > 1) && detail.Amount != nil {
+		detail.Amount = monitor.Balance
 	}
 	return &detail
 }

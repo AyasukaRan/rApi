@@ -38,6 +38,10 @@ import { formatTimestampToDate } from '@/lib/format'
 
 import { formatChannelBalanceAmount } from '../lib/channel-balance'
 import { getKeyBalanceHistory } from '../lib/channel-key-monitoring'
+import {
+  balanceKeyNumbers,
+  getBalanceAccountRows,
+} from '../lib/multi-key-utils'
 import type { ChannelBalanceSample } from '../types'
 
 export function ChannelKeyBalanceHistory(props: {
@@ -48,13 +52,24 @@ export function ChannelKeyBalanceHistory(props: {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const id = useId()
-  const indices = [
-    ...new Set(
-      props.history.flatMap((sample) =>
-        sample.key_balances.map((key) => key.index)
-      )
-    ),
-  ].sort((a, b) => a - b)
+  const accounts = getBalanceAccountRows(
+    props.history.at(-1)?.key_balances ?? []
+  )
+  const labels = new Map<number, string>()
+  const seen = new Set<number>()
+  for (const account of accounts) {
+    labels.set(account.historyIndex, balanceKeyNumbers(account.members, locale))
+    for (const member of account.members) seen.add(member.index)
+  }
+  for (const sample of props.history) {
+    for (const key of sample.key_balances) {
+      if (!seen.has(key.index)) {
+        labels.set(key.index, balanceKeyNumbers([key], locale))
+        seen.add(key.index)
+      }
+    }
+  }
+  const indices = [...labels.keys()].sort((a, b) => a - b)
   const [selected, setSelected] = useState<number | null>(null)
   const index =
     selected !== null && indices.includes(selected)
@@ -62,7 +77,7 @@ export function ChannelKeyBalanceHistory(props: {
       : (indices[0] ?? 0)
   const options = indices.map((value) => ({
     value: String(value),
-    label: t('Key #{{index}}', { index: value + 1 }),
+    label: t('Key #{{index}}', { index: labels.get(value) }),
   }))
   const points = getKeyBalanceHistory(
     props.history,

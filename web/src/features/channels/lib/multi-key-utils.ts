@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { formatNumber } from '@/lib/format'
+
 import {
   MULTI_KEY_STATUS_CONFIG,
   MULTI_KEY_CONFIRM_MESSAGES,
@@ -81,6 +83,66 @@ export function isDestructiveAction(
 export type ChannelKeyBalanceRow = ChannelKeyBalance & {
   groups?: string[]
   status?: number
+}
+
+export type BalanceAccountRow = ChannelKeyBalanceRow & {
+  // Anchor the chart and daily average to the same member even when a
+  // different credential returns the newest successful reading.
+  historyIndex: number
+  members: ChannelKeyBalanceRow[]
+}
+
+// Account indexes only identify a representative within one response. A balance,
+// a label or a key's position in another response cannot establish membership.
+export function getBalanceAccountRows(
+  rows: ChannelKeyBalanceRow[]
+): BalanceAccountRow[] {
+  const byIndex = new Map(rows.map((row) => [row.index, row]))
+  const accounts = new Map<number, BalanceAccountRow>()
+  for (const row of rows) {
+    const selected =
+      row.account_index == null ? undefined : byIndex.get(row.account_index)
+    const representative =
+      selected && selected.account_index === selected.index ? selected : row
+    let account = accounts.get(representative.index)
+    if (!account) {
+      account = { ...representative, historyIndex: row.index, members: [] }
+      accounts.set(representative.index, account)
+    }
+    account.historyIndex = Math.min(row.index, account.historyIndex)
+    account.members.push(row)
+  }
+  for (const account of accounts.values()) {
+    if (
+      account.members.length > 1 &&
+      account.members.every((member) => member.groups)
+    ) {
+      account.groups = [
+        ...new Set(account.members.flatMap((member) => member.groups ?? [])),
+      ]
+    }
+  }
+  return [...accounts.values()]
+}
+
+export function balanceKeyNumbers(
+  keys: ChannelKeyBalance[],
+  locale?: string
+): string {
+  const indices = keys.map((key) => key.index + 1).sort((a, b) => a - b)
+  const parts: string[] = []
+  for (let start = 0; start < indices.length; start++) {
+    let end = start
+    while (indices[end + 1] === indices[end] + 1) end++
+    const first = formatNumber(indices[start], locale)
+    if (end - start >= 2) {
+      parts.push(`${first}–${formatNumber(indices[end], locale)}`)
+      start = end
+    } else {
+      parts.push(first)
+    }
+  }
+  return parts.join(',')
 }
 
 // Current accounts define order and membership. Query results may be incomplete

@@ -579,6 +579,88 @@ func TestChannelBalanceAggregationModes(t *testing.T) {
 					}
 				})
 			}
+			t.Run("shared DeepSeek wallets count once even across a top-up", func(t *testing.T) {
+				t.Setenv("SATELLITE_ROLE", "primary")
+				ch := &model.Channel{Name: t.Name(), Type: constant.ChannelTypeDeepSeek, Key: "fixture-a\nfixture-b\nfixture-c\nfixture-d",
+					ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 4, MultiKeyMode: constant.MultiKeyModeWeightedUsage,
+						DailyBalanceWeighting: &model.ChannelDailyBalanceWeighting{Enabled: true}}}
+				require.NoError(t, db.Create(ch).Error)
+				now := common.GetTimestamp()
+				first := &model.ChannelBalanceSample{CheckedAt: now - 600, StartedAt: 1, Success: true, KeyBalances: []model.ChannelKeyBalance{
+					{Index: 0, Balance: common.GetPointer(90.0)}, {Index: 1, Balance: common.GetPointer(90.0)},
+					{Index: 2, Balance: common.GetPointer(90.0)}, {Index: 3, Balance: common.GetPointer(25.0)},
+				}}
+				require.NoError(t, model.RecordChannelBalanceSample(ch, first))
+				assert.Equal(t, 295.0, first.KnownBalance, "one matching amount does not prove an account")
+				weights := &model.ChannelDailyWeightResult{Status: "balance_increased", Source: model.RollingBalanceSource, AppliedSource: model.RollingBalanceSource,
+					StartedAt: now - 86400, EndedAt: now - 300, CheckedAt: now - 200, BalanceConfigurationHash: first.ConfigurationHash,
+					Accounts: []model.ChannelDailyAccountUsage{
+						{Account: "1", Status: "ready", Currency: "CNY", KeyIdentities: []string{ch.KeyIdentity("fixture-a"), ch.KeyIdentity("fixture-c")}},
+						{Account: "2", Status: "ready", Currency: "CNY", KeyIdentities: []string{ch.KeyIdentity("fixture-b")}},
+						{Account: "3", Status: "ready", Currency: "CNY", KeyIdentities: []string{ch.KeyIdentity("fixture-d")}},
+					}}
+				ch.ChannelInfo.DailyBalanceWeights = weights
+				require.NoError(t, db.Model(ch).Update("channel_info", ch.ChannelInfo).Error)
+				listed := &model.Channel{Id: ch.Id, Type: ch.Type, Balance: 295, OtherInfo: `{"balance_detail":{"amount":295,"currency":"CNY"}}`}
+				require.NoError(t, model.PopulateChannelBalanceMonitors([]*model.Channel{listed}))
+				assert.Equal(t, 205.0, listed.Balance)
+				require.NotNil(t, listed.GetBalanceDetail())
+				assert.Equal(t, common.GetPointer(205.0), listed.GetBalanceDetail().Amount, "list detail must not override the projected amount")
+				second := &model.ChannelBalanceSample{CheckedAt: now, StartedAt: 2, Success: true, KeyBalances: []model.ChannelKeyBalance{
+					{Index: 0, ObservedAt: now, ObservedNanos: 200, Balance: common.GetPointer(89.95)},
+					{Index: 1, ObservedAt: now, Balance: common.GetPointer(89.95)},
+					{Index: 2, ObservedAt: now, ObservedNanos: 100, Balance: common.GetPointer(90.0)},
+					{Index: 3, ObservedAt: now, Balance: common.GetPointer(-1.0)},
+				}}
+				require.NoError(t, model.RecordChannelBalanceSample(ch, second))
+				assert.Equal(t, 179.9, second.KnownBalance, "take the last observation of this wallet and keep the other wallet with an identical amount")
+				var saved model.Channel
+				require.NoError(t, db.First(&saved, ch.Id).Error)
+				assert.Equal(t, 179.9, saved.Balance)
+				assert.Equal(t, common.GetPointer(90.0), second.KeyBalances[2].Balance)
+				partial := &model.ChannelBalanceSample{CheckedAt: now + 1, StartedAt: 3, Partial: true, KeyBalances: []model.ChannelKeyBalance{
+					{Index: 0, Error: "balance_query_failed"}, {Index: 1, Balance: common.GetPointer(60.0)},
+					{Index: 2, RawCurrency: "CNY", Balance: common.GetPointer(50.0)}, {Index: 3, Balance: common.GetPointer(0.0)},
+				}}
+				require.NoError(t, model.RecordChannelBalanceSample(ch, partial))
+				monitor, err := model.GetChannelBalanceMonitor(ch.Id)
+				require.NoError(t, err)
+				assert.Equal(t, common.GetPointer(179.9), monitor.Balance)
+				assert.Equal(t, 110.0, monitor.KnownBalance)
+				assert.Equal(t, now, monitor.BalanceUpdatedTime)
+				assert.Equal(t, "balance_query_failed", monitor.KeyBalances[0].Error)
+				assert.Equal(t, common.GetPointer(89.95), monitor.KeyBalances[0].LastKnownBalance)
+				assert.Equal(t, common.GetPointer(2), monitor.KeyBalances[0].AccountIndex)
+				assert.Equal(t, common.GetPointer(2), monitor.KeyBalances[2].AccountIndex)
+				history, err := model.ListChannelBalanceSamples(ch.Id, 0, 0, 10)
+				require.NoError(t, err)
+				require.Len(t, history, 3)
+				require.NoError(t, model.PopulateChannelBalanceHistoryIdentities(ch, history))
+				require.NoError(t, ch.ProjectBalanceHistory(history))
+				assert.Equal(t, common.GetPointer(205.0), history[0].Balance)
+				assert.Equal(t, common.GetPointer(179.9), history[2].Balance)
+				assert.Equal(t, 110.0, history[2].KnownBalance)
+				original, err := model.ListChannelBalanceSamples(ch.Id, 0, 0, 10)
+				require.NoError(t, err)
+				assert.Equal(t, common.GetPointer(295.0), original[0].Balance, "legacy samples are read-only")
+
+				// An expired allocation window doesn't multiply an unchanged wallet.
+				weights.StartedAt -= 2 * 86400
+				weights.EndedAt -= 2 * 86400
+				require.NoError(t, db.Model(ch).Update("channel_info", ch.ChannelInfo).Error)
+				after := &model.ChannelBalanceSample{CheckedAt: now + 2, StartedAt: 4, Success: true, KeyBalances: []model.ChannelKeyBalance{
+					{Index: 0, RawCurrency: "CNY", Balance: common.GetPointer(50.0)}, {Index: 1, Balance: common.GetPointer(50.0)},
+					{Index: 2, RawCurrency: "CNY", Balance: common.GetPointer(50.0)}, {Index: 3, Balance: common.GetPointer(0.0)},
+				}}
+				require.NoError(t, model.RecordChannelBalanceSample(ch, after))
+				assert.Equal(t, 100.0, after.KnownBalance)
+				ch.Key = "fixture-replaced\nfixture-b\nfixture-c\nfixture-d"
+				require.NoError(t, db.Model(ch).Update("key", ch.Key).Error)
+				changed := &model.ChannelBalanceSample{CheckedAt: now + 3, StartedAt: 5, Success: true, KeyBalances: after.KeyBalances}
+				require.NoError(t, model.RecordChannelBalanceSample(ch, changed))
+				assert.Equal(t, 150.0, changed.KnownBalance, "replacement at the same position gets its own balance")
+				assert.Nil(t, changed.KeyBalances[0].AccountIndex)
+			})
 			t.Run("old snapshots partial checks and mode edits", func(t *testing.T) {
 				server := billingServerForKeys(t, map[string]float64{"a": 100, "b": 100, "c": 200})
 				channel := &model.Channel{Name: t.Name(), Type: constant.ChannelTypeOpenAI, Key: "a\nb\nc", BaseURL: &server.URL,
