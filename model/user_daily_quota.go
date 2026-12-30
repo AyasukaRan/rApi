@@ -384,10 +384,6 @@ func applyDailyQuotaForLockedUser(tx *gorm.DB, nodeID string, op DailyQuotaOpera
 			return ErrDailyQuotaUnavailable
 		}
 	}
-	budget := UserDailyQuota{UserID: op.UserID, Day: day}
-	if err := lockLedgerAggregate(tx, &budget, "user_id = ? AND day = ?", op.UserID, day); err != nil {
-		return err
-	}
 	oldUsed := previous.Amount
 	if previous.Action == "reserve" || previous.Action == "observe" {
 		oldUsed = 0
@@ -397,7 +393,63 @@ func applyDailyQuotaForLockedUser(tx *gorm.DB, nodeID string, op DailyQuotaOpera
 		used, reserved = 0, op.Amount
 	}
 	usedDelta, reservedDelta := used-oldUsed, reserved-previous.Reserved
-	if op.Action == "reserve" && user.DailyQuotaLimit > 0 && !alreadyAdmitted {
+	enforce := op.Action == "reserve" && user.DailyQuotaLimit > 0 && !alreadyAdmitted
+	if err := applyDailyQuotaTotals(tx, nodeID, op, user, day, usedDelta, reservedDelta, local, enforce); err != nil {
+		return err
+	}
+	if insertedObservation {
+		return nil
+	}
+	record := DailyQuotaRequest{NodeID: nodeID, RequestID: op.RequestID, UserID: op.UserID, Day: day, Revision: op.Revision, Action: op.Action, Amount: op.Amount, Reserved: reserved, Retain: op.Retain || previous.Retain, NodeRevision: op.Revision, NodeUsed: used, NodeReserved: reserved}
+	return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "node_id"}, {Name: "request_id"}}, DoUpdates: clause.AssignmentColumns([]string{"revision", "action", "amount", "reserved", "retain", "node_revision", "node_used", "node_reserved"})}).Create(&record).Error
+}
+
+// Only already-admitted use and observations may update the two existing
+// totals without reading the budget. The request identity and the user's row
+// are locked before this call. New limits always take the full admission path.
+func applyDailyQuotaTotals(tx *gorm.DB, nodeID string, op DailyQuotaOperation, user *User, day, usedDelta, reservedDelta int64, local, enforce bool) error {
+	if !enforce && local && common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		// Update in the original order in one round trip. Bound the operands
+		// before addition, including the negative delta on release. Never leave
+		// a partial update committed if the second total is missing or invalid.
+		const limit = int64(common.MaxWalletQuota)
+		userTable := clause.Table{Name: tx.NamingStrategy.TableName("UserDailyQuota")}
+		nodeTable := clause.Table{Name: tx.NamingStrategy.TableName("DailyQuotaNodeUsage")}
+		var counts struct{ Accounts, Nodes int }
+		err := tx.Raw(`WITH account AS (
+			UPDATE ? SET used = used + ?, reserved = reserved + ?, revision = revision + 1
+			WHERE user_id = ? AND day = ? AND revision BETWEEN 0 AND ?
+			AND used BETWEEN ? AND ? AND reserved BETWEEN ? AND ?
+			AND EXISTS (SELECT 1 FROM ? WHERE node_id = ? AND user_id = ? AND day = ?)
+			RETURNING user_id
+		), node AS (
+			UPDATE ? SET used = used + ?, reserved = reserved + ?
+			WHERE node_id = ? AND user_id IN (SELECT user_id FROM account) AND day = ?
+			AND used BETWEEN ? AND ? AND reserved BETWEEN ? AND ?
+			RETURNING user_id
+		) SELECT (SELECT count(*) FROM account) AS accounts, (SELECT count(*) FROM node) AS nodes`,
+			userTable, usedDelta, reservedDelta, op.UserID, day, int64(math.MaxInt64-2),
+			-limit-min(usedDelta, 0), limit-max(usedDelta, 0), max(-reservedDelta, 0), limit-max(reservedDelta, 0),
+			nodeTable, nodeID, op.UserID, day,
+			nodeTable, usedDelta, reservedDelta, nodeID, day,
+			-limit-min(usedDelta, 0), limit-max(usedDelta, 0), max(-reservedDelta, 0), limit-max(reservedDelta, 0),
+		).Row().Scan(&counts.Accounts, &counts.Nodes)
+		if err != nil {
+			return err
+		}
+		if counts.Accounts != 0 || counts.Nodes != 0 {
+			if counts.Accounts != 1 || counts.Nodes != 1 {
+				return ErrDailyQuotaUnavailable
+			}
+			return nil
+		}
+		// First request of the day or an older projection. No row changed.
+	}
+	budget := UserDailyQuota{UserID: op.UserID, Day: day}
+	if err := lockLedgerAggregate(tx, &budget, "user_id = ? AND day = ?", op.UserID, day); err != nil {
+		return err
+	}
+	if enforce {
 		readyErr := dailyQuotaReady(tx, DailyQuotaDay(time.Now().Unix()), user.DailyQuotaRevision)
 		if local {
 			var state DailyQuotaHistoryState
@@ -438,14 +490,7 @@ func applyDailyQuotaForLockedUser(tx *gorm.DB, nodeID string, op DailyQuotaOpera
 	if err := tx.Model(&UserDailyQuota{}).Where("user_id = ? AND day = ?", op.UserID, day).Updates(map[string]any{"used": budget.Used, "reserved": budget.Reserved, "revision": budget.Revision}).Error; err != nil {
 		return err
 	}
-	if err := updateDailyQuotaNodeUsage(tx, nodeID, op.UserID, day, usedDelta, reservedDelta); err != nil {
-		return err
-	}
-	if insertedObservation {
-		return nil
-	}
-	record := DailyQuotaRequest{NodeID: nodeID, RequestID: op.RequestID, UserID: op.UserID, Day: day, Revision: op.Revision, Action: op.Action, Amount: op.Amount, Reserved: reserved, Retain: op.Retain || previous.Retain, NodeRevision: op.Revision, NodeUsed: used, NodeReserved: reserved}
-	return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "node_id"}, {Name: "request_id"}}, DoUpdates: clause.AssignmentColumns([]string{"revision", "action", "amount", "reserved", "retain", "node_revision", "node_used", "node_reserved"})}).Create(&record).Error
+	return updateDailyQuotaNodeUsage(tx, nodeID, op.UserID, day, usedDelta, reservedDelta)
 }
 
 // The caller holds the user's row lock, shared by admission, settlement and

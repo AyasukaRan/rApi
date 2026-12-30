@@ -126,13 +126,23 @@ var requestSettlementStoreReady atomic.Bool
 // never turn a queued transaction into an unrestricted connection waiter.
 // These slots are never held during model inference or cache projection.
 type ledgerAccount struct {
-	admission *semaphore.Weighted
-	slots     *semaphore.Weighted
-	refs      int
+	admission  *semaphore.Weighted
+	slots      *semaphore.Weighted
+	refs       int
+	admissions int
 }
 
 var ledgerAccounts = make(map[int]*ledgerAccount)
 var ledgerAccountsMu sync.Mutex
+
+// LedgerAdmissionQueued tells the recovery worker when a user has fresh
+// requests waiting outside the pool. It is never a balance or limit check.
+func LedgerAdmissionQueued(userID int) bool {
+	ledgerAccountsMu.Lock()
+	defer ledgerAccountsMu.Unlock()
+	account := ledgerAccounts[userID]
+	return account != nil && account.admissions > 1
+}
 
 func enterLedgerAccount(ctx context.Context, userID int, initial bool) (func(), error) {
 	ledgerAccountsMu.Lock()
@@ -142,10 +152,16 @@ func enterLedgerAccount(ctx context.Context, userID int, initial bool) (func(), 
 		ledgerAccounts[userID] = account
 	}
 	account.refs++
+	if initial {
+		account.admissions++
+	}
 	ledgerAccountsMu.Unlock()
 	release := func() {
 		ledgerAccountsMu.Lock()
 		account.refs--
+		if initial {
+			account.admissions--
+		}
 		if account.refs == 0 {
 			delete(ledgerAccounts, userID)
 		}
@@ -368,13 +384,24 @@ func stageRequestSettlement(ctx context.Context, requestID string, payload Reque
 	}
 	hash := fmt.Sprintf("%x", sha256.Sum256(encoded))
 	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		claimed := tx.Model(&RequestSettlement{}).Where("request_id = ? AND state = ?", requestID, "reserved").Updates(map[string]any{"state": "pending", "payload": string(encoded), "payload_hash": hash, "actual_quota": payload.Actual, "log_payload": logPayload})
+		var row RequestSettlement
+		claim := tx.Model(&row).Where("request_id = ? AND state = ?", requestID, "reserved")
+		returning := common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL)
+		if returning {
+			claim = claim.Clauses(clause.Returning{Columns: []clause.Column{
+				{Name: "user_id"}, {Name: "token_id"}, {Name: "payload_hash"}, {Name: "realtime"}, {Name: "realtime_sequence"},
+			}})
+		}
+		claimed := claim.Updates(map[string]any{"state": "pending", "payload": string(encoded), "payload_hash": hash, "actual_quota": payload.Actual, "log_payload": logPayload})
 		if claimed.Error != nil {
 			return claimed.Error
 		}
-		var row RequestSettlement
-		if err := tx.First(&row, "request_id = ?", requestID).Error; err != nil {
-			return err
+		if !returning || claimed.RowsAffected == 0 {
+			// A lost commit acknowledgement must still verify the existing owner.
+			row = RequestSettlement{}
+			if err := tx.First(&row, "request_id = ?", requestID).Error; err != nil {
+				return err
+			}
 		}
 		if row.PayloadHash != hash || payload.Log != nil && (payload.Log.UserId != row.UserID || payload.Log.TokenId != row.TokenID) {
 			return ErrRequestSettlementConflict
@@ -481,12 +508,20 @@ func ApplyUserRequestSettlement(ctx context.Context, requestID string, userID in
 	var walletDelta, tokenDelta int64
 	var tokenKey string
 	err := accountLedgerTransaction(ctx, userID, func(tx *gorm.DB) error {
-		claim := tx.Model(&RequestSettlement{}).Where("request_id = ? AND state = ?", requestID, "pending").Update("state", "settled")
+		update := tx.Model(&row).Where("request_id = ? AND state = ?", requestID, "pending")
+		returning := common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL)
+		if returning {
+			update = update.Clauses(clause.Returning{})
+		}
+		claim := update.Update("state", "settled")
 		if claim.Error != nil {
 			return claim.Error
 		}
-		if err := tx.First(&row, "request_id = ?", requestID).Error; err != nil {
-			return err
+		if !returning || claim.RowsAffected == 0 {
+			row = RequestSettlement{}
+			if err := tx.First(&row, "request_id = ?", requestID).Error; err != nil {
+				return err
+			}
 		}
 		if userID != 0 && row.UserID != userID {
 			return ErrRequestSettlementConflict
@@ -603,20 +638,6 @@ func ApplyUserRequestSettlement(ctx context.Context, requestID string, userID in
 				return err
 			}
 		}
-		if payload.CountUsage && payload.ChannelID > 0 {
-			before, _, err := satelliteAccountingEntity(tx, "channel", payload.ChannelID, true)
-			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-				return err
-			}
-			if err == nil {
-				if err := recordSatelliteAccountingMutation(tx, before, 0, used, 0); err != nil {
-					return err
-				}
-				if err := writeSatelliteAccountingEntity(tx, before, 0, used, 0); err != nil {
-					return err
-				}
-			}
-		}
 		if payload.DailyQuota {
 			action := "settle"
 			if payload.Refund {
@@ -638,7 +659,26 @@ func ApplyUserRequestSettlement(ctx context.Context, requestID string, userID in
 			}
 			row.SubscriptionTotal, row.SubscriptionUsed = sub.AmountTotal, sub.AmountUsed
 		}
-		return tx.Model(&row).Select("wallet_quota", "free_quota", "subscription_total", "subscription_used").Updates(&row).Error
+		if err := tx.Model(&row).Select("wallet_quota", "free_quota", "subscription_total", "subscription_used").Updates(&row).Error; err != nil {
+			return err
+		}
+		// The channel is shared by different accounts. Take its row lock
+		// last, after the account-specific daily ledger and funding work.
+		if payload.CountUsage && payload.ChannelID > 0 {
+			before, _, err := satelliteAccountingEntity(tx, "channel", payload.ChannelID, true)
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			if err == nil {
+				if err := recordSatelliteAccountingMutation(tx, before, 0, used, 0); err != nil {
+					return err
+				}
+				if err := writeSatelliteAccountingEntity(tx, before, 0, used, 0); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err

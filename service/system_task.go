@@ -583,7 +583,8 @@ func logSystemTaskLockError(ctx context.Context, task *model.SystemTask, err err
 func recoverRequestSettlements(ctx context.Context, cursor model.RequestSettlementCursor) model.RequestSettlementCursor {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rows, next, err := model.PendingRequestSettlements(ctx, cursor, 64)
+	const pageSize = 64
+	rows, next, err := model.PendingRequestSettlements(ctx, cursor, pageSize)
 	if err != nil {
 		logger.LogWarn(ctx, "request settlement recovery query failed")
 		return cursor
@@ -591,15 +592,34 @@ func recoverRequestSettlements(ctx context.Context, cursor model.RequestSettleme
 	if len(rows) == 0 {
 		return model.RequestSettlementCursor{}
 	}
+	// Shrink a full recovery page only when it competes with live requests
+	// from a single account. A mixed page must still reach the other users.
+	// The cursor advances only for attempted rows, including on cancellation.
+	if len(rows) == pageSize && model.LedgerAdmissionQueued(rows[0].UserID) {
+		sameOwner := true
+		for i := range rows {
+			if rows[i].UserID != rows[0].UserID {
+				sameOwner = false
+				break
+			}
+		}
+		if sameOwner {
+			rows = rows[:8]
+		}
+	}
 	cursor = next
 	for _, row := range rows {
 		if ctx.Err() != nil {
 			return cursor
 		}
 		cursor.After = row.RequestID
-		if _, err := model.ApplyUserRequestSettlement(ctx, row.RequestID, row.UserID); err != nil {
-			logger.LogWarn(ctx, "request financial settlement remains pending: "+row.RequestID)
-			continue
+		// Settled rows only need delivery. Delivery re-reads the committed
+		// state and validates the payload hash and actual charge itself.
+		if row.State == "pending" {
+			if _, err := model.ApplyUserRequestSettlement(ctx, row.RequestID, row.UserID); err != nil {
+				logger.LogWarn(ctx, "request financial settlement remains pending: "+row.RequestID)
+				continue
+			}
 		}
 		if err := model.DeliverRequestSettlementLog(ctx, row.RequestID); err != nil {
 			logger.LogWarn(ctx, "request consumption log delivery remains pending: "+row.RequestID)
