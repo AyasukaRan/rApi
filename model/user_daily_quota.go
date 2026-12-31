@@ -335,18 +335,19 @@ func applyDailyQuotaOperation(tx *gorm.DB, nodeID string, op DailyQuotaOperation
 	return applyDailyQuotaForLockedUser(tx, nodeID, op, &user, alreadyAdmitted, local)
 }
 
-// Only a current local observation with no daily limit can publish its final
-// first revision in the initial INSERT. A rollback also removes that revision.
-func (op DailyQuotaOperation) initialObservation(user *User) bool {
-	return op.Action == "observe" && op.Revision == 1 && !op.Retain && user.DailyQuotaLimit == 0 &&
+// A new reservation and its outbox can be inserted in their final shape.
+// Both are still uncommitted until the locked daily, channel and funding
+// checks succeed. A conflicting identity always follows the replay path.
+func (op DailyQuotaOperation) initialAdmission(user *User) bool {
+	return (op.Action == "reserve" || op.Action == "observe" && user.DailyQuotaLimit == 0) && op.Revision == 1 && !op.Retain &&
 		common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL) &&
 		DailyQuotaDay(op.StartedAt) == DailyQuotaDay(time.Now().Unix())
 }
 
-// A successful initial observation leaves previous at revision zero so the
+// A successful initial insert leaves previous at revision zero so the
 // existing budget checks and both aggregate updates still run exactly once.
 // A conflict always reads the locked row, including the original owner's ACK.
-func lockDailyQuotaRecord[T DailyQuotaRequest | DailyQuotaOutbox](tx *gorm.DB, previous, observation *T, action, predicate string, args ...any) (bool, error) {
+func lockDailyQuotaRecord[T DailyQuotaRequest | DailyQuotaOutbox](tx *gorm.DB, previous, initial *T, action, predicate string, args ...any) (bool, error) {
 	satellitePG := common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL)
 	if satellitePG && (action == "settle" || action == "release") {
 		return false, lockLedgerAggregate(tx, previous, predicate, args...)
@@ -356,9 +357,9 @@ func lockDailyQuotaRecord[T DailyQuotaRequest | DailyQuotaOutbox](tx *gorm.DB, p
 	row := previous
 	if returning {
 		insert = insert.Clauses(clause.Returning{})
-		if observation != nil {
-			initial := *observation
-			row = &initial
+		if initial != nil {
+			fresh := *initial
+			row = &fresh
 		}
 	}
 	result := insert.Create(row)
@@ -366,10 +367,10 @@ func lockDailyQuotaRecord[T DailyQuotaRequest | DailyQuotaOutbox](tx *gorm.DB, p
 		return false, result.Error
 	}
 	if returning && result.RowsAffected == 1 {
-		if observation != nil && *row != *observation {
+		if initial != nil && *row != *initial {
 			return false, ErrDailyQuotaUnavailable
 		}
-		return observation != nil, nil
+		return initial != nil, nil
 	}
 	return false, lockForUpdate(tx).Where(predicate, args...).First(previous).Error
 }
@@ -382,7 +383,7 @@ func applyDailyQuotaForLockedUser(tx *gorm.DB, nodeID string, op DailyQuotaOpera
 	}
 	day := DailyQuotaDay(op.StartedAt)
 	var previous DailyQuotaRequest
-	var insertedObservation bool
+	var insertedAdmission bool
 	if day < DailyQuotaDay(time.Now().Unix())-30*86400 && !op.Retain {
 		// Expired unknown identities remain ignored. A missing-row lock here
 		// is safe because this branch never inserts that identity afterward.
@@ -396,12 +397,12 @@ func applyDailyQuotaForLockedUser(tx *gorm.DB, nodeID string, op DailyQuotaOpera
 	} else {
 		previous = DailyQuotaRequest{NodeID: nodeID, RequestID: op.RequestID, UserID: op.UserID, Day: day}
 		var initial *DailyQuotaRequest
-		if local && !alreadyAdmitted && op.initialObservation(user) {
+		if local && !alreadyAdmitted && op.initialAdmission(user) {
 			initial = &DailyQuotaRequest{NodeID: nodeID, RequestID: op.RequestID, UserID: op.UserID, ChannelID: op.ChannelID, Day: day, Revision: 1,
 				Action: op.Action, Amount: op.Amount, Reserved: op.Amount, NodeRevision: 1, NodeReserved: op.Amount}
 		}
 		var err error
-		insertedObservation, err = lockDailyQuotaRecord(tx, &previous, initial, op.Action, "node_id = ? AND request_id = ?", nodeID, op.RequestID)
+		insertedAdmission, err = lockDailyQuotaRecord(tx, &previous, initial, op.Action, "node_id = ? AND request_id = ?", nodeID, op.RequestID)
 		if err != nil {
 			return err
 		}
@@ -466,16 +467,15 @@ func applyDailyQuotaForLockedUser(tx *gorm.DB, nodeID string, op DailyQuotaOpera
 	if err := applyDailyQuotaTotals(tx, nodeID, op, user, day, usedDelta, reservedDelta, channelUsed, channelReserved, local, alreadyAdmitted); err != nil {
 		return err
 	}
-	if insertedObservation {
+	if insertedAdmission {
 		return nil
 	}
 	record := DailyQuotaRequest{NodeID: nodeID, RequestID: op.RequestID, UserID: op.UserID, ChannelID: op.ChannelID, Day: day, Revision: op.Revision, Action: op.Action, Amount: op.Amount, Reserved: reserved, Retain: op.Retain || previous.Retain, NodeRevision: op.Revision, NodeUsed: used, NodeReserved: reserved}
 	return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "node_id"}, {Name: "request_id"}}, DoUpdates: clause.AssignmentColumns([]string{"revision", "action", "channel_id", "amount", "reserved", "retain", "node_revision", "node_used", "node_reserved"})}).Create(&record).Error
 }
 
-// Only already-admitted use and observations may update the existing
-// totals without reading the budget. The request identity and the user's row
-// are locked before this call. New limits always take the full admission path.
+// The request identity and user are locked. Enforce the daily cap on the
+// current total, including other nodes, before advancing any projection.
 func applyDailyQuotaTotals(tx *gorm.DB, nodeID string, op DailyQuotaOperation, user *User, day, usedDelta, reservedDelta, channelUsed, channelReserved int64, local, alreadyAdmitted bool) error {
 	// A channel cap is independent of the global cap, including on accounts
 	// which only observe their overall spend. Check it under the user lock
@@ -500,13 +500,24 @@ func applyDailyQuotaTotals(tx *gorm.DB, nodeID string, op DailyQuotaOperation, u
 			}
 		}
 	}
-	if !enforce && local && common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+	if local && common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
 		// Update in the original order in one round trip. Bound the operands
 		// before addition, including the negative delta on release. Never leave
 		// a partial update committed if the second total is missing or invalid.
 		const limit = int64(common.MaxWalletQuota)
 		userTable := clause.Table{Name: tx.NamingStrategy.TableName("UserDailyQuota")}
 		nodeTable := clause.Table{Name: tx.NamingStrategy.TableName("DailyQuotaNodeUsage")}
+		// The UPDATE locks and tests the same version. If it does not match,
+		// no projection changed. Fall through for a precise denial or to
+		// initialize a missing aggregate under the ordinary locking protocol.
+		budgetCheck := gorm.Expr("TRUE")
+		if enforce {
+			capacity := int64(user.DailyQuotaLimit)
+			budgetCheck = gorm.Expr(`used + external_used < ?
+				AND reserved + external_reserved <= ? - (used + external_used)
+				AND ? <= ? - (used + external_used) - (reserved + external_reserved)`,
+				capacity, capacity, reservedDelta, capacity)
+		}
 		// The channel projection adds no SQL round trip for an existing
 		// bucket. Initialize an absent bucket only after the other two rows
 		// were updated, within the same user lock.
@@ -523,6 +534,7 @@ func applyDailyQuotaTotals(tx *gorm.DB, nodeID string, op DailyQuotaOperation, u
 			UPDATE ? SET used = used + ?, reserved = reserved + ?, revision = revision + 1
 			WHERE user_id = ? AND day = ? AND revision BETWEEN 0 AND ?
 			AND used BETWEEN ? AND ? AND reserved BETWEEN ? AND ?
+			AND (?)
 			AND EXISTS (SELECT 1 FROM ? WHERE node_id = ? AND user_id = ? AND day = ?)
 			RETURNING user_id
 		), node AS (
@@ -533,7 +545,7 @@ func applyDailyQuotaTotals(tx *gorm.DB, nodeID string, op DailyQuotaOperation, u
 		), channel AS (?) SELECT (SELECT count(*) FROM account), (SELECT count(*) FROM node), (SELECT count(*) FROM channel)`,
 			userTable, usedDelta, reservedDelta, op.UserID, day, int64(math.MaxInt64-2),
 			-limit-min(usedDelta, 0), limit-max(usedDelta, 0), max(-reservedDelta, 0), limit-max(reservedDelta, 0),
-			nodeTable, nodeID, op.UserID, day,
+			budgetCheck, nodeTable, nodeID, op.UserID, day,
 			nodeTable, usedDelta, reservedDelta, nodeID, day,
 			-limit-min(usedDelta, 0), limit-max(usedDelta, 0), max(-reservedDelta, 0), limit-max(reservedDelta, 0),
 			channelUpdate,
@@ -653,11 +665,11 @@ func stageDailyQuotaWithAccount(tx *gorm.DB, op DailyQuotaOperation, locked *Sat
 func stageDailyQuotaForLockedUser(tx *gorm.DB, op DailyQuotaOperation, user *User) (DailyQuotaOperation, error) {
 	previous := DailyQuotaOutbox{RequestID: op.RequestID, UserID: op.UserID, StartedAt: op.StartedAt}
 	var initial *DailyQuotaOutbox
-	if op.initialObservation(user) {
+	if op.initialAdmission(user) {
 		initial = &DailyQuotaOutbox{RequestID: op.RequestID, UserID: op.UserID, ChannelID: op.ChannelID, StartedAt: op.StartedAt, Revision: 1,
 			Action: op.Action, Amount: op.Amount, Pending: true, LocalRevision: 1}
 	}
-	insertedObservation, err := lockDailyQuotaRecord(tx, &previous, initial, op.Action, "request_id = ?", op.RequestID)
+	insertedAdmission, err := lockDailyQuotaRecord(tx, &previous, initial, op.Action, "request_id = ?", op.RequestID)
 	if err != nil {
 		return op, err
 	}
@@ -680,7 +692,7 @@ func stageDailyQuotaForLockedUser(tx *gorm.DB, op DailyQuotaOperation, user *Use
 	if err := applyDailyQuotaForLockedUser(tx, DailyQuotaNodeID(), op, user, false, true); err != nil {
 		return op, err
 	}
-	if insertedObservation {
+	if insertedAdmission {
 		return op, nil
 	}
 	row := DailyQuotaOutbox{RequestID: op.RequestID, UserID: op.UserID, ChannelID: op.ChannelID, StartedAt: op.StartedAt, Revision: op.Revision, Action: op.Action, Amount: op.Amount, Pending: true, Retain: op.Retain, LocalRevision: op.Revision}

@@ -975,6 +975,11 @@ func TestSatelliteAccountLedgerAdmission(t *testing.T) {
 		b, err := enterLedgerAccount(t.Context(), 7, false)
 		require.NoError(t, err)
 		defer b()
+		err = snapshotTransaction(t.Context(), 7, true, func(*gorm.DB) error {
+			t.Fatal("reconciliation must wait outside SQL while both account slots are occupied")
+			return nil
+		})
+		require.ErrorIs(t, err, errLedgerSyncDeferred)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		waiters := make(chan error, 3)
@@ -1133,7 +1138,7 @@ func TestRequestSettlementDatabaseMatrix(t *testing.T) {
 			common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
 			initCol()
 			t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
-			tables := []any{&RequestSettlement{}, &SatelliteLogReceipt{}, &SatelliteLogOutbox{}, &SatelliteAccountingState{}, &SubscriptionPreConsumeRecord{}, &UserSubscription{}, &SubscriptionPlan{}, &User{}, &Token{}, &Channel{}, &Log{}, &UserDailyQuota{}, &DailyQuotaNodeUsage{}, &DailyQuotaChannelUsage{}, &DailyQuotaRequest{}, &DailyQuotaOutbox{}, &RequestRealtimeReceipt{}}
+			tables := []any{&RequestSettlement{}, &SatelliteLogReceipt{}, &SatelliteLogOutbox{}, &SatelliteAccountingState{}, &SubscriptionPreConsumeRecord{}, &UserSubscription{}, &SubscriptionPlan{}, &User{}, &Token{}, &Channel{}, &Log{}, &UserDailyQuota{}, &DailyQuotaNodeUsage{}, &DailyQuotaChannelUsage{}, &DailyQuotaRequest{}, &DailyQuotaOutbox{}, &DailyQuotaHistoryState{}, &RequestRealtimeReceipt{}}
 			require.NoError(t, db.Migrator().DropTable(tables...))
 			require.NoError(t, db.AutoMigrate(tables[1:len(tables)-1]...))
 			legacy := createReserveTestUser(t, 123)
@@ -1623,6 +1628,51 @@ func TestRequestSettlementDatabaseMatrix(t *testing.T) {
 				require.NoError(t, db.First(&rolledBack, "user_id = ? AND day = ?", other.Id, DailyQuotaDay(now)).Error)
 				assert.Zero(t, rolledBack.Reserved)
 				assert.EqualValues(t, 1, rolledBack.Revision)
+
+				// Local spend 7 + external spend 20 + external holds 3 leave 10.
+				// A refused first reservation must not publish either identity.
+				require.NoError(t, MarkDailyQuotaProjectionReady(ctx))
+				require.NoError(t, db.Model(&User{}).Where("id = ?", user.Id).Update("daily_quota_limit", 40).Error)
+				require.NoError(t, ApplyDailyQuotaSnapshot(ctx, &DailyQuotaSnapshot{
+					Day: DailyQuotaDay(now), ObservedAt: now, Ready: true,
+					Users: []DailyQuotaAnchor{{UserID: user.Id, Revision: 1, Used: 20, Reserved: 3}},
+				}))
+				op := DailyQuotaOperation{UserID: user.Id, RequestID: "capped", ChannelID: 11, StartedAt: now, Action: "reserve", Amount: 11}
+				_, err = StageDailyQuota(ctx, op)
+				require.ErrorIs(t, err, ErrDailyQuotaExceeded)
+				for _, table := range []any{&DailyQuotaRequest{}, &DailyQuotaOutbox{}} {
+					require.NoError(t, db.Model(table).Where("request_id = ?", op.RequestID).Count(&count).Error)
+					assert.Zero(t, count)
+				}
+				op.Amount = 10
+				oldPolicy := publishedChannelDaily.Swap(&channelDailyPolicy{user.Id: {11: 9}})
+				t.Cleanup(func() { publishedChannelDaily.Store(oldPolicy) })
+				_, err = StageDailyQuota(ctx, op)
+				require.ErrorIs(t, err, ErrChannelDailyQuotaExceeded)
+				publishedChannelDaily.Store(&channelDailyPolicy{user.Id: {11: 10}})
+				placed, err := StageDailyQuota(ctx, op)
+				require.NoError(t, err)
+				require.EqualValues(t, 1, placed.Revision)
+				require.NoError(t, AcknowledgeDailyQuotaOperation(ctx, placed.RequestID, placed.Revision))
+				again, err := StageDailyQuota(ctx, op)
+				require.NoError(t, err)
+				assert.Equal(t, placed, again)
+				var acknowledged DailyQuotaOutbox
+				require.NoError(t, db.First(&acknowledged, "request_id = ?", placed.RequestID).Error)
+				assert.False(t, acknowledged.Pending)
+				publishedChannelDaily.Store(oldPolicy)
+				op.RequestID, op.Amount = "capped-excess", 1
+				_, err = StageDailyQuota(ctx, op)
+				require.ErrorIs(t, err, ErrDailyQuotaExceeded)
+				var total UserDailyQuota
+				require.NoError(t, db.First(&total, "user_id = ? AND day = ?", user.Id, DailyQuotaDay(now)).Error)
+				assert.EqualValues(t, 7, total.Used)
+				assert.EqualValues(t, 10, total.Reserved)
+				assert.EqualValues(t, 3, total.Revision)
+				used, held, err := channelDailyBudget(db, user.Id, placed.ChannelID, DailyQuotaDay(now), false)
+				require.NoError(t, err)
+				assert.Zero(t, used)
+				assert.EqualValues(t, 10, held)
 			})
 			t.Run("terminal_intent", func(t *testing.T) { testRequestSettlementIntents(t, db, separateLogs) })
 			t.Run("observed_terminal", func(t *testing.T) { testObservedRequestTerminals(t, db, separateLogs) })

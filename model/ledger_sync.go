@@ -43,7 +43,7 @@ func applyLedgerSnapshots[T any](ctx context.Context, items []T, owner func(T) i
 				retry = append(retry, item)
 				continue
 			}
-			err := snapshotTransaction(ctx, func(tx *gorm.DB) error {
+			err := snapshotTransaction(ctx, id, pass == 3, func(tx *gorm.DB) error {
 				return apply(tx, item)
 			})
 			if errors.Is(err, errLedgerSyncDeferred) {
@@ -68,7 +68,20 @@ func applyLedgerSnapshots[T any](ctx context.Context, items []T, owner func(T) i
 	return nil
 }
 
-func snapshotTransaction(ctx context.Context, apply func(*gorm.DB) error) error {
+func snapshotTransaction(ctx context.Context, userID int, final bool, apply func(*gorm.DB) error) error {
+	// Under sustained load a short SQL lock timeout alone may never land
+	// between two charges. On the last pass join this user's existing FIFO
+	// before borrowing a connection. This is reconciliation, not admission.
+	if final && userID > 0 {
+		wait, cancel := context.WithTimeoutCause(ctx, 250*time.Millisecond, errLedgerSyncDeferred)
+		leave, err := enterLedgerAccount(wait, userID, false)
+		cause := context.Cause(wait)
+		cancel()
+		if err != nil {
+			return cause
+		}
+		defer leave()
+	}
 	defer ledgerstats.ObserveSync(time.Now())
 	// MySQL 5.7 has no NOWAIT. Bound the background operation itself without
 	// changing connection-wide settings or any user's transaction deadline.
@@ -76,7 +89,12 @@ func snapshotTransaction(ctx context.Context, apply func(*gorm.DB) error) error 
 	defer cancel()
 	err := DB.WithContext(work).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).Transaction(func(tx *gorm.DB) error {
 		if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-			if err := tx.Exec("SET LOCAL lock_timeout = '12ms'").Error; err != nil {
+			timeout := "SET LOCAL lock_timeout = '12ms'"
+			if final {
+				// One foreground transaction can still own the other slot.
+				timeout = "SET LOCAL lock_timeout = '180ms'"
+			}
+			if err := tx.Exec(timeout).Error; err != nil {
 				return err
 			}
 		}
