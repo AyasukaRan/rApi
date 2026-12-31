@@ -233,7 +233,7 @@ func dailyAdmissionTransaction(ctx context.Context, op DailyQuotaOperation, init
 	if limit := UserChannelDailyLimit(op.UserID, op.ChannelID); initial && limit > 0 && channelQuotaWouldReject(DB.WithContext(ctx), op, limit) {
 		return ErrChannelDailyQuotaExceeded
 	}
-	return DB.WithContext(ctx).Transaction(fn)
+	return ledgerTransaction(ctx, fn)
 }
 
 // Funding and budget admission use the same locked account. An error while

@@ -3,16 +3,19 @@ package model
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/jackc/pgx/v5"
 	"github.com/shopspring/decimal"
 	"golang.org/x/sync/semaphore"
 	"gorm.io/gorm"
@@ -248,7 +251,52 @@ func accountLedgerTransaction(ctx context.Context, userID int, fn func(*gorm.DB)
 		}
 		defer leave()
 	}
-	return DB.WithContext(ctx).Transaction(fn)
+	return ledgerTransaction(ctx, fn)
+}
+
+// pgx accepts an execution mode before a statement's bound parameters.
+// Keep the same SQL transaction, connection and commit/rollback owner.
+// Only explicitly direct PostgreSQL satellites opt in. Transaction poolers
+// and non-ledger queries must retain the gateway's usual simple protocol.
+type directLedgerTx struct{ gorm.Tx }
+
+func ledgerStatementArgs(query string, args []any) []any {
+	// An additive migration can change the shape of a wildcard result
+	// while an older gateway is still draining on the same database.
+	if len(args) == 0 || strings.HasPrefix(query, "SELECT *") || strings.Contains(query, "RETURNING *") {
+		return args
+	}
+	bound := make([]any, len(args)+1)
+	bound[0] = pgx.QueryExecModeCacheStatement
+	copy(bound[1:], args)
+	return bound
+}
+
+func (tx *directLedgerTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return tx.Tx.ExecContext(ctx, query, ledgerStatementArgs(query, args)...)
+}
+
+func (tx *directLedgerTx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return tx.Tx.QueryContext(ctx, query, ledgerStatementArgs(query, args)...)
+}
+
+func (tx *directLedgerTx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return tx.Tx.QueryRowContext(ctx, query, ledgerStatementArgs(query, args)...)
+}
+
+func ledgerTransaction(ctx context.Context, fn func(*gorm.DB) error) error {
+	db := DB.WithContext(ctx)
+	if !common.UsingMainDatabase(common.DatabaseTypePostgreSQL) || !common.IsSatellite() || os.Getenv("SATELLITE_DIRECT_PG_LEDGER_CACHE") != "true" {
+		return db.Transaction(fn)
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if conn, ok := tx.Statement.ConnPool.(gorm.Tx); ok {
+			// Clone GORM's statement before setting a transaction-local mode.
+			tx = tx.Session(&gorm.Session{Context: ctx, NewDB: true})
+			tx.Statement.ConnPool = &directLedgerTx{Tx: conn}
+		}
+		return fn(tx)
+	})
 }
 
 // RequestSettlementEnabled only opts new sessions in; recovery is independent.
@@ -452,7 +500,7 @@ func stageRequestSettlement(ctx context.Context, requestID string, payload Reque
 		return err
 	}
 	hash := fmt.Sprintf("%x", sha256.Sum256(encoded))
-	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return ledgerTransaction(ctx, func(tx *gorm.DB) error {
 		var row RequestSettlement
 		claim := tx.Model(&row).Where("request_id = ? AND state = ?", requestID, "reserved")
 		returning := common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL)

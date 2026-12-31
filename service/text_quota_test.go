@@ -515,6 +515,7 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 				t.Setenv("SATELLITE_ROLE", "satellite")
 				t.Setenv("SATELLITE_NODE_ID", "test-admission")
 				t.Setenv("REQUEST_SETTLEMENT_ENABLED", "true")
+				t.Setenv("SATELLITE_DIRECT_PG_LEDGER_CACHE", "false")
 				previousDaily, previousBatch, previousRedis := dailyQuotaAccounting.Swap(true), common.BatchUpdateEnabled, common.RedisEnabled
 				common.BatchUpdateEnabled, common.RedisEnabled = false, false
 				t.Cleanup(func() {
@@ -546,6 +547,14 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 				assert.True(t, info.DailyQuotaTracked)
 				t.Logf("admission SQL statements=%d BEGIN=%d COMMIT=%d", work.queries.Load(), work.begins.Load(), work.commits.Load())
 				assert.EqualValues(t, 1, work.commits.Load(), "the wallet, token and daily reservation must commit together")
+				// This fixture has one physical connection in simple mode.
+				// Transaction-pool users must never acquire a named statement.
+				var preparedBefore int64
+				if dialect.name == common.DatabaseTypePostgreSQL {
+					require.NoError(t, db.Raw("SELECT count(*) FROM pg_prepared_statements").Scan(&preparedBefore).Error)
+					require.Zero(t, preparedBefore)
+				}
+				t.Setenv("SATELLITE_DIRECT_PG_LEDGER_CACHE", "true")
 				_, apiErr = call(id, 10)
 				require.Nil(t, apiErr, "replaying the same identity must not reserve again")
 				_, apiErr = call(id+"-token", 6)
@@ -593,6 +602,18 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 				assert.Equal(t, 90, u.Quota)
 				require.NoError(t, db.First(&token, token.Id).Error)
 				assert.Equal(t, 5, token.RemainQuota)
+				if dialect.name == common.DatabaseTypePostgreSQL {
+					var preparedAfter int64
+					require.NoError(t, db.Raw("SELECT count(*) FROM pg_prepared_statements").Scan(&preparedAfter).Error)
+					require.Greater(t, preparedAfter, preparedBefore)
+					// Even after caching ledger transactions, ordinary queries
+					// on the very same connection still use simple protocol.
+					var ordinary, afterRead int64
+					require.NoError(t, db.Raw("SELECT ?::bigint", 37).Scan(&ordinary).Error)
+					assert.EqualValues(t, 37, ordinary)
+					require.NoError(t, db.Raw("SELECT count(*) FROM pg_prepared_statements").Scan(&afterRead).Error)
+					assert.Equal(t, preparedAfter, afterRead)
+				}
 			})
 			t.Run("durable_requests", func(t *testing.T) { runDurableRequestAccountingCases(t, db, logDB) })
 			t.Run("recovery_cursor", func(t *testing.T) { runRequestSettlementRecoveryCases(t, db) })
