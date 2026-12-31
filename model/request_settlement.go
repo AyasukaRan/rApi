@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/ledgerstats"
 	"github.com/jackc/pgx/v5"
 	"github.com/shopspring/decimal"
 	"golang.org/x/sync/semaphore"
@@ -170,7 +171,11 @@ func WaitForLedgerCapacity(ctx context.Context, userID int) (time.Duration, erro
 	case <-ready:
 		return time.Since(start), ctx.Err()
 	case <-wait.Done():
-		return time.Since(start), context.Cause(wait)
+		elapsed := time.Since(start)
+		if errors.Is(context.Cause(wait), ErrAccountAdmissionBusy) {
+			ledgerstats.ObserveQueue(elapsed)
+		}
+		return elapsed, context.Cause(wait)
 	}
 }
 
@@ -285,6 +290,7 @@ func (tx *directLedgerTx) QueryRowContext(ctx context.Context, query string, arg
 }
 
 func ledgerTransaction(ctx context.Context, fn func(*gorm.DB) error) error {
+	defer ledgerstats.ObserveTransaction(time.Now())
 	db := DB.WithContext(ctx)
 	if !common.UsingMainDatabase(common.DatabaseTypePostgreSQL) || !common.IsSatellite() || os.Getenv("SATELLITE_DIRECT_PG_LEDGER_CACHE") != "true" {
 		return db.Transaction(fn)
@@ -381,8 +387,11 @@ func ReserveRequestSettlement(ctx context.Context, spec RequestReservation) (*Re
 			return nil
 		}
 		var user User
-		if err := lockForUpdate(tx).Select("id", "quota", "used_quota", "request_count", "daily_quota_limit", "daily_quota_revision").First(&user, spec.UserID).Error; err != nil {
-			return err
+		lockStart := time.Now()
+		lockErr := lockForUpdate(tx).Select("id", "quota", "used_quota", "request_count", "daily_quota_limit", "daily_quota_revision").First(&user, spec.UserID).Error
+		ledgerstats.ObserveLock(lockStart)
+		if lockErr != nil {
+			return lockErr
 		}
 		if spec.DailyQuota {
 			if err := stageDailyAdmission(tx, daily, &user); err != nil {
@@ -673,7 +682,9 @@ func ApplyUserRequestSettlement(ctx context.Context, requestID string, userID in
 				return ErrRequestSettlementConflict
 			}
 		}
+		lockStart := time.Now()
 		before, _, err := satelliteAccountingEntity(tx, "user", row.UserID, true)
+		ledgerstats.ObserveLock(lockStart)
 		if err != nil {
 			return err
 		}

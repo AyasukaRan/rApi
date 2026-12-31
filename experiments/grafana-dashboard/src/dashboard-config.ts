@@ -34,6 +34,10 @@ export const monitoringMetricNames = [
   "monitor_process_cpu_cores",
   "monitor_container_cpu_cores",
   "monitor_container_memory_working_set_bytes",
+  "monitor_ledger_queue_p95_ms",
+  "monitor_ledger_transaction_p95_ms",
+  "monitor_ledger_account_lock_p95_ms",
+  "monitor_cpu_steal_percent",
   "monitor_cache_read_tps",
   "monitor_cache_write_tps",
   "monitor_cache_hit_percent",
@@ -61,6 +65,8 @@ export function isNodeWideMetric(metric: string): boolean {
   return (
     metric === "monitor_active_requests" ||
     metric === "monitor_collector_up" ||
+    metric === "monitor_cpu_steal_percent" ||
+    metric.startsWith("monitor_ledger_") ||
     isContainerMetric(metric) ||
     metric.startsWith("monitor_process_") ||
     metric.startsWith("monitor_network_")
@@ -166,6 +172,10 @@ export const metricLabels: Record<MetricName, string> = {
   monitor_process_resident_memory_bytes: "Resident memory",
   monitor_process_heap_bytes: "Heap memory",
   monitor_process_cpu_cores: "CPU cores used",
+  monitor_ledger_queue_p95_ms: "Billing queue P95",
+  monitor_ledger_transaction_p95_ms: "Ledger transaction P95",
+  monitor_ledger_account_lock_p95_ms: "Account lock acquisition P95",
+  monitor_cpu_steal_percent: "CPU steal time",
   monitor_container_cpu_cores: "Container CPU cores used",
   monitor_container_memory_working_set_bytes: "Container memory working set",
   monitor_cache_read_tps: "Cache read throughput",
@@ -699,6 +709,47 @@ export function withChannelKeyReport(dashboard: DashboardConfig): DashboardConfi
   return { ...dashboard, panels };
 }
 
+// Only extend existing monitoring layouts. Reuse their node visibility and
+// filters, never grant node access or overwrite a user's customized panels.
+export function withLedgerHealthPanels(dashboard: DashboardConfig): DashboardConfig {
+  const source = dashboard.panels.find(
+    (panel) =>
+      panel.type === "timeseries" &&
+      panel.targets.some(
+        (target) => target.metric === "monitor_collector_up" && !target.hide && !target.instant,
+      ),
+  );
+  if (!source) return dashboard;
+  const scope = source.targets.find(
+    (t) => t.metric === "monitor_collector_up" && !t.hide && !t.instant,
+  );
+  if (!scope || (scope.groupBy && scope.groupBy !== "node")) return dashboard;
+  const existing = new Set(dashboard.panels.flatMap((p) => p.targets.map((t) => t.metric)));
+  const metrics = [
+    "monitor_ledger_queue_p95_ms",
+    "monitor_ledger_transaction_p95_ms",
+    "monitor_ledger_account_lock_p95_ms",
+    "monitor_cpu_steal_percent",
+  ] as const;
+  const missing = metrics.filter((m) => !existing.has(m));
+  if (!missing.length || dashboard.panels.length + missing.length > 48) return dashboard;
+  const y = Math.max(0, ...dashboard.panels.map(({ gridPos }) => gridPos.y + gridPos.h));
+  if (y > 100_000) return dashboard;
+  const ids = new Set(dashboard.panels.map((p) => p.id));
+  let id = 1;
+  const additions = missing.map((metric, i) => {
+    while (ids.has(id)) id++;
+    const width = 24 / missing.length;
+    return {
+      ...createPanel(id++, "timeseries", i18n.t(metricLabels[metric])),
+      gridPos: { x: i * width, y, w: width, h: 8 },
+      targets: [{ ...scope, refId: "A", metric }],
+      description: i18n.t("Node-wide metrics; model and channel filters do not apply."),
+    };
+  });
+  return withMonitoringTotals({ ...dashboard, panels: [...dashboard.panels, ...additions] });
+}
+
 export function createDashboard(
   title: string,
   canReadChannels = false,
@@ -959,5 +1010,5 @@ export function createDashboard(
       ),
     ],
   });
-  return withNetThroughputPanels(dashboard, "below-throughput");
+  return withLedgerHealthPanels(withNetThroughputPanels(dashboard, "below-throughput"));
 }

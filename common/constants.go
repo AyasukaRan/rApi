@@ -5,6 +5,7 @@ import (
 	//"os"
 	//"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -109,6 +110,9 @@ var LogRequestBodyEnabled = false
 // that is fetched on demand. Off by default: one traced request can be
 // megabytes, and the payloads contain whatever users send.
 var RequestTraceEnabled = false
+
+// A site-wide minimum. Per-account overrides remain in place when it is disabled.
+var RequestTraceErrorsOnlyEnabled atomic.Bool
 
 // RequestTraceRetentionDays bounds how long traces are kept. They expire on
 // their own schedule rather than with the usage logs, because on SQL engines

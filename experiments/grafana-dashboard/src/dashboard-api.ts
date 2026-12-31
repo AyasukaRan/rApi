@@ -4,6 +4,7 @@ import { requireServerSuccess } from "@/lib/server-error-message";
 import {
   withCacheHitPercentiles,
   withChannelKeyReport,
+  withLedgerHealthPanels,
   withMonitoringTotals,
   withNetThroughputPanels,
   type DashboardConfig,
@@ -23,10 +24,12 @@ export async function loadDashboard(signal?: AbortSignal): Promise<DashboardEnve
   return envelope.dashboard
     ? {
         ...envelope,
-        dashboard: withNetThroughputPanels(
-          withCacheHitPercentiles(
-            withMonitoringTotals(
-              withChannelKeyReport(migrateLedgerBillingTotals(envelope.dashboard)),
+        dashboard: withLedgerHealthPanels(
+          withNetThroughputPanels(
+            withCacheHitPercentiles(
+              withMonitoringTotals(
+                withChannelKeyReport(migrateLedgerBillingTotals(envelope.dashboard)),
+              ),
             ),
           ),
         ),

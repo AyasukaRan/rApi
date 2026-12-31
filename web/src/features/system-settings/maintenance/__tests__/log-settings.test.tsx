@@ -44,6 +44,7 @@ function Fixture() {
             LogConsumeEnabled: true,
             LogRequestBodyEnabled: false,
             RequestTraceEnabled: false,
+            RequestTraceErrorsOnlyEnabled: false,
             RequestTraceRetentionDays: 3,
             RequestTraceMaxBytes: 1048576,
             'log_setting.user_export_enabled': true,
@@ -96,7 +97,12 @@ test('the page shows the log modules in order, each with its own controls', asyn
     'Server Log Management',
   ])
   const recording = screen.getByRole('group', { name: 'Log recording' })
-  expect(within(recording).getAllByRole('switch')).toHaveLength(3)
+  expect(within(recording).getAllByRole('switch')).toHaveLength(4)
+  expect(
+    within(recording).getByRole('switch', {
+      name: 'Keep only failed traces for all users',
+    })
+  ).toHaveAttribute('aria-disabled', 'true')
   expect(
     within(recording).getByRole('switch', { name: 'Record quota usage' })
   ).toBeVisible()
@@ -190,8 +196,11 @@ test('saving trace controls preserves them alongside the new log export settings
   await user.click(
     screen.getByRole('switch', { name: 'Record request content' })
   )
+  await user.click(screen.getByRole('switch', { name: 'Request tracing' }))
   await user.click(
-    screen.getByRole('switch', { name: 'Record the full request trace' })
+    screen.getByRole('switch', {
+      name: 'Keep only failed traces for all users',
+    })
   )
   fireEvent.change(
     screen.getByRole('spinbutton', { name: 'Trace retention (days)' }),
@@ -203,10 +212,11 @@ test('saving trace controls preserves them alongside the new log export settings
   )
   await user.click(screen.getByRole('button', { name: 'Save log settings' }))
 
-  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(4))
+  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(5))
   for (const [key, value] of [
     ['LogRequestBodyEnabled', true],
     ['RequestTraceEnabled', true],
+    ['RequestTraceErrorsOnlyEnabled', true],
     ['RequestTraceRetentionDays', 7],
     ['RequestTraceMaxBytes', 2097152],
   ]) {

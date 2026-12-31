@@ -479,8 +479,10 @@ func GetUser(c *gin.Context) {
 	var channelQuotas *[]model.UserChannelDailyQuota
 	if myRole == common.RoleRootUser {
 		if !common.IsSatellite() {
-			errorsOnly := model.UserTraceErrorsOnly(id)
-			traceErrorsOnly = &errorsOnly
+			if !common.RequestTraceErrorsOnlyEnabled.Load() {
+				errorsOnly := model.UserTraceErrorsOnly(id)
+				traceErrorsOnly = &errorsOnly
+			}
 			if quotas, err := model.GetUserChannelDailyQuotas(c.Request.Context(), id, time.Now().Unix()); err == nil {
 				channelQuotas = &quotas
 			} else {

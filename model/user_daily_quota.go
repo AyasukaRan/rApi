@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/ledgerstats"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -200,8 +201,11 @@ func dailyQuotaWouldReject(db *gorm.DB, op DailyQuotaOperation) bool {
 func AdmitDailyQuota(ctx context.Context, op DailyQuotaOperation, initial bool, priorWait time.Duration) error {
 	return dailyAdmissionTransaction(ctx, op, initial, priorWait, func(tx *gorm.DB) error {
 		var user User
-		if err := lockForUpdate(tx).Select("id", "daily_quota_limit", "daily_quota_revision").First(&user, op.UserID).Error; err != nil {
-			return err
+		lockStart := time.Now()
+		lockErr := lockForUpdate(tx).Select("id", "daily_quota_limit", "daily_quota_revision").First(&user, op.UserID).Error
+		ledgerstats.ObserveLock(lockStart)
+		if lockErr != nil {
+			return lockErr
 		}
 		return stageDailyAdmission(tx, op, &user)
 	})
@@ -222,7 +226,11 @@ func dailyAdmissionTransaction(ctx context.Context, op DailyQuotaOperation, init
 		wait, cancel = context.WithTimeoutCause(ctx, ledgerAdmissionTimeout-max(priorWait, 0), ErrAccountAdmissionBusy)
 		defer cancel()
 	}
+	start := time.Now()
 	leave, err := enterLedgerAccount(wait, op.UserID, initial)
+	if initial {
+		ledgerstats.ObserveQueue(max(priorWait, 0) + time.Since(start))
+	}
 	if err != nil {
 		return context.Cause(wait)
 	}
@@ -910,41 +918,36 @@ func ApplyDailyQuotaSnapshot(ctx context.Context, snapshot *DailyQuotaSnapshot) 
 	if err := ValidateDailyQuotaSnapshot(snapshot); err != nil || !snapshot.Ready {
 		return err
 	}
-	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		for _, anchor := range snapshot.Users {
-			var user User
-			result := lockForUpdate(tx.Unscoped()).Select("id").Where("id = ?", anchor.UserID).Find(&user)
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected == 0 {
-				continue
-			}
-			row := UserDailyQuota{UserID: anchor.UserID, Day: snapshot.Day}
-			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
-				return err
-			}
-			if err := lockForUpdate(tx).Where("user_id = ? AND day = ?", anchor.UserID, snapshot.Day).First(&row).Error; err != nil {
-				return err
-			}
-			if anchor.Revision < row.SnapshotRevision {
-				continue
-			}
-			externalUsed, externalReserved := anchor.Used-anchor.OwnUsed, anchor.Reserved-anchor.OwnReserved
-			if externalUsed > common.MaxWalletQuota || externalUsed < -common.MaxWalletQuota {
-				return ErrDailyQuotaUnavailable
-			}
-			if anchor.Revision == row.SnapshotRevision && row.SnapshotReady && (row.ExternalUsed != externalUsed || row.ExternalReserved != externalReserved) {
-				return ErrDailyQuotaUnavailable
-			}
-			if err := applyChannelDailySnapshot(tx, snapshot.Day, anchor); err != nil {
-				return err
-			}
-			if err := tx.Model(&UserDailyQuota{}).Where("user_id = ? AND day = ?", anchor.UserID, snapshot.Day).Updates(map[string]any{"external_used": externalUsed, "external_reserved": externalReserved, "snapshot_revision": anchor.Revision, "synced_at": max(row.SyncedAt, snapshot.ObservedAt), "snapshot_ready": true}).Error; err != nil {
-				return err
-			}
+	return applyLedgerSnapshots(ctx, snapshot.Users, func(a DailyQuotaAnchor) int { return a.UserID }, func(tx *gorm.DB, anchor DailyQuotaAnchor) error {
+		var user User
+		result := lockForUpdate(tx.Unscoped()).Select("id").Where("id = ?", anchor.UserID).Find(&user)
+		if result.Error != nil {
+			return result.Error
 		}
-		return nil
+		if result.RowsAffected == 0 {
+			return nil
+		}
+		row := UserDailyQuota{UserID: anchor.UserID, Day: snapshot.Day}
+		if err := lockLedgerAggregate(tx, &row, "user_id = ? AND day = ?", anchor.UserID, snapshot.Day); err != nil {
+			return err
+		}
+		if anchor.Revision < row.SnapshotRevision {
+			return nil
+		}
+		externalUsed, externalReserved := anchor.Used-anchor.OwnUsed, anchor.Reserved-anchor.OwnReserved
+		if externalUsed > common.MaxWalletQuota || externalUsed < -common.MaxWalletQuota {
+			return ErrDailyQuotaUnavailable
+		}
+		if anchor.Revision == row.SnapshotRevision && row.SnapshotReady && (row.ExternalUsed != externalUsed || row.ExternalReserved != externalReserved) {
+			return ErrDailyQuotaUnavailable
+		}
+		if err := applyChannelDailySnapshot(tx, snapshot.Day, anchor); err != nil {
+			return err
+		}
+		if row.SnapshotReady && anchor.Revision == row.SnapshotRevision && snapshot.ObservedAt <= row.SyncedAt {
+			return nil
+		}
+		return tx.Model(&UserDailyQuota{}).Where("user_id = ? AND day = ?", anchor.UserID, snapshot.Day).Updates(map[string]any{"external_used": externalUsed, "external_reserved": externalReserved, "snapshot_revision": anchor.Revision, "synced_at": max(row.SyncedAt, snapshot.ObservedAt), "snapshot_ready": true}).Error
 	})
 }
 

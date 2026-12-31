@@ -96,6 +96,76 @@ func TestSatelliteAccountingDatabaseMatrix(t *testing.T) {
 			}
 			reconcile(anchors())
 			DB = satellite
+			t.Run("account snapshots commit independently and do not rewrite unchanged credentials", func(t *testing.T) {
+				require.NoError(t, satellite.AutoMigrate(&UserDailyQuota{}, &DailyQuotaChannelUsage{}))
+				t.Cleanup(func() {
+					assert.NoError(t, satellite.Migrator().DropTable(&UserDailyQuota{}, &DailyQuotaChannelUsage{}))
+				})
+				second := User{Id: 2, Username: "second", AffCode: "other", Quota: 70}
+				require.NoError(t, satellite.Create(&second).Error)
+				t.Cleanup(func() { assert.NoError(t, satellite.Unscoped().Delete(&second).Error) })
+				base := anchors()
+				base = append(base, SatelliteAccountingAnchor{Entity: "user", EntityID: 2, Quota: 70, Acknowledged: SatelliteAccountingDelta{Entity: "user", EntityID: 2}})
+				reconcile(base)
+				changed := append([]SatelliteAccountingAnchor(nil), base...)
+				for i := range changed {
+					if changed[i].Entity == "user" || changed[i].Entity == "token" {
+						changed[i].Quota += 15
+					}
+				}
+				apply := func(rows []SatelliteAccountingAnchor) error {
+					plan, err := planSatelliteBalances(t.Context(), &SatelliteConfigSnapshot{Accounting: rows}, false)
+					if err != nil {
+						return err
+					}
+					return plan.reconcile(t.Context())
+				}
+				fault := errors.New("token update refused")
+				const hook = "fixture:reject_one_balance"
+				require.NoError(t, satellite.Callback().Update().Before("gorm:update").Register(hook, func(tx *gorm.DB) {
+					if strings.HasSuffix(tx.Statement.Table, "_tokens") {
+						tx.AddError(fault)
+					}
+				}))
+				assert.ErrorIs(t, apply(changed), fault)
+				assert.Equal(t, 1000, getUserQuotaFromDB(t, 1), "roll back the wallet with its token")
+				assert.Equal(t, 85, getUserQuotaFromDB(t, 2), "another account can commit independently")
+				require.NoError(t, satellite.Callback().Update().Remove(hook))
+				require.NoError(t, apply(changed))
+				assert.Equal(t, 1015, getUserQuotaFromDB(t, 1))
+				assert.Equal(t, 515, getTokenFromDB(t, 1).RemainQuota)
+				assert.Equal(t, 85, getUserQuotaFromDB(t, 2), "replay cannot add the same credit twice")
+				require.NoError(t, satellite.Callback().Update().Before("gorm:update").Register(hook, func(tx *gorm.DB) { tx.AddError(fault) }))
+				require.NoError(t, apply(changed), "an unchanged balance needs no writes")
+				require.NoError(t, satellite.Callback().Update().Remove(hook))
+				now := time.Now().Unix()
+				daily := DailyQuotaSnapshot{Day: DailyQuotaDay(now), ObservedAt: now, Ready: true, Users: []DailyQuotaAnchor{{UserID: 1, Revision: 1, Used: 9}, {UserID: 2, Revision: 1, Used: 17}}}
+				if dialect == "postgres" {
+					sqlDB, err := satellite.DB()
+					require.NoError(t, err)
+					sqlDB.SetMaxOpenConns(3)
+					defer sqlDB.SetMaxOpenConns(1)
+					blocker := satellite.Begin()
+					require.NoError(t, blocker.Error)
+					defer blocker.Rollback()
+					require.NoError(t, lockForUpdate(blocker).First(&User{}, 1).Error)
+					assert.ErrorIs(t, apply(base), errLedgerSyncDeferred)
+					assert.Equal(t, 70, getUserQuotaFromDB(t, 2))
+					assert.Equal(t, 515, getTokenFromDB(t, 1).RemainQuota)
+					assert.ErrorIs(t, ApplyDailyQuotaSnapshot(t.Context(), &daily), errLedgerSyncDeferred)
+					var other UserDailyQuota
+					require.NoError(t, satellite.Where("user_id = ?", 2).First(&other).Error)
+					assert.EqualValues(t, 17, other.ExternalUsed)
+					require.NoError(t, blocker.Rollback().Error)
+				}
+				require.NoError(t, apply(base))
+				assert.Equal(t, 1000, getUserQuotaFromDB(t, 1))
+				assert.Equal(t, 500, getTokenFromDB(t, 1).RemainQuota)
+				require.NoError(t, ApplyDailyQuotaSnapshot(t.Context(), &daily))
+				var got UserDailyQuota
+				require.NoError(t, satellite.Where("user_id = ?", 1).First(&got).Error)
+				assert.EqualValues(t, 9, got.ExternalUsed)
+			})
 			t.Run("local journal respects signed bounds and preserves the acknowledged baseline", func(t *testing.T) {
 				tx := satellite.Begin()
 				require.NoError(t, tx.Error)
@@ -238,6 +308,15 @@ func TestSatelliteAccountingDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, 410, getTokenFromDB(t, 1).RemainQuota)
 			current, err := GetSatelliteAccountingDeltas(t.Context())
 			require.NoError(t, err)
+			pending, err := PendingSatelliteAccountingDeltas(t.Context())
+			require.NoError(t, err)
+			require.Len(t, pending, 2, "only the post-upload wallet and token reservations remain")
+			for _, delta := range pending {
+				assert.Contains(t, []string{"user", "token"}, delta.Entity)
+			}
+			replayed, err := PendingSatelliteAccountingDeltas(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, pending, replayed, "losing the response cannot clear the durable outbox")
 			DB = primary
 			require.NoError(t, ApplySatelliteAccountingDeltas(t.Context(), "accounting-test-node", current))
 			assert.Equal(t, 960, getUserQuotaFromDB(t, 1))

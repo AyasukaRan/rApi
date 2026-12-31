@@ -29,6 +29,7 @@ import {
   withCacheHitPercentiles,
   withMonitoringTotals,
   withNetThroughputPanels,
+  withLedgerHealthPanels,
   withChannelKeyReport,
   type DashboardConfig,
 } from "../dashboard-config";
@@ -859,7 +860,24 @@ describe("native editor template adapter", () => {
       ]),
     );
     expect(document.panels.filter((panel) => panel.type === "table")).toHaveLength(4);
-    expect(document.panels).toHaveLength(42);
+    expect(document.panels).toHaveLength(46);
+    const existing = { ...document, panels: document.panels.slice(0, -4) };
+    const added = withLedgerHealthPanels(existing);
+    expect(added.panels.slice(0, -4)).toEqual(existing.panels);
+    expect(added.panels.slice(-4).map((p) => p.targets[0].metric)).toEqual([
+      "monitor_ledger_queue_p95_ms",
+      "monitor_ledger_transaction_p95_ms",
+      "monitor_ledger_account_lock_p95_ms",
+      "monitor_cpu_steal_percent",
+    ]);
+    for (const p of added.panels.slice(-4)) {
+      expect(p.targets.map((t) => t.groupBy)).toEqual(["node", undefined]);
+    }
+    expect(withLedgerHealthPanels(added)).toBe(added);
+    const summaryOnly = createDashboard("Dashboard", false, false);
+    expect(
+      summaryOnly.panels.slice(-4).every((p) => p.targets.length === 1 && !p.targets[0].groupBy),
+    ).toBe(true);
     const throughputPanels = [
       { id: 16, title: "Output throughput", metrics: ["monitor_output_tps"] },
       { id: 17, title: "Input throughput", metrics: ["monitor_input_tps"] },
@@ -905,7 +923,7 @@ describe("native editor template adapter", () => {
         { refId: "A", metric },
       ]);
     }
-    expect(document.panels.flatMap((panel) => panel.targets)).toHaveLength(98);
+    expect(document.panels.flatMap((panel) => panel.targets)).toHaveLength(106);
     expect(
       document.panels.find((panel) => panel.targets[0].metric === "monitor_billing_cny_per_minute")
         ?.fieldConfig.defaults.min,

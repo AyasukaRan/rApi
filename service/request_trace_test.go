@@ -349,6 +349,38 @@ func TestTraceCancellationTracksDelivery(t *testing.T) {
 	}
 }
 
+func TestGlobalErrorOnlyTraces(t *testing.T) {
+	previous, previousErrorsOnly := common.RequestTraceEnabled, common.RequestTraceErrorsOnlyEnabled.Load()
+	common.RequestTraceEnabled = true
+	common.RequestTraceErrorsOnlyEnabled.Store(true)
+	t.Cleanup(func() {
+		common.RequestTraceEnabled = previous
+		common.RequestTraceErrorsOnlyEnabled.Store(previousErrorsOnly)
+	})
+	for _, role := range []string{"primary", "satellite"} {
+		t.Run(role, func(t *testing.T) {
+			t.Setenv("SATELLITE_ROLE", role)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", nil)
+			require.NotEmpty(t, BeginRequestTrace(c, "openai"))
+			IOCopyBytesGracefully(c, nil, []byte("ok"))
+			MarkRequestPolicySuccess(c, nil)
+			FinishRequestTrace(c)
+			assert.Empty(t, RequestTraceId(c))
+			c, _ = gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", nil)
+			id := BeginRequestTrace(c, "openai")
+			require.NotEmpty(t, id)
+			collector := traceCollectorFrom(c)
+			t.Cleanup(collector.clientTo.Close)
+			assert.Empty(t, RequestTraceId(c))
+			recordTraceRejection(c, types.InitOpenAIError("upstream_error", 502))
+			MarkRequestPolicySuccess(c, nil)
+			assert.Equal(t, id, RequestTraceId(c), "an eventual successful retry cannot discard a prior failure")
+		})
+	}
+}
+
 func TestTraceLimitRejectionKeepsRealFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name                           string

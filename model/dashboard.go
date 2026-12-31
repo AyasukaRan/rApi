@@ -149,6 +149,7 @@ var dashboardMetrics = []string{
 	"ledger_billed_cny", "monitor_billed_cny", "monitor_billing_cny_per_minute", "monitor_upstream_attempts_rate",
 	"monitor_collector_up", "monitor_process_resident_memory_bytes", "monitor_process_heap_bytes", "monitor_process_cpu_cores",
 	"monitor_container_cpu_cores", "monitor_container_memory_working_set_bytes",
+	"monitor_ledger_queue_p95_ms", "monitor_ledger_transaction_p95_ms", "monitor_ledger_account_lock_p95_ms", "monitor_cpu_steal_percent",
 	"monitor_cache_read_tps", "monitor_cache_write_tps", "monitor_cache_hit_percent", "monitor_tasks_rate",
 	"monitor_cache_hit_p95_percent", "monitor_cache_hit_p99_percent",
 	"monitor_network_receive_bytes_per_second", "monitor_network_transmit_bytes_per_second",
@@ -161,6 +162,9 @@ var dashboardMetrics = []string{
 }
 
 func validDashboardTargetGrouping(target DashboardTarget) bool {
+	if strings.HasPrefix(target.Metric, "monitor_ledger_") || target.Metric == "monitor_cpu_steal_percent" {
+		return target.TopN == 0 && (target.GroupBy == "" || target.GroupBy == "node")
+	}
 	if target.Metric == "monitor_container_cpu_cores" || target.Metric == "monitor_container_memory_working_set_bytes" {
 		return target.TopN == 0 && slices.Contains([]string{"", "node", "container"}, target.GroupBy)
 	}

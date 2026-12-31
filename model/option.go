@@ -86,6 +86,7 @@ func InitOptionMap() {
 	common.OptionMap[operation_setting.NodeDisplayNamesOptionKey] = operation_setting.NodeDisplayNamesJSONString()
 	common.OptionMap[operation_setting.RequestOriginTopologyOptionKey] = operation_setting.RequestOriginTopologyJSONString()
 	common.OptionMap["RequestTraceEnabled"] = strconv.FormatBool(common.RequestTraceEnabled)
+	common.OptionMap["RequestTraceErrorsOnlyEnabled"] = strconv.FormatBool(common.RequestTraceErrorsOnlyEnabled.Load())
 	common.OptionMap["RequestTraceRetentionDays"] = strconv.Itoa(common.RequestTraceRetentionDays)
 	common.OptionMap["RequestTraceMaxBytes"] = strconv.Itoa(common.RequestTraceMaxBytes)
 	common.OptionMap["DisplayInCurrencyEnabled"] = strconv.FormatBool(common.DisplayInCurrencyEnabled)
@@ -758,6 +759,8 @@ func updateOptionMap(key string, value string) (err error) {
 			common.LogRequestBodyEnabled = boolValue
 		case "RequestTraceEnabled":
 			common.RequestTraceEnabled = boolValue
+		case "RequestTraceErrorsOnlyEnabled":
+			common.RequestTraceErrorsOnlyEnabled.Store(boolValue)
 		case "DisplayInCurrencyEnabled":
 			// 兼容旧字段：同步到新配置 general_setting.quota_display_type（运行时生效）
 			// true -> USD, false -> TOKENS

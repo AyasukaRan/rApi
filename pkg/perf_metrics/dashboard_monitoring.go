@@ -176,7 +176,7 @@ func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWin
 	metric := strings.TrimPrefix(target.Metric, "monitor_")
 	group := target.GroupBy
 	containerMetric := metric == "container_cpu_cores" || metric == "container_memory_working_set_bytes"
-	hostOnly := containerMetric || metric == "active_requests" || metric == "collector_up" || strings.HasPrefix(metric, "process_") || strings.HasPrefix(metric, "network_")
+	hostOnly := containerMetric || metric == "active_requests" || metric == "collector_up" || metric == "cpu_steal_percent" || strings.HasPrefix(metric, "ledger_") || strings.HasPrefix(metric, "process_") || strings.HasPrefix(metric, "network_")
 	if len(target.Filters.Users) > 0 || len(target.Filters.Groups) > 0 || group == "user" || group == "group" || (hostOnly && (len(target.Filters.Models) > 0 || len(target.Filters.Channels) > 0 || (group != "" && group != "node" && !(containerMetric && group == "container")))) {
 		return "", ""
 	}
@@ -293,6 +293,16 @@ func dashboardMonitoringExpression(target model.DashboardTarget, window, rateWin
 		return "histogram_quantile(" + quantile + ",sum by (" + histogramGroup + ")(increase(new_api_request_tokens_bucket{" + selector + extra + "}[" + duration + "]))) and (" + count + " > 0)", "count:tokens/request"
 	}
 	switch metric {
+	case "ledger_queue_p95_ms", "ledger_transaction_p95_ms", "ledger_account_lock_p95_ms":
+		// Combine the underlying observations before computing a percentile.
+		// A node without any observations must not report an artificial zero.
+		name := "new_api_" + strings.TrimSuffix(metric, "_p95_ms") + "_seconds"
+		histogramGroup := strings.Trim(group+",le", ",")
+		return "1000*histogram_quantile(0.95,sum by (" + histogramGroup + ")(increase(" + name + "_bucket{" + selector + "}[" + duration + "]))) and (" + increase(name+"_count", "") + " > 0)", "ms"
+	case "cpu_steal_percent":
+		total := increase("new_api_host_cpu_ticks_total", `,kind="total"`)
+		stolen := increase("new_api_host_cpu_ticks_total", `,kind="steal"`)
+		return "100*(" + stolen + ")/(" + total + " > 0)", "percent"
 	case "requests_rate":
 		return rate("new_api_requests_total", ""), "count:req/s"
 	case "success_rate":

@@ -108,6 +108,7 @@ const OPERATIONS_SECTIONS = [
           LogConsumeEnabled: Boolean(settings.LogConsumeEnabled),
           LogRequestBodyEnabled: settings.LogRequestBodyEnabled,
           RequestTraceEnabled: settings.RequestTraceEnabled,
+          RequestTraceErrorsOnlyEnabled: settings.RequestTraceErrorsOnlyEnabled,
           RequestTraceRetentionDays: settings.RequestTraceRetentionDays,
           RequestTraceMaxBytes: settings.RequestTraceMaxBytes,
 

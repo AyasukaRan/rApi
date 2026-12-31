@@ -467,11 +467,25 @@ func invalidateSatelliteAccountingCache(entity string, id int, tokenKey string) 
 }
 
 func GetSatelliteAccountingDeltas(ctx context.Context) ([]SatelliteAccountingDelta, error) {
+	return satelliteAccountingDeltas(ctx, false)
+}
+
+// A missing reply leaves the durable revision pending. The next exchange
+// therefore sends the cumulative amount again, never just the last charge.
+func PendingSatelliteAccountingDeltas(ctx context.Context) ([]SatelliteAccountingDelta, error) {
+	return satelliteAccountingDeltas(ctx, !replayAccounting.Load())
+}
+
+func satelliteAccountingDeltas(ctx context.Context, pending bool) ([]SatelliteAccountingDelta, error) {
 	var rows []SatelliteAccountingState
 	if !validSatelliteNodeID(common.SatelliteNodeID()) {
 		return nil, ErrSatelliteAccounting
 	}
-	err := DB.WithContext(ctx).Where("node_id = ? AND revision > 0", common.SatelliteNodeID()).Order("entity, entity_id, generation").Find(&rows).Error
+	q := DB.WithContext(ctx).Where("node_id = ? AND revision > 0", common.SatelliteNodeID())
+	if pending {
+		q = q.Where("revision <> acknowledged_revision OR acknowledged_revision IS NULL OR baseline_initialized = ?", false)
+	}
+	err := q.Order("entity, entity_id, generation").Find(&rows).Error
 	result := make([]SatelliteAccountingDelta, 0, len(rows))
 	for _, row := range rows {
 		result = append(result, row.delta())
@@ -712,8 +726,12 @@ func ReconcileSatelliteAccountingAnchors(tx *gorm.DB, anchors []SatelliteAccount
 		if err != nil {
 			return err
 		}
-		if err := writeSatelliteAccountingEntity(tx, before, dq, du, dr); err != nil {
-			return err
+		if dq != 0 || du != 0 || dr != 0 {
+			if err := writeSatelliteAccountingEntity(tx, before, dq, du, dr); err != nil {
+				return err
+			}
+		} else if state.BaselineInitialized && state.AcknowledgedRevision == ack.Revision {
+			continue
 		}
 		state.ExternalQuota, state.ExternalUsedQuota, state.ExternalRequestCount = q, u, r
 		state.BaselineInitialized, state.AcknowledgedRevision = true, ack.Revision

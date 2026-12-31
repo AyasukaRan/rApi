@@ -246,7 +246,7 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 		if err != nil {
 			return 0, err
 		}
-		request.Accounting, err = model.GetSatelliteAccountingDeltas(ctx)
+		request.Accounting, err = model.PendingSatelliteAccountingDeltas(ctx)
 	case SatelliteSyncModeLogs:
 		request.Events, err = model.PendingSatelliteLogEvents(ctx, 64, 4<<20, "log")
 	case SatelliteSyncModeKeyUsage:
@@ -409,8 +409,8 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 	if result.Config == nil || len(result.Acknowledged) != 0 {
 		return 0, errors.New("unsupported satellite configuration response")
 	}
-	changed, err := model.ApplySatelliteConfig(ctx, result.Config)
-	if err != nil {
+	changed, syncErr := model.ApplySatelliteConfig(ctx, result.Config)
+	if syncErr != nil && !changed {
 		return 0, errors.New("satellite configuration could not be committed")
 	}
 	if reload && (changed || satelliteLoadedConfigDigest != result.Config.Digest) {
@@ -428,6 +428,9 @@ func syncSatelliteExchange(ctx context.Context, mode string, reload bool, traceF
 			}
 		}
 		satelliteLoadedConfigDigest = result.Config.Digest
+	}
+	if syncErr != nil {
+		return 0, errors.New("satellite accounting reconciliation pending")
 	}
 	setSatelliteConfigProgressDigest(result.Config.Digest)
 	if changed {

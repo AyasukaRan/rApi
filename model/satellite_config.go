@@ -225,6 +225,11 @@ func ApplySatelliteConfig(ctx context.Context, snapshot *SatelliteConfigSnapshot
 		return false, errors.New("satellite configuration baseline mismatch")
 	}
 	changed := state.ConfigDigest != snapshot.Digest
+	plan, err := planSatelliteBalances(ctx, snapshot, changed)
+	if err != nil {
+		return false, err
+	}
+	refreshMetadata := changed || state.LastSyncAt == 0
 	var previousTokens []Token
 	// Fence old token metadata before a changed snapshot can revoke or replace it.
 	if changed {
@@ -236,14 +241,25 @@ func ApplySatelliteConfig(ctx context.Context, snapshot *SatelliteConfigSnapshot
 				return false, err
 			}
 		}
-	}
-	err = DB.WithContext(ctx).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).Transaction(func(tx *gorm.DB) error {
-		if !snapshot.NotModified {
+		err = DB.WithContext(ctx).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).Transaction(func(tx *gorm.DB) error {
 			specs := satelliteConfigSpecs()
 			if len(snapshot.Tables) != len(specs) {
 				return errors.New("incomplete satellite configuration")
 			}
+			// The configuration and revocations still publish atomically. Apply
+			// unrelated tables first, and acquire changed account rows last.
+			var delayed []int
+			var order []int
 			for index, spec := range specs {
+				switch spec.model.(type) {
+				case *User, *Token, *Channel, *UserSubscription:
+					delayed = append(delayed, index)
+				default:
+					order = append(order, index)
+				}
+			}
+			for _, index := range append(order, delayed...) {
+				spec := specs[index]
 				stmt := &gorm.Statement{DB: tx}
 				if err := stmt.Parse(spec.model); err != nil {
 					return err
@@ -251,9 +267,6 @@ func ApplySatelliteConfig(ctx context.Context, snapshot *SatelliteConfigSnapshot
 				table := snapshot.Tables[index]
 				if table.Name != stmt.Schema.Table {
 					return errors.New("unknown satellite configuration table")
-				}
-				if !changed {
-					continue
 				}
 				var primaryKeys []clause.Column
 				for _, field := range stmt.Schema.PrimaryFields {
@@ -270,6 +283,21 @@ func ApplySatelliteConfig(ctx context.Context, snapshot *SatelliteConfigSnapshot
 				if !preserveAccounting {
 					if err := tx.Session(&gorm.Session{AllowGlobalUpdate: true, SkipHooks: true}).Unscoped().Delete(spec.model).Error; err != nil {
 						return err
+					}
+				}
+				// A changed routing weight must not rewrite every user or token.
+				// Counters and secret fields omitted by the sender are never compared.
+				var prior map[any]reflect.Value
+				if preserveAccounting {
+					existing := reflect.New(reflect.SliceOf(stmt.Schema.ModelType))
+					if err := tx.Unscoped().Omit(spec.omit...).Find(existing.Interface()).Error; err != nil {
+						return err
+					}
+					prior = make(map[any]reflect.Value, existing.Elem().Len())
+					for i := range existing.Elem().Len() {
+						v := existing.Elem().Index(i)
+						id, _ := stmt.Schema.PrimaryFields[0].ValueOf(ctx, v)
+						prior[id] = v
 					}
 				}
 				ids := make([]any, 0, len(table.Rows))
@@ -300,6 +328,21 @@ func ApplySatelliteConfig(ctx context.Context, snapshot *SatelliteConfigSnapshot
 						return fmt.Errorf("missing satellite configuration identity: %s", table.Name)
 					}
 					ids = append(ids, id)
+					if local, ok := prior[id]; ok {
+						matches := true
+						for _, column := range columns {
+							field := stmt.Schema.FieldsByDBName[column]
+							before, _ := field.ValueOf(ctx, local)
+							next, _ := field.ValueOf(ctx, value.Elem())
+							if !reflect.DeepEqual(before, next) {
+								matches = false
+								break
+							}
+						}
+						if matches {
+							continue
+						}
+					}
 					// Insert complete typed rows (including required defaults), but never
 					// replace accounting counters on conflict. Hooks must not rewrite timestamps.
 					updates := slices.DeleteFunc(slices.Clone(columns), func(column string) bool { return column == primaryKeys[0].Name })
@@ -349,29 +392,30 @@ func ApplySatelliteConfig(ctx context.Context, snapshot *SatelliteConfigSnapshot
 				case *UserSubscription:
 					status = "cancelled"
 				}
-				if err := query.Model(spec.model).Update("status", status).Error; err != nil {
+				if err := query.Model(spec.model).Where("status IS NULL OR status <> ?", status).Update("status", status).Error; err != nil {
 					return err
 				}
 			}
-		}
-		if err := ReconcileSatelliteAccountingAnchors(tx, snapshot.Accounting); err != nil {
-			return err
-		}
-		if changed && common.AppComponent != common.ComponentAll {
-			// Every component must observe the same committed configuration revision.
-			for _, topic := range []string{SyncTopicOptions, SyncTopicChannels, SyncTopicAuthz, SyncTopicPlugins, SyncTopicOAuthProviders, SyncTopicModels, SyncTopicSubscriptionPlans} {
-				if err := bumpSyncTopic(tx, topic); err != nil {
-					return err
+			if err := ReconcileSatelliteAccountingAnchors(tx, plan.install); err != nil {
+				return err
+			}
+			if common.AppComponent != common.ComponentAll {
+				// Every component must observe the same committed configuration revision.
+				for _, topic := range []string{SyncTopicOptions, SyncTopicChannels, SyncTopicAuthz, SyncTopicPlugins, SyncTopicOAuthProviders, SyncTopicModels, SyncTopicSubscriptionPlans} {
+					if err := bumpSyncTopic(tx, topic); err != nil {
+						return err
+					}
 				}
 			}
+			state = SatelliteReplicaState{ID: "primary", ConfigDigest: snapshot.Digest}
+			return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, DoUpdates: clause.AssignmentColumns([]string{"config_digest", "last_sync_at"})}).Create(&state).Error
+		})
+		if err != nil {
+			return false, err
 		}
-		state = SatelliteReplicaState{ID: "primary", ConfigDigest: snapshot.Digest, LastSyncAt: common.GetTimestamp()}
-		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, DoUpdates: clause.AssignmentColumns([]string{"config_digest", "last_sync_at"})}).Create(&state).Error
-	})
-	if err != nil {
-		return false, err
 	}
-	{
+	balanceErr := plan.reconcile(ctx)
+	if refreshMetadata {
 		var tokens []Token
 		if err := DB.Unscoped().Select("key").Find(&tokens).Error; err != nil {
 			return false, err
@@ -393,18 +437,30 @@ func ApplySatelliteConfig(ctx context.Context, snapshot *SatelliteConfigSnapshot
 				return false, err
 			}
 		}
-		if changed {
-			// Includes disabled tombstones, so removed bindings cannot survive in
-			// the process cache after a configuration refresh.
-			var channelIDs []int
-			if err := DB.Model(&Channel{}).Pluck("id", &channelIDs).Error; err != nil {
-				return false, err
-			}
-			for _, channelID := range channelIDs {
-				InvalidateSub2APIBindings(channelID)
-				InvalidateChannelBalanceRouting(channelID)
-			}
+		// Includes disabled tombstones, so removed bindings cannot survive in
+		// the process cache after a configuration refresh.
+		var channelIDs []int
+		if err := DB.Model(&Channel{}).Pluck("id", &channelIDs).Error; err != nil {
+			return false, err
 		}
+		for _, channelID := range channelIDs {
+			InvalidateSub2APIBindings(channelID)
+			InvalidateChannelBalanceRouting(channelID)
+		}
+	} else if common.RedisEnabled {
+		// Confirmed local spend already updated its own caches. Only external
+		// contributions can require an invalidation in an unchanged config.
+		if err := plan.invalidateBalances(); err != nil {
+			// Force the full metadata/cache repair on the next signed exchange.
+			resetErr := DB.WithContext(ctx).Model(&SatelliteReplicaState{}).Where("id = ?", "primary").Update("last_sync_at", 0).Error
+			return changed, errors.Join(err, resetErr)
+		}
+	}
+	if balanceErr != nil {
+		return changed, balanceErr
+	}
+	if err := DB.WithContext(ctx).Model(&SatelliteReplicaState{}).Where("id = ? AND config_digest = ?", "primary", snapshot.Digest).Update("last_sync_at", common.GetTimestamp()).Error; err != nil {
+		return changed, err
 	}
 	return changed, nil
 }

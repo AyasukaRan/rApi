@@ -463,7 +463,7 @@ func BeginRequestTrace(c *gin.Context, relayFormat string) string {
 		clientTo: newTraceCaptureBuffer(common.RequestTraceMaxBytes),
 	}
 	collector.reference = &traceReference{id: collector.traceId}
-	collector.reference.keep.Store(!model.UserTraceErrorsOnly(collector.userID))
+	collector.reference.keep.Store(!common.RequestTraceErrorsOnlyEnabled.Load() && !model.UserTraceErrorsOnly(collector.userID))
 	if tokenKey := common.GetContextKeyString(c, constant.ContextKeyTokenKey); tokenKey != "" {
 		collector.addSecret(tokenKey)
 	}

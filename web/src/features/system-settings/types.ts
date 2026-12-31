@@ -334,6 +334,7 @@ export type OperationsSettings = {
   LogConsumeEnabled: boolean
   LogRequestBodyEnabled: boolean
   RequestTraceEnabled: boolean
+  RequestTraceErrorsOnlyEnabled: boolean
   RequestTraceRetentionDays: number
   RequestTraceMaxBytes: number
   'log_setting.user_export_enabled': boolean

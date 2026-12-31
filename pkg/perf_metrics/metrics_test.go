@@ -2523,6 +2523,9 @@ func TestPrometheusExportUsesLiveEventsAndIsolatedCredentials(t *testing.T) {
 	p.handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/internal/metrics", nil))
 	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="user_concurrency_limit_exceeded"} 1`)
 	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="user_billing_queue_busy"} 2`)
+	for _, name := range []string{"queue", "account_lock", "transaction", "sync_transaction"} {
+		assert.Contains(t, response.Body.String(), "new_api_ledger_"+name+"_seconds_count ")
+	}
 	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="user_minute_billing_limit_exceeded"} 1`)
 	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="system_cpu_overloaded"} 1`)
 	assert.NotContains(t, response.Body.String(), "untrusted-label")

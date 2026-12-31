@@ -54,6 +54,7 @@ const defaultOperationsSettings: OperationsSettings = {
   LogConsumeEnabled: false,
   LogRequestBodyEnabled: false,
   RequestTraceEnabled: false,
+  RequestTraceErrorsOnlyEnabled: false,
   RequestTraceRetentionDays: 3,
   RequestTraceMaxBytes: 32 * 1024 * 1024,
   'log_setting.user_export_enabled': true,

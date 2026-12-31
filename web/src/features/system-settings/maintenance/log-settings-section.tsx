@@ -53,6 +53,7 @@ const logSettingsSchema = z.object({
   LogConsumeEnabled: z.boolean(),
   LogRequestBodyEnabled: z.boolean(),
   RequestTraceEnabled: z.boolean(),
+  RequestTraceErrorsOnlyEnabled: z.boolean(),
   RequestTraceRetentionDays: z.number().int().min(1).max(365),
   RequestTraceMaxBytes: z
     .number()
@@ -75,6 +76,7 @@ type LogSettingsSectionProps = {
     LogConsumeEnabled: boolean
     LogRequestBodyEnabled: boolean
     RequestTraceEnabled: boolean
+    RequestTraceErrorsOnlyEnabled: boolean
     RequestTraceRetentionDays: number
     RequestTraceMaxBytes: number
     'log_setting.user_export_enabled': boolean
@@ -91,13 +93,16 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
   const userExportEnabled =
     props.defaultValues['log_setting.user_export_enabled']
   const maxRangeDays = props.defaultValues['log_setting.max_range_days']
-  const retentionDays = props.defaultValues['system_task_setting.retention_days']
+  const retentionDays =
+    props.defaultValues['system_task_setting.retention_days']
   const taskHistoryTitleId = useId()
   const formDefaults = useMemo<LogSettingsFormValues>(
     () => ({
       LogConsumeEnabled: props.defaultValues.LogConsumeEnabled,
       LogRequestBodyEnabled: props.defaultValues.LogRequestBodyEnabled,
       RequestTraceEnabled: props.defaultValues.RequestTraceEnabled,
+      RequestTraceErrorsOnlyEnabled:
+        props.defaultValues.RequestTraceErrorsOnlyEnabled,
       RequestTraceRetentionDays: props.defaultValues.RequestTraceRetentionDays,
       RequestTraceMaxBytes: props.defaultValues.RequestTraceMaxBytes,
       log_setting: {
@@ -112,6 +117,7 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
       props.defaultValues.LogConsumeEnabled,
       props.defaultValues.LogRequestBodyEnabled,
       props.defaultValues.RequestTraceEnabled,
+      props.defaultValues.RequestTraceErrorsOnlyEnabled,
       props.defaultValues.RequestTraceRetentionDays,
       props.defaultValues.RequestTraceMaxBytes,
       userExportEnabled,
@@ -134,6 +140,7 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
     const changes = [
       ['LogConsumeEnabled', values.LogConsumeEnabled],
       ['LogRequestBodyEnabled', values.LogRequestBodyEnabled],
+      ['RequestTraceErrorsOnlyEnabled', values.RequestTraceErrorsOnlyEnabled],
       ['RequestTraceEnabled', values.RequestTraceEnabled],
       ['RequestTraceRetentionDays', values.RequestTraceRetentionDays],
       ['RequestTraceMaxBytes', values.RequestTraceMaxBytes],
@@ -224,7 +231,7 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
               render={({ field }) => (
                 <SettingsSwitchItem>
                   <SettingsSwitchContent>
-                    <FormLabel>{t('Record the full request trace')}</FormLabel>
+                    <FormLabel>{t('Request tracing')}</FormLabel>
                     <FormDescription>
                       {t(
                         'Capture the whole exchange behind each relay — the client request, what was forwarded upstream, the upstream reply and what was returned — with headers, credentials removed. Traces are stored separately and fetched on demand, but a single request can be megabytes.'
@@ -234,6 +241,33 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
                   <FormControl>
                     <Switch
                       checked={field.value}
+                      onCheckedChange={field.onChange}
+                    />
+                  </FormControl>
+                  <FormMessage />
+                </SettingsSwitchItem>
+              )}
+            />
+
+            <FormField
+              control={form.control}
+              name='RequestTraceErrorsOnlyEnabled'
+              render={({ field }) => (
+                <SettingsSwitchItem>
+                  <SettingsSwitchContent>
+                    <FormLabel>
+                      {t('Keep only failed traces for all users')}
+                    </FormLabel>
+                    <FormDescription>
+                      {t(
+                        'Keep failed attempts and interrupted streams. Successful requests still appear in the usage logs.'
+                      )}
+                    </FormDescription>
+                  </SettingsSwitchContent>
+                  <FormControl>
+                    <Switch
+                      checked={field.value}
+                      disabled={!requestTraceEnabled}
                       onCheckedChange={field.onChange}
                     />
                   </FormControl>
