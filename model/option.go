@@ -277,6 +277,7 @@ func LoadOptionsFromDatabase() error {
 	passkeyOptions := make(map[string]string)
 	traceUsers := "{}"
 	concurrencyLimits := "{}"
+	channelDailyLimits := "{}"
 	minuteLimits := "{}"
 	minutePacing := "{}"
 	// Publish the gap before enabling consumption logs during a snapshot reload.
@@ -305,6 +306,10 @@ func LoadOptionsFromDatabase() error {
 			concurrencyLimits = option.Value
 			continue
 		}
+		if option.Key == channelDailyOption {
+			channelDailyLimits = option.Value
+			continue
+		}
 		if option.Key == dailyWeightLogGapAtKey {
 			continue
 		}
@@ -322,6 +327,9 @@ func LoadOptionsFromDatabase() error {
 		return err
 	}
 	if err := loadUserConcurrencyLimits(concurrencyLimits); err != nil {
+		return err
+	}
+	if err := loadChannelDailyLimits(channelDailyLimits); err != nil {
 		return err
 	}
 	return loadMinuteBillingLimits(minuteLimits, minutePacing)
@@ -359,7 +367,7 @@ func IsRetiredSelfServiceBillingOption(key string) bool {
 
 func validateOptionValue(key string, value string) error {
 	// Per-user changes require the target-bound proof on the admin user route.
-	if strings.EqualFold(strings.TrimSpace(key), userConcurrencyOption) || strings.EqualFold(strings.TrimSpace(key), minuteBillingOption) ||
+	if strings.EqualFold(strings.TrimSpace(key), channelDailyOption) || strings.EqualFold(strings.TrimSpace(key), userConcurrencyOption) || strings.EqualFold(strings.TrimSpace(key), minuteBillingOption) ||
 		strings.EqualFold(strings.TrimSpace(key), minutePacingOption) || strings.EqualFold(strings.TrimSpace(key), userTraceOption) {
 		return common.NewMessage("Invalid parameters")
 	}

@@ -138,7 +138,7 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 		ctx.Set("daily_quota_operation_id", relayInfo.RequestId+":violation")
 		ctx.Set("daily_quota_started_at", relayInfo.StartTime.Unix())
 		ctx.Set("daily_quota_action", "settle")
-		if err := recordDailyQuota(relayInfo.RequestId+":violation", relayInfo.UserId, relayInfo.StartTime.Unix(), "settle", int64(feeQuota)); err != nil {
+		if err := recordDailyQuota(model.DailyQuotaOperation{RequestID: relayInfo.RequestId + ":violation", UserID: relayInfo.UserId, ChannelID: relayInfo.GetChannelID(), StartedAt: relayInfo.StartTime.Unix(), Action: "settle", Amount: int64(feeQuota)}); err != nil {
 			common.SysError("daily violation fee accounting could not be persisted")
 		} else {
 			ctx.Set("daily_quota_recorded", true)

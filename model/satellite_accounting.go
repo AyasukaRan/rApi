@@ -262,6 +262,16 @@ func satelliteAccountingEntity(tx *gorm.DB, entity string, id int, locked bool) 
 }
 
 func writeSatelliteAccountingEntity(tx *gorm.DB, before SatelliteAccountingAnchor, quota, used, count int64) error {
+	return updateLockedAccountingEntity(tx, before, quota, used, count, false)
+}
+
+// Requests already own the account, token or channel lock. A committed
+// balance and its satellite delta must always describe the same mutation.
+func applyRequestAccountingDelta(tx *gorm.DB, before SatelliteAccountingAnchor, quota, used, count int64) error {
+	return updateLockedAccountingEntity(tx, before, quota, used, count, true)
+}
+
+func updateLockedAccountingEntity(tx *gorm.DB, before SatelliteAccountingAnchor, quota, used, count int64, journal bool) error {
 	q, err := satelliteAccountingAdd(before.Quota, quota)
 	if err != nil {
 		return err
@@ -273,6 +283,17 @@ func writeSatelliteAccountingEntity(tx *gorm.DB, before SatelliteAccountingAncho
 	r, err := satelliteAccountingAdd(before.RequestCount, count)
 	if err != nil || r < 0 {
 		return ErrSatelliteAccounting
+	}
+	if journal && common.IsSatellite() && (quota != 0 || used != 0 || count != 0) {
+		if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) && before.Entity != "subscription" {
+			done, err := commitSatelliteRequestDelta(tx, before, quota, used, count, q, u, r)
+			if err != nil || done {
+				return err
+			}
+		}
+		if err := recordSatelliteAccountingMutation(tx, before, quota, used, count); err != nil {
+			return err
+		}
 	}
 	var result *gorm.DB
 	switch before.Entity {
@@ -293,6 +314,51 @@ func writeSatelliteAccountingEntity(tx *gorm.DB, before SatelliteAccountingAncho
 	// The entity was locked and found above; MySQL may report zero changed
 	// rows for a zero delta. Existence must not depend on changed-row counts.
 	return result.Error
+}
+
+// PostgreSQL can advance an initialized journal and write its already locked
+// entity in a single round trip. Neither statement changes anything on a
+// missing baseline. A partial match must abort the surrounding transaction.
+func commitSatelliteRequestDelta(tx *gorm.DB, before SatelliteAccountingAnchor, quota, used, count, balance, total, requests int64) (bool, error) {
+	node := common.SatelliteNodeID()
+	delta := SatelliteAccountingDelta{Entity: before.Entity, EntityID: before.EntityID, Generation: before.Generation, QuotaDelta: quota, UsedQuotaDelta: used, RequestCountDelta: count}
+	if !validSatelliteNodeID(node) || validateSatelliteDelta(delta) != nil {
+		return false, ErrSatelliteAccounting
+	}
+	var update clause.Expr
+	switch before.Entity {
+	case "user":
+		update = gorm.Expr("UPDATE ? SET quota = ?, used_quota = ?, request_count = ?", clause.Table{Name: tx.NamingStrategy.TableName("User")}, balance, total, requests)
+	case "token":
+		update = gorm.Expr("UPDATE ? SET remain_quota = ?, used_quota = ?, accessed_time = ?", clause.Table{Name: tx.NamingStrategy.TableName("Token")}, balance, total, common.GetTimestamp())
+	case "channel":
+		update = gorm.Expr("UPDATE ? SET used_quota = ?", clause.Table{Name: tx.NamingStrategy.TableName("Channel")}, total)
+	default:
+		return false, ErrSatelliteAccounting
+	}
+	const limit = int64(common.MaxWalletQuota)
+	var journals, entities int
+	err := tx.Raw(`WITH changed AS (
+		UPDATE ? SET quota_delta = quota_delta + ?, used_quota_delta = used_quota_delta + ?,
+		request_count_delta = request_count_delta + ?, revision = revision + 1
+		WHERE node_id = ? AND entity = ? AND entity_id = ? AND generation = 0
+		AND baseline_initialized AND revision BETWEEN 0 AND ? AND acknowledged_revision BETWEEN 0 AND revision
+		AND quota_delta BETWEEN ? AND ? AND used_quota_delta BETWEEN ? AND ?
+		AND request_count_delta BETWEEN ? AND ? RETURNING entity_id
+	), applied AS (
+		? WHERE id IN (SELECT entity_id FROM changed) RETURNING id
+	) SELECT (SELECT count(*) FROM changed), (SELECT count(*) FROM applied)`,
+		clause.Table{Name: tx.NamingStrategy.TableName("SatelliteAccountingState")}, quota, used, count,
+		node, before.Entity, before.EntityID, limit-1,
+		-limit-min(quota, 0), limit-max(quota, 0), -limit-min(used, 0), limit-max(used, 0),
+		-limit-min(count, 0), limit-max(count, 0), update).Row().Scan(&journals, &entities)
+	if err != nil || journals == 0 && entities == 0 {
+		return false, err
+	}
+	if journals != 1 || entities != 1 {
+		return false, ErrSatelliteAccounting
+	}
+	return true, nil
 }
 
 func mutateSatelliteAccounting(entity string, id int, quota, used, count int64, reserve bool) (bool, error) {

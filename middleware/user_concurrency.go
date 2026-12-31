@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
@@ -147,8 +148,15 @@ func WaitForUserLedger(c *gin.Context) {
 	if c.Request.Method != http.MethodPost || !common.IsSatellite() {
 		return
 	}
+	format := string(types.RelayFormatOpenAI)
 	switch c.Request.URL.Path {
-	case "/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/responses/compact":
+	case "/v1/chat/completions":
+	case "/v1/messages":
+		format = types.RelayFormatClaude
+	case "/v1/responses":
+		format = types.RelayFormatOpenAIResponses
+	case "/v1/responses/compact":
+		format = types.RelayFormatOpenAIResponsesCompaction
 	default:
 		return
 	}
@@ -171,9 +179,21 @@ func WaitForUserLedger(c *gin.Context) {
 		c.AbortWithStatus(499)
 		return
 	}
-	perfmetrics.RecordAdmissionRejection("user_billing_queue_busy")
+	// No relay, key selection or upstream attempt has started. Count this
+	// once at the gateway, even when the model has not been decoded.
+	start := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
+	if start.IsZero() {
+		start = time.Now().Add(-waited)
+	}
+	perfmetrics.RecordBillingQueueFailure(c.GetString("original_model"), c.GetString("group"), start)
+	if service.BeginRequestTrace(c, format) != "" {
+		defer service.FinishRequestTrace(c)
+	}
 	c.Header("Retry-After", "1")
-	abortWithOpenAiMessage(c, http.StatusTooManyRequests, i18n.T(c, i18n.MsgUserBillingBusy), "user_billing_queue_busy")
+	message := i18n.T(c, i18n.MsgUserBillingBusy)
+	abortWithOpenAiMessage(c, http.StatusTooManyRequests, message, "user_billing_queue_busy")
+	c.Writer.Flush()
+	service.RecordFinalRelayErrorLog(c, types.NewErrorWithStatusCode(errors.New(message), "user_billing_queue_busy", http.StatusTooManyRequests, types.ErrOptionWithSkipRetry()), nil)
 }
 
 func admitUserSpend(c *gin.Context, name string, checkOnly bool) (*service.SpendReservation, bool) {

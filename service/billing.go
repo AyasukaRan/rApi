@@ -40,6 +40,9 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 			types.ErrOptionWithSkipRetry(),
 		)
 	}
+	if apiErr := prepareDailyChannel(c, relayInfo); apiErr != nil {
+		return apiErr
+	}
 	if relayInfo != nil && relayInfo.Billing != nil {
 		if err := relayInfo.Billing.ReserveBeforeSubmit(preConsumedQuota); err != nil {
 			if IsDailyQuotaAdmissionError(err) {
@@ -53,9 +56,14 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 		}
 		return nil
 	}
-	if err := reserveDailyQuota(relayInfo, preConsumedQuota, true); err != nil {
-		releaseDailyQuota(relayInfo)
-		return dailyQuotaAdmissionError(c, err)
+	// Ordinary durable requests reserve the daily budget in the same SQL
+	// transaction as the wallet and token. Legacy and realtime paths keep
+	// their existing independent reservation.
+	if relayInfo == nil || !ordinaryRequestSettlementEnabled(relayInfo) || relayInfo.DailyQuotaTracked {
+		if err := reserveDailyQuota(relayInfo, preConsumedQuota, true); err != nil {
+			releaseDailyQuota(relayInfo)
+			return dailyQuotaAdmissionError(c, err)
+		}
 	}
 	session, apiErr := NewBillingSession(c, relayInfo, preConsumedQuota)
 	if apiErr != nil {
@@ -72,6 +80,9 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 func PrepareBillingForSelectedChannel(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
 	if info.QuotaClamp != nil || info.PriceData.QuotaToPreConsume < 0 {
 		return types.NewErrorWithStatusCode(fmt.Errorf("invalid channel pre-consume estimate"), types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	if apiErr := prepareDailyChannel(c, info); apiErr != nil {
+		return apiErr
 	}
 	if info.TieredBillingSnapshot != nil {
 		return PrepareTieredBillingForSelectedGroup(c, info)

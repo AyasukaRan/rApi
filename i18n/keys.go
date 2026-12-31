@@ -52,6 +52,7 @@ const (
 
 	MsgQuotaUserInsufficient             = "quota.user_insufficient"
 	MsgQuotaDailyExceeded                = "quota.daily_exceeded"
+	MsgQuotaChannelDailyExceeded         = "quota.channel_daily_exceeded"
 	MsgQuotaDailyUnavailable             = "quota.daily_unavailable"
 	MsgQuotaDailyInitializing            = "quota.daily_initializing"
 	MsgQuotaPreConsumeInsufficient       = "quota.pre_consume_insufficient"

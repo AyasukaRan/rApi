@@ -122,7 +122,7 @@ func stageTaskSettlement(tx *gorm.DB, entity string, task *Task, actual int, log
 		if startedAt <= 0 {
 			startedAt = intent.CreatedAt
 		}
-		payload.Daily = &DailyQuotaOperation{RequestID: intent.EventID, UserID: task.UserId, StartedAt: startedAt, Revision: 1, Action: "history", Amount: int64(actual) - int64(task.Quota), Retain: true}
+		payload.Daily = &DailyQuotaOperation{RequestID: intent.EventID, UserID: task.UserId, ChannelID: task.ChannelId, StartedAt: startedAt, Revision: 1, Action: "history", Amount: int64(actual) - int64(task.Quota), Retain: true}
 		if err := ValidateDailyQuotaOperation(*payload.Daily); err != nil {
 			return err
 		}
@@ -263,7 +263,7 @@ func ApplyTaskSettlement(ctx context.Context, entity string, id int64) (int, err
 				if err := applyDailyQuotaOperation(tx, DailyQuotaNodeID(), *op, false, true); err != nil {
 					return err
 				}
-				row := DailyQuotaOutbox{RequestID: op.RequestID, UserID: op.UserID, StartedAt: op.StartedAt, Revision: op.Revision, Action: op.Action, Amount: op.Amount, Pending: true, Retain: true, LocalRevision: op.Revision}
+				row := DailyQuotaOutbox{RequestID: op.RequestID, UserID: op.UserID, ChannelID: op.ChannelID, StartedAt: op.StartedAt, Revision: op.Revision, Action: op.Action, Amount: op.Amount, Pending: true, Retain: true, LocalRevision: op.Revision}
 				if err := tx.Create(&row).Error; err != nil {
 					return err
 				}

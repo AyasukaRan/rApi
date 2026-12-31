@@ -107,6 +107,7 @@ import {
   transformUserToFormDefaults,
 } from '../lib'
 import type { User, UserGroupAccess } from '../types'
+import { UserChannelQuotas } from './user-channel-quotas'
 import { UserDailyQuota } from './user-daily-quota'
 import { UserQuotaDialog } from './user-quota-dialog'
 import { useUsers } from './users-provider'
@@ -147,6 +148,7 @@ export function UsersMutateDrawer({
       const result = requireServerSuccess(await getUser(currentRow.id))
       return {
         daily: result.data?.daily_quota ?? null,
+        channels: result.data?.channel_daily_quotas,
         minute: result.data?.minute_billing_usage,
       }
     },
@@ -201,6 +203,7 @@ export function UsersMutateDrawer({
             result.success
               ? {
                   daily: result.data?.daily_quota ?? null,
+                  channels: result.data?.channel_daily_quotas,
                   minute: result.data?.minute_billing_usage,
                 }
               : null
@@ -242,6 +245,11 @@ export function UsersMutateDrawer({
   const nodeLimits = form.watch('nodeLimits')
   const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
   const canEditDailyLimit = isUpdate && (currentUser?.role ?? 0) >= ROLE.ADMIN
+  const canEditChannelLimits =
+    isUpdate &&
+    canEditAdminPermissions &&
+    loadedUserId === currentRow?.id &&
+    !!form.formState.defaultValues?.channelLimits?.length
   const canEditTracePolicy =
     isUpdate &&
     canEditAdminPermissions &&
@@ -359,11 +367,25 @@ export function UsersMutateDrawer({
           )
         }
       }
+      if (canEditChannelLimits && data.channelLimits) {
+        const changed = data.channelLimits.filter(
+          (_, i) => form.getFieldState(`channelLimits.${i}.amount`).isDirty
+        )
+        if (changed.length) {
+          payload.channel_daily_limits = Object.fromEntries(
+            changed.map(({ channelId, amount }) => [
+              channelId,
+              parseQuotaFromDollars(amount),
+            ])
+          )
+        }
+      }
       // Sensitive settings share a single proof bound to the target account.
       let proofToken: string | undefined
       if (isUpdate && currentRow) {
         const changesPolicy =
           payload.request_trace_errors_only !== undefined ||
+          !!payload.channel_daily_limits ||
           payload.minute_billing_limit !== undefined ||
           payload.minute_billing_dynamic !== undefined ||
           (data.minute_billing_dynamic &&
@@ -877,6 +899,21 @@ export function UsersMutateDrawer({
                     )
                   })}
 
+                  {canEditChannelLimits && (
+                    <UserChannelQuotas
+                      key={loadedUserId}
+                      control={form.control}
+                      currency={currencyLabel}
+                      tokensOnly={tokensOnly}
+                      quotas={
+                        dailyQuotaQuery.isError
+                          ? undefined
+                          : dailyQuotaQuery.data?.channels
+                      }
+                      ready={dailyQuotaQuery.data?.daily?.ready ?? false}
+                      onRetry={() => void dailyQuotaQuery.refetch()}
+                    />
+                  )}
                   {isUpdate &&
                     canEditAdminPermissions &&
                     loadedUserId === currentRow?.id &&

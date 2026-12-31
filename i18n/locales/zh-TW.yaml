@@ -43,6 +43,7 @@ distributor.no_available_channel: "分組 {{.Group}} 下模型 {{.Model}} 無可
 distributor.no_available_channel_task_plugin: "分組 {{.Group}} 下模型 {{.Model}} 無可用管道：該模型由任務插件認領，但目前沒有啟用的管道可服務此模型（distributor）"
 distributor.invalid_request_parse_model: "無法解析模型"
 quota.user_insufficient: "使用者額度不足，剩餘額度：{{.Remaining}}"
+quota.channel_daily_exceeded: "此渠道的每日計費限額已用完，北京時間 00:00 重設。"
 quota.daily_exceeded: "已達到每日計費限額，將於北京時間00:00重設。"
 quota.daily_unavailable: "每日計費限額暫時無法核驗，請稍後重試。"
 quota.daily_initializing: "正在初始化今日用量，請稍後重試。"

@@ -186,14 +186,20 @@ func CheckRealtimeAdmission(ctx context.Context, info *relaycommon.RelayInfo) (e
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrRealtimeSettlementPending, err)
 		}
-		if budget.Ready && budget.Limit > 0 {
+		if budget.Ready && !noAdditionalCharge && (budget.Limit > 0 || model.UserChannelDailyLimit(info.UserId, info.DailyChannelID) > 0) {
 			var own model.DailyQuotaRequest
 			if err := model.DB.WithContext(budgetCtx).Where("node_id = ? AND request_id = ? AND user_id = ? AND day = ?", model.DailyQuotaNodeID(), parent.RequestID, parent.UserID, model.DailyQuotaDay(parent.StartedAt)).Limit(1).Find(&own).Error; err != nil {
 				return fmt.Errorf("%w: %v", ErrRealtimeSettlementPending, err)
 			}
 			ownDaily := min(ownUnused, max(own.Reserved, 0))
-			if !noAdditionalCharge && budget.Used+budget.Reserved-ownDaily >= budget.Limit {
+			if budget.Limit > 0 && budget.Used+budget.Reserved-ownDaily >= budget.Limit {
 				return model.ErrDailyQuotaExceeded
+			}
+			if own.ChannelID != info.DailyChannelID {
+				ownDaily = 0
+			}
+			if err := model.CheckRealtimeChannelBudget(budgetCtx, info.UserId, info.DailyChannelID, budget.Day, ownDaily); err != nil {
+				return err
 			}
 		}
 	}
@@ -603,6 +609,9 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 				_ = s.realtimeOwner.Close()
 				s.realtimeOwner = nil
 			}
+			if IsDailyQuotaAdmissionError(err) {
+				return dailyQuotaAdmissionError(c, err)
+			}
 			if errors.Is(err, model.ErrRequestTokenInsufficient) {
 				return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 			}
@@ -692,12 +701,16 @@ func (s *BillingSession) reserveDurableRequest(target int, requireQuota bool) er
 	// A channel retry can change the pricing alias. The original reservation's
 	// funding identity stays fixed while its cumulative quota target can grow.
 	spec := model.RequestReservation{RequestID: info.RequestId, UserID: info.UserId, TokenID: tokenID, Funding: s.funding.Source(), ModelName: s.reservationModelName, StartedAt: info.StartTime.Unix(), Target: target, RequireQuota: requireQuota, Realtime: s.realtimeDurable, RealtimeOwnerConfirmed: s.realtimeOwnerConfirmed}
+	spec.DailyQuota = dailyQuotaAccounting.Load() && !s.realtimeDurable && !info.DailyQuotaTracked && info.Billing == nil
+	spec.ChannelID = info.DailyChannelID
+	spec.LedgerQueueWait = info.LedgerQueueWait
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	row, err := model.ReserveRequestSettlement(ctx, spec)
-	if err != nil && ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil && !IsDailyQuotaAdmissionError(err) {
 		// Same identity and cumulative target: this also resolves a lost COMMIT ACK.
 		firstErr := err
+		spec.ConfirmReservation = true
 		row, err = model.ReserveRequestSettlement(ctx, spec)
 		if err != nil && !(model.RequestReservationDefinitelyRejected(firstErr) && model.RequestReservationDefinitelyRejected(err)) {
 			err = errors.Join(firstErr, err)
@@ -705,6 +718,10 @@ func (s *BillingSession) reserveDurableRequest(target int, requireQuota bool) er
 	}
 	if err != nil {
 		return err
+	}
+	if spec.DailyQuota {
+		info.DailyQuotaTracked = true
+		info.DailyReservedQuota = row.ReservedQuota
 	}
 	s.preConsumedQuota, s.tokenConsumed = row.ReservedQuota, row.TokenReserved
 	s.realtimeFreeWalletOverflow = row.RealtimeFreeWalletOverflow

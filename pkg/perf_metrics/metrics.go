@@ -95,6 +95,10 @@ func InitContext(ctx context.Context) func() {
 // boundary and publishes the final availability result after all retries.
 func RecordRelayResult(ctx context.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) {
 	outcome := ClassifyRelayOutcome(ctx, info, apiErr)
+	if info != nil && !info.IsChannelTest && IsBillingQueueFailure(apiErr) {
+		RecordBillingQueueFailure(info.OriginModelName, info.UsingGroup, info.StartTime)
+		return
+	}
 	if exportedMetrics != nil && info != nil && !info.IsChannelTest {
 		exportedMetrics.recordResult(RelaySample(info, outcome == OutcomeSuccess, info.PerformanceOutputTokens), outcome)
 		exportedMetrics.recordRequestTokens(info)
@@ -113,6 +117,23 @@ func RecordRelayResult(ctx context.Context, info *relaycommon.RelayInfo, apiErr 
 		liveMetrics.record(sample)
 	}
 	RecordChannelRelayResult(info, outcome == OutcomeSuccess)
+}
+
+// Both the pre-decode gate and the ledger can time out. The HTTP code stays
+// compatible, but this is one gateway failure, never a provider attempt.
+func RecordBillingQueueFailure(modelName, group string, start time.Time) {
+	sample := Sample{Model: modelName, Group: group}
+	if !start.IsZero() {
+		sample.LatencyMs = max(0, time.Since(start).Milliseconds())
+	}
+	RecordAdmissionRejection("user_billing_queue_busy")
+	if exportedMetrics != nil {
+		exportedMetrics.recordResult(sample, OutcomeFailure)
+	}
+	if modelName != "" {
+		Record(sample)
+		liveMetrics.record(sample)
+	}
 }
 
 func RecordRelaySample(info *relaycommon.RelayInfo, success bool, outputTokens int64) {

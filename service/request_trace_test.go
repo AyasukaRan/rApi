@@ -357,6 +357,8 @@ func TestTraceLimitRejectionKeepsRealFailures(t *testing.T) {
 		upstream, previous, full, keep bool
 	}{
 		{name: "daily limit", status: 403, code: "daily_billing_limit"},
+		{name: "channel daily limit", status: 403, code: "channel_daily_billing_limit"},
+		{name: "billing queue timeout", status: 429, code: "user_billing_queue_busy", keep: true},
 		{name: "minute limit", status: 429, code: "user_minute_billing_limit_exceeded"},
 		{name: "full tracing", status: 403, code: "daily_billing_limit", full: true, keep: true},
 		{name: "quota service unavailable", status: 503, code: "daily_billing_limit", keep: true},

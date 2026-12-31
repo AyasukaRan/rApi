@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -195,7 +196,7 @@ func requestDailyQuota(ctx context.Context, request SatelliteSyncRequest) (*Sate
 		return nil, model.ErrDailyQuotaUnavailable
 	}
 	for i, operation := range operations {
-		if result.DailyQuota[i].RequestID != operation.RequestID || result.DailyQuota[i].Revision != operation.Revision {
+		if result.DailyQuota[i].RequestID != operation.RequestID || result.DailyQuota[i].Revision != operation.Revision || result.DailyQuota[i].ChannelID != operation.ChannelID {
 			return nil, model.ErrDailyQuotaUnavailable
 		}
 	}
@@ -265,6 +266,32 @@ func flushDailyQuotaOperations(ctx context.Context) (int, error) {
 	return len(operations), nil
 }
 
+// The distributor selects the channel before the adapter initializes its
+// metadata. A retry can still carry the previous adapter's ChannelMeta.
+func prepareDailyChannel(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	if info == nil || !dailyQuotaAccounting.Load() || info.IsChannelTest {
+		return nil
+	}
+	channel := info.GetChannelID()
+	if c != nil {
+		if selected := common.GetContextKeyInt(c, constant.ContextKeyChannelId); selected > 0 {
+			channel = selected
+		}
+	}
+	if channel <= 0 || info.DailyChannelID == channel {
+		return nil
+	}
+	previous := info.DailyChannelID
+	info.DailyChannelID = channel
+	if info.DailyQuotaTracked {
+		if err := reserveDailyQuota(info, info.DailyReservedQuota, true); err != nil {
+			info.DailyChannelID = previous
+			return dailyQuotaAdmissionError(c, err)
+		}
+	}
+	return nil
+}
+
 func reserveDailyQuota(info *relaycommon.RelayInfo, amount int, enforce bool) error {
 	if !dailyQuotaAccounting.Load() || info == nil || info.IsChannelTest {
 		return nil
@@ -277,11 +304,11 @@ func reserveDailyQuota(info *relaycommon.RelayInfo, amount int, enforce bool) er
 	}
 	amount = max(amount, info.DailyReservedQuota)
 	err := model.AdmitDailyQuota(ctx, model.DailyQuotaOperation{
-		RequestID: info.RequestId, UserID: info.UserId, StartedAt: info.StartTime.Unix(),
+		RequestID: info.RequestId, UserID: info.UserId, ChannelID: info.DailyChannelID, StartedAt: info.StartTime.Unix(),
 		Action: action, Amount: int64(amount), Revision: 1, Retain: info.TaskRelayInfo != nil,
 	}, !info.DailyQuotaTracked && info.Billing == nil, info.LedgerQueueWait)
 	if err != nil {
-		if errors.Is(err, model.ErrDailyQuotaExceeded) || errors.Is(err, model.ErrAccountAdmissionBusy) {
+		if errors.Is(err, model.ErrDailyQuotaExceeded) || errors.Is(err, model.ErrChannelDailyQuotaExceeded) || errors.Is(err, model.ErrAccountAdmissionBusy) {
 			return err
 		}
 		return model.ErrDailyQuotaUnavailable
@@ -294,13 +321,13 @@ func reserveDailyQuota(info *relaycommon.RelayInfo, amount int, enforce bool) er
 // A terminal operation is durable before returning. A disconnected satellite
 // keeps retrying the same revision; a later task adjustment cannot be overwritten
 // by an older settlement that was already in flight.
-func recordDailyQuota(requestID string, userID int, startedAt int64, action string, amount int64, retain ...bool) error {
+func recordDailyQuota(op model.DailyQuotaOperation) error {
 	if !dailyQuotaAccounting.Load() {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err := model.StageDailyQuotaOperation(ctx, requestID, userID, startedAt, action, amount, retain...)
+	_, err := model.StageDailyQuota(ctx, op)
 	if err != nil {
 		return err
 	}
@@ -320,7 +347,7 @@ func settleDailyQuota(c *gin.Context, info *relaycommon.RelayInfo, amount int) e
 		c.Set("daily_quota_started_at", info.StartTime.Unix())
 		c.Set("daily_quota_action", "settle")
 	}
-	err := recordDailyQuota(info.RequestId, info.UserId, info.StartTime.Unix(), "settle", int64(amount), info.TaskRelayInfo != nil)
+	err := recordDailyQuota(model.DailyQuotaOperation{RequestID: info.RequestId, UserID: info.UserId, ChannelID: info.GetChannelID(), StartedAt: info.StartTime.Unix(), Action: "settle", Amount: int64(amount), Retain: info.TaskRelayInfo != nil})
 	if err == nil && c != nil {
 		c.Set("daily_quota_recorded", true)
 	}
@@ -331,7 +358,7 @@ func releaseDailyQuota(info *relaycommon.RelayInfo) {
 	if info == nil || !info.DailyQuotaTracked {
 		return
 	}
-	if err := recordDailyQuota(info.RequestId, info.UserId, info.StartTime.Unix(), "release", 0); err != nil {
+	if err := recordDailyQuota(model.DailyQuotaOperation{RequestID: info.RequestId, UserID: info.UserId, StartedAt: info.StartTime.Unix(), Action: "release"}); err != nil {
 		common.SysError("daily billing reservation release could not be persisted")
 	}
 }
@@ -355,8 +382,8 @@ func recordTaskDailyQuota(task *model.Task, actual, previous int) (bool, *model.
 	}
 	// Each successful funding adjustment is an immutable signed delta. It does
 	// not rewrite the initial request's terminal charge, even when delivered late.
-	operation := &model.DailyQuotaOperation{RequestID: "task:" + common.GetUUID(), UserID: task.UserId, StartedAt: startedAt, Revision: 1, Action: "history", Amount: int64(actual) - int64(previous), Retain: true}
-	err := recordDailyQuota(operation.RequestID, operation.UserID, operation.StartedAt, operation.Action, operation.Amount, true)
+	operation := &model.DailyQuotaOperation{RequestID: "task:" + common.GetUUID(), UserID: task.UserId, ChannelID: task.ChannelId, StartedAt: startedAt, Revision: 1, Action: "history", Amount: int64(actual) - int64(previous), Retain: true}
+	err := recordDailyQuota(*operation)
 	if err != nil {
 		common.SysError("daily task billing must be recovered from its financial log")
 	}
@@ -364,7 +391,7 @@ func recordTaskDailyQuota(task *model.Task, actual, previous int) (bool, *model.
 }
 
 func IsDailyQuotaAdmissionError(err error) bool {
-	return errors.Is(err, model.ErrDailyQuotaExceeded) || errors.Is(err, model.ErrDailyQuotaInitializing) || errors.Is(err, model.ErrDailyQuotaUnavailable) || errors.Is(err, model.ErrAccountAdmissionBusy)
+	return errors.Is(err, model.ErrDailyQuotaExceeded) || errors.Is(err, model.ErrChannelDailyQuotaExceeded) || errors.Is(err, model.ErrDailyQuotaInitializing) || errors.Is(err, model.ErrDailyQuotaUnavailable) || errors.Is(err, model.ErrAccountAdmissionBusy)
 }
 
 func dailyQuotaAdmissionError(c *gin.Context, err error) *types.NewAPIError {
@@ -372,7 +399,10 @@ func dailyQuotaAdmissionError(c *gin.Context, err error) *types.NewAPIError {
 		if c != nil && c.Writer != nil {
 			c.Header("Retry-After", "1")
 		}
-		return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgUserBillingBusy)), types.ErrorCode("user_billing_queue_busy"), http.StatusTooManyRequests, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+		return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgUserBillingBusy)), types.ErrorCode("user_billing_queue_busy"), http.StatusTooManyRequests, types.ErrOptionWithSkipRetry())
+	}
+	if errors.Is(err, model.ErrChannelDailyQuotaExceeded) {
+		return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgQuotaChannelDailyExceeded)), types.ErrorCode("channel_daily_billing_limit"), http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 	}
 	key := i18n.MsgQuotaDailyUnavailable
 	status := http.StatusServiceUnavailable

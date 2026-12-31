@@ -20,10 +20,31 @@ import { describe, expect, test } from 'vitest'
 
 import type { LogOtherData } from '../../types'
 import { isFailedStreamResponse } from '../format'
-import { summarizeRequestFailure } from '../request-failure-summary'
+import {
+  getRequestFailureCategory,
+  summarizeRequestFailure,
+} from '../request-failure-summary'
 import { getLogTypeConfig } from '../utils'
 
 describe('request failure summaries', () => {
+  test('a billing queue timeout is a gateway failure with a compatible 429', () => {
+    const local = {
+      status_code: 429,
+      error_type: 'new_api_error',
+      error_code: 'user_billing_queue_busy',
+    }
+    expect(summarizeRequestFailure('Too many requests', local)).toMatchObject({
+      statusCode: 429,
+      label: 'Gateway billing queue busy',
+    })
+    expect(getRequestFailureCategory(local)).toBe('service')
+    expect(
+      summarizeRequestFailure('Too many requests', {
+        ...local,
+        error_type: 'openai_error',
+      }).label
+    ).toBe('Rate limited')
+  })
   test('a local ledger update deadline is distinct from a provider timeout', () => {
     const message = 'status_code=500, context deadline exceeded'
     const local = {

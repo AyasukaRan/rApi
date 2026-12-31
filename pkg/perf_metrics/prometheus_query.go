@@ -56,6 +56,7 @@ type GlobalLivePoint struct {
 	Samples      *float64 `json:"latency_sample_count"`
 	Fetch404     *float64 `json:"fetch_404_count"`
 	Limited      *float64 `json:"limited_count"`
+	BillingBusy  *float64 `json:"billing_queue_failure_count,omitempty"`
 }
 
 type MonitoringNode struct {
@@ -97,16 +98,17 @@ type GlobalLiveDashboard struct {
 }
 
 type globalRequestDiagnostics struct {
-	RequestCount       *float64 `json:"request_count"`
-	SuccessCount       *float64 `json:"success_count"`
-	AvgLatencyMs       *float64 `json:"avg_latency_ms"`
-	AvgTtftMs          *float64 `json:"avg_ttft_ms"`
-	AvgTps             *float64 `json:"avg_tps"`
-	P95LatencyMs       *float64 `json:"p95_latency_ms"`
-	PeakConcurrency    *float64 `json:"peak_concurrency"`
-	LatencySampleCount *float64 `json:"latency_sample_count"`
-	Fetch404Count      *float64 `json:"fetch_404_count"`
-	LimitedCount       *float64 `json:"limited_count"`
+	RequestCount             *float64 `json:"request_count"`
+	SuccessCount             *float64 `json:"success_count"`
+	AvgLatencyMs             *float64 `json:"avg_latency_ms"`
+	AvgTtftMs                *float64 `json:"avg_ttft_ms"`
+	AvgTps                   *float64 `json:"avg_tps"`
+	P95LatencyMs             *float64 `json:"p95_latency_ms"`
+	PeakConcurrency          *float64 `json:"peak_concurrency"`
+	LatencySampleCount       *float64 `json:"latency_sample_count"`
+	Fetch404Count            *float64 `json:"fetch_404_count"`
+	LimitedCount             *float64 `json:"limited_count"`
+	BillingQueueFailureCount *float64 `json:"billing_queue_failure_count,omitempty"`
 }
 
 type globalHourDiagnostics struct {
@@ -136,7 +138,7 @@ type GlobalPerformanceSummary struct {
 func (point GlobalLivePoint) diagnostics() globalRequestDiagnostics {
 	return globalRequestDiagnostics{RequestCount: point.Requests, SuccessCount: point.SuccessCount, AvgLatencyMs: point.LatencyMs, AvgTtftMs: point.TtftMs, AvgTps: point.Tps,
 		P95LatencyMs: point.P95Ms, PeakConcurrency: point.Concurrency, LatencySampleCount: point.Samples,
-		Fetch404Count: point.Fetch404, LimitedCount: point.Limited}
+		Fetch404Count: point.Fetch404, LimitedCount: point.Limited, BillingQueueFailureCount: point.BillingBusy}
 }
 
 func (result *GlobalLiveDashboard) PerformanceSummary() GlobalPerformanceSummary {
@@ -324,7 +326,11 @@ func prometheusDashboardExpression(seconds int64, modelFilter string, totalRows,
 			// Minute, concurrency and model limits run before the relay starts.
 			// They have no reliable model label. Include them once in the global
 			// total only. Keep node overloads (503) out of this series.
-			limited = fmt.Sprintf(`sum(increase(new_api_requests_total{%s,outcome="limited"}[%s]) or increase(new_api_admission_rejections_total{%s,reason=~"user_minute_billing_limit_exceeded|user_billing_queue_busy|user_concurrency_limit_exceeded|model_request_rate_limit_exceeded"}[%s]))`, selector, window, selector, window)
+			limited = fmt.Sprintf(`sum(increase(new_api_requests_total{%s,outcome="limited"}[%s]) or increase(new_api_admission_rejections_total{%s,reason=~"user_minute_billing_limit_exceeded|user_concurrency_limit_exceeded|model_request_rate_limit_exceeded"}[%s]))`, selector, window, selector, window)
+			// A subset of failures, already counted in requests_total. Never
+			// add it a second time or attribute it to a provider.
+			busy := sum("new_api_admission_rejections_total", `,reason="user_billing_queue_busy"`)
+			expressions = append(expressions, fmt.Sprintf(`label_replace(label_replace((%s),"stat","billing_busy","__name__",".*"),"scope","total","__name__",".*")`, busy))
 		}
 		fields := []struct{ name, expression string }{
 			{"requests", sum("new_api_requests_total", `,outcome=~"success|failure"`)},
@@ -761,6 +767,8 @@ func setGlobalPoint(point *GlobalLivePoint, stat string, value float64) {
 		point.Fetch404 = &value
 	case "limited":
 		point.Limited = &value
+	case "billing_busy":
+		point.BillingBusy = &value
 	}
 }
 

@@ -29,7 +29,10 @@ import type { UserDailyQuota as DailyQuotaUsage } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 type UserDailyQuotaProps = {
-  daily?: DailyQuotaUsage | null
+  daily?: Pick<
+    DailyQuotaUsage,
+    'ready' | 'limit' | 'used' | 'reserved' | 'remaining'
+  > | null
   loading?: boolean
   onRetry: () => void
 }

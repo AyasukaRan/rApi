@@ -1133,7 +1133,7 @@ func TestRequestSettlementDatabaseMatrix(t *testing.T) {
 			common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
 			initCol()
 			t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
-			tables := []any{&RequestSettlement{}, &SatelliteLogReceipt{}, &SatelliteLogOutbox{}, &SatelliteAccountingState{}, &SubscriptionPreConsumeRecord{}, &UserSubscription{}, &SubscriptionPlan{}, &User{}, &Token{}, &Channel{}, &Log{}, &UserDailyQuota{}, &DailyQuotaNodeUsage{}, &DailyQuotaRequest{}, &DailyQuotaOutbox{}, &RequestRealtimeReceipt{}}
+			tables := []any{&RequestSettlement{}, &SatelliteLogReceipt{}, &SatelliteLogOutbox{}, &SatelliteAccountingState{}, &SubscriptionPreConsumeRecord{}, &UserSubscription{}, &SubscriptionPlan{}, &User{}, &Token{}, &Channel{}, &Log{}, &UserDailyQuota{}, &DailyQuotaNodeUsage{}, &DailyQuotaChannelUsage{}, &DailyQuotaRequest{}, &DailyQuotaOutbox{}, &RequestRealtimeReceipt{}}
 			require.NoError(t, db.Migrator().DropTable(tables...))
 			require.NoError(t, db.AutoMigrate(tables[1:len(tables)-1]...))
 			legacy := createReserveTestUser(t, 123)
@@ -4190,7 +4190,7 @@ func testRequestSettlementMixedProcesses(t *testing.T, db, separateLogs *gorm.DB
 		assert.NoError(t, client.Close())
 	})
 	require.NoError(t, db.AutoMigrate(&DailyQuotaHistoryState{}))
-	require.NoError(t, separateLogs.AutoMigrate(&User{}, &Token{}, &Channel{}, &SubscriptionPlan{}, &UserSubscription{}, &SatelliteAccountingState{}, &UserDailyQuota{}, &DailyQuotaNodeUsage{}, &DailyQuotaRequest{}, &DailyQuotaHistoryState{}))
+	require.NoError(t, separateLogs.AutoMigrate(&User{}, &Token{}, &Channel{}, &SubscriptionPlan{}, &UserSubscription{}, &SatelliteAccountingState{}, &UserDailyQuota{}, &DailyQuotaNodeUsage{}, &DailyQuotaChannelUsage{}, &DailyQuotaRequest{}, &DailyQuotaHistoryState{}))
 	scenarios := []string{"projection_low", "competing_low_balance", "legacy_positive", "legacy_negative", "legacy_refund", "subscription_reset", "free_reset"}
 	if role == "primary" {
 		scenarios = []string{"projection_low", "competing_low_balance", "free_overflow", "legacy_negative", "subscription_reset", "subscription_refund", "batch_guard"}

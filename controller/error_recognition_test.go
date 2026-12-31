@@ -29,6 +29,11 @@ func TestGatewayBillingTimeoutRecognition(t *testing.T) {
 	assert.Equal(t, operation_setting.ErrorCategoryService, local.Category)
 	upstream := operation_setting.ClassifyRequestError(msg, `{"error_type":"openai_error","error_code":"update_data_error","status_code":500}`)
 	assert.Equal(t, "Upstream timed out", upstream.Label)
+	busy := operation_setting.ClassifyRequestError("too many requests", `{"error_type":"new_api_error","error_code":"user_billing_queue_busy","status_code":429}`)
+	assert.Equal(t, "Gateway billing queue busy", busy.Label)
+	assert.Equal(t, operation_setting.ErrorCategoryService, busy.Category)
+	provider := operation_setting.ClassifyRequestError("too many requests", `{"error_type":"openai_error","error_code":"user_billing_queue_busy","status_code":429}`)
+	assert.NotEqual(t, busy.Label, provider.Label)
 }
 
 func TestErrorRecognitionRules(t *testing.T) {

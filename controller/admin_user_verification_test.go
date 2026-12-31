@@ -464,6 +464,74 @@ func TestAdminUserConcurrencyLimits(t *testing.T) {
 	assert.Equal(t, target.Quota, reloaded.Quota)
 }
 
+func TestAdminUserChannelDailyLimits(t *testing.T) {
+	_, identity, target := setupAdminUserTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.Channel{}, &model.UserDailyQuota{}, &model.DailyQuotaChannelUsage{}, &model.DailyQuotaHistoryState{}))
+	require.NoError(t, authz.Init(model.DB))
+	t.Setenv("SATELLITE_ROLE", "primary")
+	a, b := model.Channel{Name: "first", Key: "confidential-key-a"}, model.Channel{Name: "second", Key: "confidential-key-b"}
+	require.NoError(t, model.DB.Create(&a).Error)
+	require.NoError(t, model.DB.Create(&b).Error)
+	t.Cleanup(func() {
+		require.NoError(t, model.DB.Model(&model.Option{}).Where(&model.Option{Key: "UserChannelDailyLimits"}).Update("value", "{}").Error)
+		require.NoError(t, model.PublishChannelDailyLimits())
+	})
+	issue := func(uid int) string {
+		op := service.VerificationOperation{Scope: service.VerificationScopeAdminUserUpdate, Context: []byte(fmt.Sprintf(`{"user_id":%d}`, uid))}
+		return issueSecurityEnrollmentProof(t, identity, op, service.VerificationMethodPassword)
+	}
+	update := func(role int, limits, proof string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"id":%d,"username":"managed-user","group":"default","channel_daily_limits":%s}`, target.Id, limits)
+		return adminUserRequest(http.MethodPut, "/api/user/", body, proof, identity, role, nil, UpdateUser)
+	}
+	first := fmt.Sprintf(`{"%d":300}`, a.Id)
+	require.Equal(t, http.StatusForbidden, update(common.RoleRootUser, first, "").Code)
+	require.Equal(t, http.StatusForbidden, update(common.RoleRootUser, first, issue(target.Id+1)).Code)
+	var response struct {
+		Success bool `json:"success"`
+	}
+	proof := issue(target.Id)
+	for _, bad := range []string{`{}`, `{"0":1}`, `{"02":3}`, `{"1":null}`, `{"1":-1}`, `{"1":1.25}`, `{"1":9007199254740992}`} {
+		require.NoError(t, common.Unmarshal(update(common.RoleRootUser, bad, proof).Body.Bytes(), &response))
+		assert.False(t, response.Success, bad)
+	}
+	require.NoError(t, common.Unmarshal(update(common.RoleAdminUser, first, proof).Body.Bytes(), &response))
+	assert.False(t, response.Success)
+	assert.Zero(t, model.UserChannelDailyLimit(target.Id, a.Id))
+	require.NoError(t, common.Unmarshal(update(common.RoleRootUser, first, proof).Body.Bytes(), &response))
+	require.True(t, response.Success)
+	assert.Equal(t, http.StatusForbidden, update(common.RoleRootUser, first, proof).Code)
+	require.NoError(t, common.Unmarshal(update(common.RoleRootUser, fmt.Sprintf(`{"%d":400}`, b.Id), issue(target.Id)).Body.Bytes(), &response))
+	require.True(t, response.Success)
+	require.NoError(t, common.Unmarshal(update(common.RoleRootUser, fmt.Sprintf(`{"%d":0,"99999999":10}`, a.Id), issue(target.Id)).Body.Bytes(), &response))
+	assert.False(t, response.Success)
+	assert.EqualValues(t, 300, model.UserChannelDailyLimit(target.Id, a.Id))
+	assert.EqualValues(t, 400, model.UserChannelDailyLimit(target.Id, b.Id))
+	assert.Error(t, model.UpdateOption("UserChannelDailyLimits", "{}"))
+	assert.Error(t, model.UpdateOptionsBulk(map[string]string{"userchanneldailylimits": "{}"}))
+	params := gin.Params{{Key: "id", Value: fmt.Sprint(target.Id)}}
+	for _, role := range []int{common.RoleAdminUser, common.RoleRootUser} {
+		detail := adminUserRequest(http.MethodGet, "/api/user/2", "", "", identity, role, params, GetUser)
+		assert.NotContains(t, detail.Body.String(), "confidential-key")
+		if role == common.RoleAdminUser {
+			assert.NotContains(t, detail.Body.String(), "channel_daily_quotas")
+			continue
+		}
+		var user struct {
+			Data struct {
+				Channels []model.UserChannelDailyQuota `json:"channel_daily_quotas"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(detail.Body.Bytes(), &user))
+		assert.Contains(t, user.Data.Channels, model.UserChannelDailyQuota{ChannelID: a.Id, Name: a.Name, Limit: 300})
+	}
+	require.NoError(t, common.Unmarshal(update(common.RoleRootUser, fmt.Sprintf(`{"%d":0}`, a.Id), issue(target.Id)).Body.Bytes(), &response))
+	require.True(t, response.Success)
+	assert.Zero(t, model.UserChannelDailyLimit(target.Id, a.Id))
+	assert.EqualValues(t, 400, model.UserChannelDailyLimit(target.Id, b.Id))
+	assert.Zero(t, model.UserChannelDailyLimit(identity.UserID, b.Id))
+}
+
 func TestAdminMinuteBillingLimit(t *testing.T) {
 	_, identity, target := setupAdminUserTest(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.UserDailyQuota{}, &model.DailyQuotaHistoryState{}))

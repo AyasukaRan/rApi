@@ -127,6 +127,7 @@ export type RequestDiagnostics = {
   avg_tps: number | null
   fetch_404_count?: number | null
   limited_count?: number | null
+  billing_queue_failure_count?: number | null
 }
 
 export type PerformanceMonitoring = {

@@ -34,14 +34,19 @@ func IsLocalLimitRejection(err *types.NewAPIError) bool {
 	}
 	switch err.StatusCode {
 	case http.StatusForbidden:
-		return err.GetErrorCode() == "daily_billing_limit" && rootAPIError(err) == err
+		return (err.GetErrorCode() == "daily_billing_limit" || err.GetErrorCode() == "channel_daily_billing_limit") && rootAPIError(err) == err
 	case http.StatusTooManyRequests:
 		switch err.GetErrorCode() {
-		case "user_billing_queue_busy", "user_minute_billing_limit_exceeded", "user_concurrency_limit_exceeded", "model_request_rate_limit_exceeded", types.ErrorCodeInvalidRequest:
+		case "user_minute_billing_limit_exceeded", "user_concurrency_limit_exceeded", "model_request_rate_limit_exceeded", types.ErrorCodeInvalidRequest:
 			return rootAPIError(err) == err
 		}
 	}
 	return false
+}
+
+func IsBillingQueueFailure(err *types.NewAPIError) bool {
+	return err != nil && err.StatusCode == http.StatusTooManyRequests && err.GetErrorType() == types.ErrorTypeNewAPIError &&
+		err.GetErrorCode() == "user_billing_queue_busy" && rootAPIError(err) == err
 }
 
 // ClassifyRelayOutcome decides whether one finished relay counts as a health
@@ -51,6 +56,9 @@ func IsLocalLimitRejection(err *types.NewAPIError) bool {
 // since a proxy may close the connection right after it is written.
 // Classification is independent of retries, channel disabling and billing.
 func ClassifyRelayOutcome(ctx context.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) Outcome {
+	if info != nil && IsBillingQueueFailure(apiErr) {
+		return OutcomeFailure
+	}
 	if info == nil || info.PerformanceBusinessRejection {
 		return OutcomeIgnored
 	}

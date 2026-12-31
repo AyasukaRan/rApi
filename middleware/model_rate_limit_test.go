@@ -4,21 +4,93 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func TestBillingQueueFailureIsolatedPerUser(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	t.Setenv("SATELLITE_ROLE", "satellite")
+	t.Setenv("SATELLITE_NODE_ID", "test-ledger")
+	setupDashboardAuthMiddlewareTest(t)
+	db := model.DB
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, db.AutoMigrate(&model.Log{}, &model.SatelliteLogOutbox{}))
+	oldLog, oldTrace := constant.ErrorLogEnabled, common.RequestTraceEnabled
+	constant.ErrorLogEnabled, common.RequestTraceEnabled = true, false
+	t.Cleanup(func() { constant.ErrorLogEnabled, common.RequestTraceEnabled = oldLog, oldTrace })
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var pending sync.WaitGroup
+		defer pending.Wait()
+		defer cancel()
+		// Block the first user's admission before it borrows a database
+		// connection. Other accounts and the error log must still progress.
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:hold_ledger", func(tx *gorm.DB) {
+			if tx.Statement.Table == "users" {
+				<-ctx.Done()
+				tx.AddError(ctx.Err())
+			}
+		}))
+		for i := range 4 {
+			pending.Go(func() {
+				_ = model.AdmitDailyQuota(ctx, model.DailyQuotaOperation{RequestID: fmt.Sprint(i), UserID: 8, StartedAt: time.Now().Unix(), Revision: 1, Amount: 1, Action: "reserve"}, true, 0)
+			})
+		}
+		synctest.Wait()
+		require.True(t, model.LedgerAdmissionQueued(8))
+		router := gin.New()
+		router.POST("/v1/chat/completions", func(c *gin.Context) {
+			id, _ := strconv.Atoi(c.GetHeader("Test-User"))
+			c.Set("id", id)
+			c.Set(common.RequestIdKey, "queue-timeout")
+		}, WaitForUserLedger, func(c *gin.Context) { c.Status(http.StatusNoContent) })
+		request := func(user string) *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
+			req.Header.Set("Test-User", user)
+			router.ServeHTTP(rec, req)
+			return rec
+		}
+		require.Equal(t, http.StatusNoContent, request("9").Code)
+		rec := request("8")
+		assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+		assert.Equal(t, "1", rec.Header().Get("Retry-After"))
+		assert.Contains(t, rec.Body.String(), "user_billing_queue_busy")
+		cancel()
+		pending.Wait()
+		assert.Equal(t, http.StatusNoContent, request("8").Code)
+	})
+	var rows []model.Log
+	require.NoError(t, db.Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, model.LogTypeError, rows[0].Type)
+	assert.Equal(t, 8, rows[0].UserId)
+	assert.Zero(t, rows[0].Quota)
+	assert.Zero(t, rows[0].ChannelId)
+	assert.Contains(t, rows[0].Other, "user_billing_queue_busy")
+}
 
 func TestSharedUserConcurrency(t *testing.T) {
 	cl, client := useRateLimitMiniRedis(t)

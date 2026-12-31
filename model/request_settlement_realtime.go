@@ -200,7 +200,7 @@ func ApplyRequestRealtimeIntent(ctx context.Context, intent *RequestSettlementIn
 			row.TokenReserved = payload.Actual
 		}
 		if payload.DailyQuota {
-			if _, err := stageDailyQuotaOperationTx(tx, row.RequestID, row.UserID, row.StartedAt, "settle", int64(payload.Actual), false); err != nil {
+			if _, err := stageDailyQuotaWithAccount(tx, DailyQuotaOperation{RequestID: row.RequestID, UserID: row.UserID, ChannelID: payload.ChannelID, StartedAt: row.StartedAt, Revision: 1, Action: "settle", Amount: int64(payload.Actual)}, nil); err != nil {
 				return err
 			}
 		}

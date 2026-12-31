@@ -1864,7 +1864,7 @@ func taskSettlementDatabase(t *testing.T) (*gorm.DB, *gorm.DB) {
 		}
 		t.Cleanup(func() { require.NoError(t, connection.Close()) })
 	}
-	base := []any{&model.Task{}, &model.Midjourney{}, &model.User{}, &model.Token{}, &model.Channel{}, &model.UserSubscription{}, &model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.DailyQuotaHistoryState{}}
+	base := []any{&model.Task{}, &model.Midjourney{}, &model.User{}, &model.Token{}, &model.Channel{}, &model.UserSubscription{}, &model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaChannelUsage{}, &model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.DailyQuotaHistoryState{}}
 	require.NoError(t, mainDB.AutoMigrate(base...))
 	require.NoError(t, logDB.AutoMigrate(&model.Log{}))
 	t.Cleanup(func() {

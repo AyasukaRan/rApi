@@ -62,7 +62,14 @@ function renderPermissions(
   dailyQuota?: UserDailyQuota | null,
   nodeLimits?: Record<string, number>,
   dynamic = false,
-  errorsOnly = false
+  errorsOnly = false,
+  channelBudgets?: Array<{
+    channel_id: number
+    name: string
+    limit: number
+    used: number
+    reserved: number
+  }>
 ) {
   useAuthStore
     .getState()
@@ -113,6 +120,7 @@ function renderPermissions(
         data: {
           ...target,
           daily_quota_limit: dailyQuotaLimit,
+          channel_daily_quotas: channelBudgets,
           minute_billing_limit: 500_000,
           minute_billing_dynamic: dynamic,
           request_trace_errors_only: errorsOnly,
@@ -763,6 +771,119 @@ it.each([
     expect(put.mock.calls[0][1]).not.toHaveProperty('quota')
   }
 )
+
+it('keeps the user cap and unrelated channels unchanged when the root sets and clears channel caps', async () => {
+  useSystemConfigStore.getState().setConfig({
+    currency: {
+      ...DEFAULT_CURRENCY_CONFIG,
+      quotaDisplayType: 'CNY',
+      quotaPerUnit: 500_000,
+      usdExchangeRate: 7,
+    },
+  })
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        proof_token: 'channel-proof',
+        method: '2fa',
+        scope: 'admin.user.update',
+        expires_at: Math.floor(Date.now() / 1000) + 60,
+      },
+    },
+  })
+  renderPermissions(
+    100,
+    true,
+    10_000_000,
+    undefined,
+    undefined,
+    undefined,
+    false,
+    false,
+    [
+      {
+        channel_id: 2,
+        name: 'DeepSeek',
+        limit: 500_000,
+        used: 250_000,
+        reserved: 100_000,
+      },
+      { channel_id: 8, name: 'Other', limit: 0, used: 0, reserved: 0 },
+      { channel_id: 13, name: 'Other', limit: 500_000, used: 0, reserved: 0 },
+      ...[14, 15, 16, 17].map((channel_id) => ({
+        channel_id,
+        name: 'Other',
+        limit: 0,
+        used: 0,
+        reserved: 0,
+      })),
+    ]
+  )
+  const first = await screen.findByRole('spinbutton', { name: /DeepSeek.*#2/ })
+  expect(first).toHaveValue(7)
+  await userEvent.clear(first)
+  await userEvent.type(first, '0')
+  const search = screen.getByRole('searchbox', { name: 'Search channels' })
+  await userEvent.type(search, '#8')
+  expect(first).not.toBeInTheDocument()
+  const next = screen.getByRole('spinbutton', { name: /Other.*#8/ })
+  expect(next).toHaveValue(0)
+  await userEvent.clear(next)
+  await userEvent.type(next, '14.7')
+  await userEvent.clear(search)
+  expect(screen.getByRole('spinbutton', { name: /DeepSeek.*#2/ })).toHaveValue(
+    0
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  expect(put).not.toHaveBeenCalled()
+  await userEvent.type(
+    await screen.findByLabelText('Authenticator code or backup code'),
+    '123456'
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Verify' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/user/',
+      expect.objectContaining({
+        id: 2,
+        channel_daily_limits: { '2': 0, '8': 1_050_000 },
+      }),
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'channel-proof' },
+        singleUseAuthorization: true,
+      })
+    )
+  )
+  expect(put.mock.calls[0][1]).not.toHaveProperty('daily_quota_limit')
+})
+
+it('never shows channel quotas or submits them for a delegated administrator', async () => {
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  renderPermissions(
+    10,
+    undefined,
+    0,
+    undefined,
+    null,
+    undefined,
+    false,
+    false,
+    [{ channel_id: 2, name: 'DeepSeek', limit: 100, used: 31, reserved: 12 }]
+  )
+  await screen.findByDisplayValue('Managed admin')
+  expect(
+    screen.queryByRole('spinbutton', { name: /DeepSeek/ })
+  ).not.toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  expect(put.mock.calls[0][1]).not.toHaveProperty('channel_daily_limits')
+})
 
 it('sends an explicit zero to disable a daily limit and describes the billing boundary', async () => {
   const put = vi

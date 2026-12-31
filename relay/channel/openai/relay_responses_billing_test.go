@@ -1218,7 +1218,7 @@ func TestRealtimePendingKeepsControlFramesFlowing(t *testing.T) {
 				common.AppComponent = oldComponent
 			})
 			require.NoError(t, i18n.Init())
-			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.SatelliteAccountingState{}, &model.Log{}, &model.SatelliteLogOutbox{}, &model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.DailyQuotaHistoryState{}))
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.SatelliteAccountingState{}, &model.Log{}, &model.SatelliteLogOutbox{}, &model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaChannelUsage{}, &model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.DailyQuotaHistoryState{}))
 			require.NoError(t, model.InitRequestSettlementStore())
 			require.NoError(t, model.InitRequestSettlementJournal())
 			user := model.User{Id: 820000 + int(realtimeFixtureUserSequence.Add(1)), Username: "realtime-pending", AffCode: "realtime-pending", Quota: initialBalance, DailyQuotaLimit: dailyLimit, Status: common.UserStatusEnabled}

@@ -1308,7 +1308,7 @@ func TestSatelliteKeyUsageRequiresScopedSignaturesAndDurableAcknowledgements(t *
 
 func TestDailyQuotaManagementAndSignedAdmission(t *testing.T) {
 	user, identity := setupSecurityEnrollmentTest(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.DailyQuotaHistoryState{}, &model.SatelliteSyncNonce{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.SystemTask{}, &model.UserSubscription{}, &model.SubscriptionPlan{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaChannelUsage{}, &model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.DailyQuotaHistoryState{}, &model.SatelliteSyncNonce{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.SystemTask{}, &model.UserSubscription{}, &model.SubscriptionPlan{}))
 	require.NoError(t, authz.Init(model.DB))
 	t.Setenv("SATELLITE_ROLE", "primary")
 	secret := strings.Repeat("daily-security-", 4)
@@ -1345,7 +1345,7 @@ func TestDailyQuotaManagementAndSignedAdmission(t *testing.T) {
 	engine := gin.New()
 	engine.POST(service.SatelliteDailyQuotaPath, SatelliteSync)
 	engine.POST(service.SatelliteSyncPath, SatelliteSync)
-	operation := model.DailyQuotaOperation{RequestID: "signed-budget", UserID: user.Id, StartedAt: time.Now().Unix(), Revision: 1, Action: "reserve", Amount: 60}
+	operation := model.DailyQuotaOperation{RequestID: "signed-budget", UserID: user.Id, ChannelID: 23, StartedAt: time.Now().Unix(), Revision: 1, Action: "reserve", Amount: 60}
 	requestBody := service.SatelliteSyncRequest{Version: 1, Mode: "daily_quota", DailyQuota: []model.DailyQuotaOperation{operation}}
 	serial := 0
 	send := func(path, signPath string, payload []byte, nonce string) *httptest.ResponseRecorder {
@@ -1378,6 +1378,7 @@ func TestDailyQuotaManagementAndSignedAdmission(t *testing.T) {
 	require.NoError(t, common.Unmarshal(accepted.Body.Bytes(), &result))
 	require.Len(t, result.DailyQuota, 1)
 	assert.Empty(t, result.DailyQuota[0].Code)
+	assert.Equal(t, operation.ChannelID, result.DailyQuota[0].ChannelID)
 	assert.Nil(t, result.Config)
 	assert.Empty(t, result.Acknowledged)
 	assert.Equal(t, http.StatusConflict, send(service.SatelliteDailyQuotaPath, service.SatelliteDailyQuotaPath, body, nonce).Code)

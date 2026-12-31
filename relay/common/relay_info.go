@@ -255,6 +255,7 @@ type RelayInfo struct {
 	FinalPreConsumedQuota   int // 最终预消耗的配额
 	DailyQuotaTracked       bool
 	DailyReservedQuota      int
+	DailyChannelID          int
 	LedgerQueueWait         time.Duration `json:"-"`
 	DailyRealtimeQuota      int64
 	MetricsBilledQuota      int

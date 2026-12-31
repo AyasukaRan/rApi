@@ -43,6 +43,7 @@ distributor.no_available_channel: "分组 {{.Group}} 下模型 {{.Model}} 无可
 distributor.no_available_channel_task_plugin: "分组 {{.Group}} 下模型 {{.Model}} 无可用渠道：该模型由任务插件认领，但当前没有启用的渠道可服务此模型（distributor）"
 distributor.invalid_request_parse_model: "无法解析模型"
 quota.user_insufficient: "用户额度不足, 剩余额度: {{.Remaining}}"
+quota.channel_daily_exceeded: "该渠道的每日计费限额已用完，北京时间 00:00 重置。"
 quota.daily_exceeded: "已达到每日计费限额，将于北京时间00:00重置。"
 quota.daily_unavailable: "每日计费限额暂时无法核验，请稍后重试。"
 quota.daily_initializing: "正在初始化今日用量，请稍后重试。"

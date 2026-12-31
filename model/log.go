@@ -549,7 +549,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	common.SetContextKey(c, constant.ContextKeyConsumeLog, &params)
 	if !common.LogConsumeEnabled {
 		if !c.GetBool("daily_quota_recorded") {
-			recordDailyQuotaRecoveryLog(userId, params.Quota, LogTypeConsume, &DailyQuotaOperation{RequestID: c.GetString("daily_quota_operation_id"), StartedAt: c.GetInt64("daily_quota_started_at"), Action: c.GetString("daily_quota_action")})
+			recordDailyQuotaRecoveryLog(userId, params.Quota, LogTypeConsume, &DailyQuotaOperation{RequestID: c.GetString("daily_quota_operation_id"), ChannelID: params.ChannelId, StartedAt: c.GetInt64("daily_quota_started_at"), Action: c.GetString("daily_quota_action")})
 		}
 		return
 	}

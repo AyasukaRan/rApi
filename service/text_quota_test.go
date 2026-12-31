@@ -511,6 +511,89 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 			t.Logf("database: %s", version)
 			runFixedPriceAccountingCases(t, db, logDB)
+			t.Run("atomic_admission", func(t *testing.T) {
+				t.Setenv("SATELLITE_ROLE", "satellite")
+				t.Setenv("SATELLITE_NODE_ID", "test-admission")
+				t.Setenv("REQUEST_SETTLEMENT_ENABLED", "true")
+				previousDaily, previousBatch, previousRedis := dailyQuotaAccounting.Swap(true), common.BatchUpdateEnabled, common.RedisEnabled
+				common.BatchUpdateEnabled, common.RedisEnabled = false, false
+				t.Cleanup(func() {
+					dailyQuotaAccounting.Store(previousDaily)
+					common.BatchUpdateEnabled, common.RedisEnabled = previousBatch, previousRedis
+					model.DB = db
+				})
+				require.NoError(t, model.InitRequestSettlementStore())
+				require.NoError(t, db.AutoMigrate(&model.SatelliteAccountingState{}, &model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaChannelUsage{}, &model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.DailyQuotaHistoryState{}))
+				id := common.GetUUID()
+				u := model.User{Username: id, AffCode: id[len(id)-12:], Quota: 100, Status: common.UserStatusEnabled}
+				require.NoError(t, db.Create(&u).Error)
+				token := model.Token{UserId: u.Id, Key: id, RemainQuota: 15, Status: common.TokenStatusEnabled, ExpiredTime: -1}
+				require.NoError(t, db.Create(&token).Error)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				now := time.Now()
+				call := func(name string, amount int) (*relaycommon.RelayInfo, *types.NewAPIError) {
+					info := &relaycommon.RelayInfo{RequestId: name, UserId: u.Id, TokenId: token.Id, TokenKey: token.Key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 2}, OriginModelName: "admission-model", RelayFormat: types.RelayFormatOpenAI, StartTime: now, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}}
+					return info, PreConsumeBilling(c, amount, info)
+				}
+				work := &requestAdmissionWork{ConnPool: db.ConnPool, Interface: db.Logger}
+				observed := db.Session(&gorm.Session{Logger: work, NewDB: true})
+				observed.ConnPool, observed.Statement.ConnPool = work, work
+				model.DB = observed
+				info, apiErr := call(id, 10)
+				model.DB = db
+				require.Nil(t, apiErr)
+				assert.True(t, info.DailyQuotaTracked)
+				t.Logf("admission SQL statements=%d BEGIN=%d COMMIT=%d", work.queries.Load(), work.begins.Load(), work.commits.Load())
+				assert.EqualValues(t, 1, work.commits.Load(), "the wallet, token and daily reservation must commit together")
+				_, apiErr = call(id, 10)
+				require.Nil(t, apiErr, "replaying the same identity must not reserve again")
+				_, apiErr = call(id+"-token", 6)
+				require.NotNil(t, apiErr)
+				require.Equal(t, types.ErrorCodePreConsumeTokenQuotaFailed, apiErr.GetErrorCode())
+				var pending int64
+				require.NoError(t, db.Model(&model.DailyQuotaOutbox{}).Where("user_id = ?", u.Id).Count(&pending).Error)
+				assert.EqualValues(t, 1, pending, "a failed token must leave no daily operation")
+				usage, err := model.GetUserDailyQuotaUsage(t.Context(), u.Id, now.Unix())
+				require.NoError(t, err)
+				assert.EqualValues(t, 10, usage.Reserved)
+				require.NoError(t, db.First(&u, u.Id).Error)
+				assert.Equal(t, 90, u.Quota)
+				require.NoError(t, db.First(&token, token.Id).Error)
+				assert.Equal(t, 5, token.RemainQuota)
+				// Activate a channel cap after the first admission. It includes
+				// that in-flight amount even without an overall daily cap.
+				require.NoError(t, db.AutoMigrate(&model.Option{}))
+				option := model.Option{Key: "UserChannelDailyLimits"}
+				require.NoError(t, db.Where(&model.Option{Key: option.Key}).Delete(&model.Option{}).Error)
+				option.Value = fmt.Sprintf(`{"%d":{"2":10}}`, u.Id)
+				require.NoError(t, db.Create(&option).Error)
+				t.Cleanup(func() {
+					require.NoError(t, db.Model(&option).Update("value", "{}").Error)
+					require.NoError(t, model.PublishChannelDailyLimits())
+				})
+				require.NoError(t, model.PublishChannelDailyLimits())
+				require.NoError(t, model.MarkDailyQuotaProjectionReady(t.Context()))
+				_, apiErr = call(id+"-blocked", 1)
+				require.NotNil(t, apiErr)
+				assert.Equal(t, "channel_daily_billing_limit", string(apiErr.GetErrorCode()))
+				require.NoError(t, db.Model(&model.RequestSettlement{}).Where("user_id = ?", u.Id).Count(&pending).Error)
+				assert.EqualValues(t, 1, pending)
+				require.NoError(t, model.StageRequestSettlement(t.Context(), id, model.RequestSettlementPayload{Version: 1, Actual: 7, ChannelID: 2, DailyQuota: true}))
+				_, err = model.ApplyUserRequestSettlement(t.Context(), id, u.Id)
+				require.NoError(t, err)
+				_, err = model.ApplyUserRequestSettlement(t.Context(), id, u.Id)
+				require.NoError(t, err)
+				_, apiErr = call(id+"-allowed", 3)
+				require.Nil(t, apiErr)
+				_, apiErr = call(id+"-again", 1)
+				require.NotNil(t, apiErr)
+				require.Equal(t, "channel_daily_billing_limit", string(apiErr.GetErrorCode()))
+				require.NoError(t, db.First(&u, u.Id).Error)
+				assert.Equal(t, 90, u.Quota)
+				require.NoError(t, db.First(&token, token.Id).Error)
+				assert.Equal(t, 5, token.RemainQuota)
+			})
 			t.Run("durable_requests", func(t *testing.T) { runDurableRequestAccountingCases(t, db, logDB) })
 			t.Run("recovery_cursor", func(t *testing.T) { runRequestSettlementRecoveryCases(t, db) })
 			t.Run("admission_cache_fallback", func(t *testing.T) { runAdmissionCacheFallbackCases(t, db, logDB) })
@@ -4452,7 +4535,7 @@ func runRealtimeCumulativeCases(t *testing.T, db, logDB *gorm.DB) {
 	})
 	t.Setenv("SATELLITE_ROLE", "satellite")
 	t.Setenv("REQUEST_SETTLEMENT_ENABLED", "true")
-	require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}, &model.SatelliteAccountingState{}, &model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.DailyQuotaHistoryState{}))
+	require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}, &model.SatelliteAccountingState{}, &model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaChannelUsage{}, &model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.DailyQuotaHistoryState{}))
 	require.NoError(t, logDB.AutoMigrate(&model.SatelliteLogOutbox{}))
 	require.NoError(t, model.InitRequestSettlementStore())
 	// Callback registries belong to the isolated database fixture. Never mutate

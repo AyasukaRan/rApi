@@ -25,9 +25,18 @@ export interface RequestFailureSummary {
   requestedTokens?: number
 }
 
+function isGatewayBillingBusy(data?: LogOtherData | null) {
+  return (
+    data?.error_type === 'new_api_error' &&
+    data.error_code === 'user_billing_queue_busy' &&
+    (data.status_code ?? data.error_summary?.status_code) === 429
+  )
+}
+
 export function getRequestFailureCategory(
   metadata?: LogOtherData | null
 ): 'canceled' | 'parameter' | 'service' | undefined {
+  if (isGatewayBillingBusy(metadata)) return 'service'
   const category = metadata?.error_summary?.category
   if (
     category === 'canceled' ||
@@ -59,6 +68,9 @@ export function summarizeRequestFailure(
   metadata?: LogOtherData | null
 ): RequestFailureSummary {
   const saved = metadata?.error_summary
+  if (isGatewayBillingBusy(metadata)) {
+    return { statusCode: 429, label: 'Gateway billing queue busy' }
+  }
   const billingTimeout =
     metadata?.error_type === 'new_api_error' &&
     metadata.error_code === 'update_data_error' &&

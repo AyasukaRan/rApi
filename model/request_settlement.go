@@ -79,6 +79,10 @@ type RequestReservation struct {
 	RequireQuota           bool
 	Realtime               bool
 	RealtimeOwnerConfirmed bool
+	DailyQuota             bool
+	ChannelID              int
+	LedgerQueueWait        time.Duration
+	ConfirmReservation     bool
 }
 
 type RequestSettlementUsage struct {
@@ -287,9 +291,20 @@ func ReserveRequestSettlement(ctx context.Context, spec RequestReservation) (*Re
 	var walletDelta, tokenDelta int64
 	var tokenKey string
 	var rejectedBeforeCommit bool
-	err := accountLedgerTransaction(ctx, spec.UserID, func(tx *gorm.DB) (reservationErr error) {
+	daily := DailyQuotaOperation{RequestID: spec.RequestID, UserID: spec.UserID, ChannelID: spec.ChannelID, StartedAt: spec.StartedAt, Action: "reserve", Revision: 1, Amount: int64(spec.Target)}
+	reserve := func(tx *gorm.DB) (reservationErr error) {
 		defer func() { rejectedBeforeCommit = reservationErr != nil }()
 		initial := RequestSettlement{RequestID: spec.RequestID, UserID: spec.UserID, TokenID: spec.TokenID, Funding: spec.Funding, ModelName: spec.ModelName, StartedAt: spec.StartedAt, CreatedAt: common.GetTimestamp(), State: "reserved", Realtime: spec.Realtime, RealtimeOwnerConfirmed: spec.RealtimeOwnerConfirmed}
+		// The first ordinary wallet reservation has no funding-dependent
+		// fields. Insert its final shape once; every check below still runs
+		// before commit and a failed check rolls the identity back too.
+		directWallet := spec.Funding == "wallet" && !spec.Realtime && common.IsSatellite() && common.UsingMainDatabase(common.DatabaseTypePostgreSQL)
+		if directWallet {
+			initial.ReservedQuota, initial.WalletReserved = spec.Target, int64(spec.Target)
+			if spec.TokenID > 0 {
+				initial.TokenReserved = spec.Target
+			}
+		}
 		created := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&initial)
 		if created.Error != nil {
 			return created.Error
@@ -318,21 +333,26 @@ func ReserveRequestSettlement(ctx context.Context, spec RequestReservation) (*Re
 			return nil
 		}
 		var user User
-		if err := lockForUpdate(tx).Select("id", "quota", "used_quota", "request_count").First(&user, spec.UserID).Error; err != nil {
+		if err := lockForUpdate(tx).Select("id", "quota", "used_quota", "request_count", "daily_quota_limit", "daily_quota_revision").First(&user, spec.UserID).Error; err != nil {
 			return err
+		}
+		if spec.DailyQuota {
+			if err := stageDailyAdmission(tx, daily, &user); err != nil {
+				return err
+			}
 		}
 		before := SatelliteAccountingAnchor{Entity: "user", EntityID: user.Id, Quota: int64(user.Quota), UsedQuota: int64(user.UsedQuota), RequestCount: int64(user.RequestCount), Acknowledged: SatelliteAccountingDelta{Entity: "user", EntityID: user.Id}}
 		delta := int64(spec.Target - row.ReservedQuota)
+		if directWallet && created.RowsAffected == 1 {
+			delta = int64(spec.Target)
+		}
 		switch spec.Funding {
 		case "wallet":
 			if spec.RequireQuota && before.Quota < delta {
 				return ErrRequestWalletInsufficient
 			}
 			walletDelta = -delta
-			if err := recordSatelliteAccountingMutation(tx, before, walletDelta, 0, 0); err != nil {
-				return err
-			}
-			if err := writeSatelliteAccountingEntity(tx, before, walletDelta, 0, 0); err != nil {
+			if err := applyRequestAccountingDelta(tx, before, walletDelta, 0, 0); err != nil {
 				return err
 			}
 			row.WalletReserved = int64(spec.Target)
@@ -364,13 +384,13 @@ func ReserveRequestSettlement(ctx context.Context, spec RequestReservation) (*Re
 				return ErrRequestTokenInsufficient
 			}
 			tokenKey, tokenDelta = token.Key, -delta
-			if err := recordSatelliteAccountingMutation(tx, before, tokenDelta, delta, 0); err != nil {
-				return err
-			}
-			if err := writeSatelliteAccountingEntity(tx, before, tokenDelta, delta, 0); err != nil {
+			if err := applyRequestAccountingDelta(tx, before, tokenDelta, delta, 0); err != nil {
 				return err
 			}
 			row.TokenReserved = spec.Target
+		}
+		if directWallet && created.RowsAffected == 1 {
+			return nil
 		}
 		if row.SubscriptionID > 0 {
 			var sub UserSubscription
@@ -388,7 +408,13 @@ func ReserveRequestSettlement(ctx context.Context, spec RequestReservation) (*Re
 			row.InitialWalletReserved, row.InitialFreeReserved = row.WalletReserved, row.FreeReserved
 		}
 		return tx.Model(&row).Select("subscription_id", "reserved_quota", "token_reserved", "wallet_reserved", "free_reserved", "subscription_total", "subscription_used", "initial_reserved_quota", "initial_token_reserved", "initial_wallet_reserved", "initial_free_reserved", "realtime_free_wallet_overflow").Updates(&row).Error
-	})
+	}
+	var err error
+	if spec.DailyQuota {
+		err = dailyAdmissionTransaction(ctx, daily, !spec.ConfirmReservation, spec.LedgerQueueWait, reserve)
+	} else {
+		err = accountLedgerTransaction(ctx, spec.UserID, reserve)
+	}
 	if err != nil {
 		if spec.Realtime && rejectedBeforeCommit {
 			return nil, &requestReservationRejectedError{cause: err}
@@ -662,10 +688,7 @@ func ApplyUserRequestSettlement(ctx context.Context, requestID string, userID in
 		if row.Funding == "free_allowance" {
 			userDelta = 0
 		}
-		if err := recordSatelliteAccountingMutation(tx, before, userDelta, used, requests); err != nil {
-			return err
-		}
-		if err := writeSatelliteAccountingEntity(tx, before, userDelta, used, requests); err != nil {
+		if err := applyRequestAccountingDelta(tx, before, userDelta, used, requests); err != nil {
 			return err
 		}
 		if row.TokenID > 0 {
@@ -674,10 +697,7 @@ func ApplyUserRequestSettlement(ctx context.Context, requestID string, userID in
 				return err
 			}
 			tokenKey, tokenDelta = key, int64(row.TokenReserved-row.ActualQuota)
-			if err := recordSatelliteAccountingMutation(tx, before, tokenDelta, -tokenDelta, 0); err != nil {
-				return err
-			}
-			if err := writeSatelliteAccountingEntity(tx, before, tokenDelta, -tokenDelta, 0); err != nil {
+			if err := applyRequestAccountingDelta(tx, before, tokenDelta, -tokenDelta, 0); err != nil {
 				return err
 			}
 		}
@@ -686,7 +706,7 @@ func ApplyUserRequestSettlement(ctx context.Context, requestID string, userID in
 			if payload.Refund {
 				action = "release"
 			}
-			op := DailyQuotaOperation{RequestID: requestID, UserID: row.UserID, StartedAt: row.StartedAt, Revision: 1, Action: action, Amount: int64(row.ActualQuota)}
+			op := DailyQuotaOperation{RequestID: requestID, UserID: row.UserID, ChannelID: payload.ChannelID, StartedAt: row.StartedAt, Revision: 1, Action: action, Amount: int64(row.ActualQuota)}
 			if _, err := stageDailyQuotaWithAccount(tx, op, &before); err != nil {
 				return err
 			}
@@ -713,10 +733,7 @@ func ApplyUserRequestSettlement(ctx context.Context, requestID string, userID in
 				return err
 			}
 			if err == nil {
-				if err := recordSatelliteAccountingMutation(tx, before, 0, used, 0); err != nil {
-					return err
-				}
-				if err := writeSatelliteAccountingEntity(tx, before, 0, used, 0); err != nil {
+				if err := applyRequestAccountingDelta(tx, before, 0, used, 0); err != nil {
 					return err
 				}
 			}

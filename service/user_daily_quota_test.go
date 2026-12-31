@@ -307,7 +307,7 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				dailyQuotaAccounting.Store(oldEnabled)
 				require.NoError(t, sqlDB.Close())
 			})
-			tables := []any{&model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.UserDailyQuota{}, &model.DailyQuotaHistoryState{}, &model.DailyQuotaNodeUsage{}, &model.SatelliteLogReceipt{}, &model.Log{}, &model.SubscriptionPreConsumeRecord{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.Token{}, &model.User{}, &model.SystemTask{}}
+			tables := []any{&model.DailyQuotaRequest{}, &model.DailyQuotaOutbox{}, &model.UserDailyQuota{}, &model.DailyQuotaHistoryState{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaChannelUsage{}, &model.Channel{}, &model.Option{}, &model.SatelliteLogReceipt{}, &model.Log{}, &model.SubscriptionPreConsumeRecord{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.Token{}, &model.User{}, &model.SystemTask{}}
 			require.NoError(t, db.Migrator().DropTable(tables...))
 			// A representative old users/log schema, including existing balances,
 			// upgrades additively and remains stable on a second startup.
@@ -322,11 +322,21 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 			for _, field := range []string{"Revision", "ExternalUsed", "ExternalReserved", "SnapshotRevision", "SyncedAt", "SnapshotReady"} {
 				require.NoError(t, db.Migrator().DropColumn(&model.UserDailyQuota{}, field))
 			}
-			for _, field := range []string{"NodeRevision", "NodeUsed", "NodeReserved"} {
+			for _, field := range []string{"NodeRevision", "NodeUsed", "NodeReserved", "ChannelID"} {
 				require.NoError(t, db.Migrator().DropColumn(&model.DailyQuotaRequest{}, field))
 			}
 			require.NoError(t, db.Migrator().DropColumn(&model.DailyQuotaOutbox{}, "LocalRevision"))
+			require.NoError(t, db.Migrator().DropColumn(&model.DailyQuotaOutbox{}, "ChannelID"))
 			require.NoError(t, db.Migrator().DropColumn(&model.DailyQuotaHistoryState{}, "ProjectionReady"))
+			// An acknowledged receipt and an unsent settlement from the old
+			// schema must both survive without acquiring a guessed channel.
+			legacyAt := time.Now().Unix()
+			legacy := map[string]any{"request_id": "pre-channel", "user_id": 1, "revision": 2, "action": "settle", "amount": 7}
+			require.NoError(t, db.Model(&model.DailyQuotaOutbox{}).Create(map[string]any{
+				"request_id": legacy["request_id"], "user_id": 1, "revision": 2, "action": "settle", "amount": 7, "started_at": legacyAt, "pending": true,
+			}).Error)
+			legacy["day"], legacy["node_id"] = model.DailyQuotaDay(legacyAt), "primary"
+			require.NoError(t, db.Model(&model.DailyQuotaRequest{}).Create(legacy).Error)
 			require.NoError(t, db.Model(&model.User{}).Create(map[string]any{"username": "daily-owner", "password": "hash", "aff_code": "daily-owner", "quota": 1000, "used_quota": 7, "auth_version": 1}).Error)
 			for range 2 {
 				require.NoError(t, db.AutoMigrate(tables...))
@@ -336,6 +346,16 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, 1000, original.Quota)
 			assert.Equal(t, 7, original.UsedQuota)
 			assert.Zero(t, original.DailyQuotaLimit)
+			var receipt model.DailyQuotaRequest
+			require.NoError(t, db.Where("node_id = ? AND request_id = ?", "primary", "pre-channel").First(&receipt).Error)
+			assert.Zero(t, receipt.ChannelID)
+			assert.EqualValues(t, 7, receipt.Amount)
+			assert.EqualValues(t, 2, receipt.Revision)
+			pendingBefore, err := model.PendingDailyQuotaOperations(t.Context(), 1)
+			require.NoError(t, err)
+			require.Equal(t, []model.DailyQuotaOperation{{UserID: 1, RequestID: "pre-channel", Action: "settle", Amount: 7, StartedAt: legacyAt, Revision: 2}}, pendingBefore)
+			require.NoError(t, db.Delete(&receipt).Error)
+			require.NoError(t, db.Where("request_id = ?", "pre-channel").Delete(&model.DailyQuotaOutbox{}).Error)
 			query := "select version()"
 			if kind == common.DatabaseTypeSQLite {
 				query = "select sqlite_version()"
@@ -671,6 +691,7 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				var calls atomic.Int64
 				var unavailable atomic.Bool
 				var tampered atomic.Bool
+				var omitChannel atomic.Bool
 				var legacy atomic.Bool
 				var partial atomic.Bool
 				duringReport := make(chan struct{}, 1)
@@ -711,6 +732,9 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 							}
 						}
 						result := model.DailyQuotaResult{RequestID: op.RequestID, Revision: op.Revision}
+						if !omitChannel.Load() {
+							result.ChannelID = op.ChannelID
+						}
 						if partial.Load() && op.RequestID == "partial-c" {
 							result.Code = "unavailable"
 						}
@@ -746,7 +770,7 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				assert.Equal(t, beforeAdmission, calls.Load())
 				require.NoError(t, db.Where("request_id = ?", queued.RequestID).First(&historical).Error)
 				assert.True(t, historical.Pending)
-				require.NoError(t, recordDailyQuota(info.RequestId, owner.Id, now, "settle", 35))
+				require.NoError(t, recordDailyQuota(model.DailyQuotaOperation{RequestID: info.RequestId, UserID: owner.Id, StartedAt: now, Action: "settle", Amount: 35}))
 				usage, err := model.GetUserDailyQuotaUsage(ctx, owner.Id, now)
 				require.NoError(t, err)
 				assert.EqualValues(t, 36, usage.Used)
@@ -784,9 +808,15 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				require.NoError(t, db.Model(&model.User{}).Where("id = ?", owner.Id).Update("daily_quota_limit", 0).Error)
 				before := calls.Load()
 				info.RequestId = "remote-unlimited"
+				info.DailyChannelID = 17
 				require.NoError(t, reserveDailyQuota(info, 25, true))
 				assert.Equal(t, before, calls.Load(), "unlimited requests do not wait for a primary RTT")
-				require.NoError(t, recordDailyQuota(info.RequestId, owner.Id, now, "settle", 22))
+				require.NoError(t, recordDailyQuota(model.DailyQuotaOperation{RequestID: info.RequestId, UserID: owner.Id, StartedAt: now, Action: "settle", Amount: 22}))
+				omitChannel.Store(true)
+				delivered, err = flushDailyQuotaOperations(ctx)
+				require.ErrorIs(t, err, model.ErrDailyQuotaUnavailable)
+				assert.Zero(t, delivered)
+				omitChannel.Store(false)
 				delivered, err = flushDailyQuotaOperations(ctx)
 				require.NoError(t, err)
 				assert.Equal(t, 1, delivered)
@@ -933,7 +963,7 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				require.NoError(t, model.ApplyDailyQuotaOperation(ctx, "daily-us2", localOp, true), "older operation replay cannot undo repaired node totals")
 				// Reuse the isolated database as a fresh replica: only this synthetic
 				// user's primary projections are removed; its old durable outbox is kept.
-				for _, table := range []any{&model.UserDailyQuota{}, &model.DailyQuotaRequest{}, &model.DailyQuotaNodeUsage{}} {
+				for _, table := range []any{&model.UserDailyQuota{}, &model.DailyQuotaRequest{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaChannelUsage{}} {
 					require.NoError(t, db.Where("user_id = ?", owner.Id).Delete(table).Error)
 				}
 				t.Setenv("SATELLITE_ROLE", "satellite")
@@ -1245,6 +1275,144 @@ func TestUserDailyQuotaDatabaseMatrix(t *testing.T) {
 				require.NoError(t, err)
 				retry.UserID, retry.RequestID = owner.Id, "recovered"
 				require.NoError(t, model.AdmitDailyQuota(ctx, retry, true, 0), "no denial is cached after a release")
+			})
+			t.Run("channel budgets share keys, follow retries and survive signed snapshot replay", func(t *testing.T) {
+				t.Setenv("SATELLITE_ROLE", "primary")
+				t.Setenv("SATELLITE_SYNC_NODES", "")
+				previous := dailyQuotaAccounting.Swap(true)
+				t.Cleanup(func() { dailyQuotaAccounting.Store(previous) })
+				require.NoError(t, model.MarkDailyQuotaProjectionReady(ctx))
+				u := model.User{Username: "channel-owner", AffCode: "ch-own", Quota: 500, Status: common.UserStatusEnabled}
+				other := model.User{Username: "other-channel-owner", AffCode: "ch-other", Quota: 500, Status: common.UserStatusEnabled}
+				require.NoError(t, db.Create(&u).Error)
+				require.NoError(t, db.Create(&other).Error)
+				first, second := model.Channel{Name: "Shared", Key: "never-return-this"}, model.Channel{Name: "Other", Key: "other-key"}
+				require.NoError(t, db.Create(&first).Error)
+				require.NoError(t, db.Create(&second).Error)
+				configure := func(changes map[int]int64) {
+					require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return model.UpdateChannelDailyLimitsWithTx(tx, u.Id, changes) }))
+					require.NoError(t, model.PublishChannelDailyLimits())
+				}
+				t.Cleanup(func() {
+					require.NoError(t, db.Model(&model.Option{}).Where(&model.Option{Key: "UserChannelDailyLimits"}).Update("value", "{}").Error)
+					require.NoError(t, model.PublishChannelDailyLimits())
+				})
+				// A mid-day edit must count earlier charges, including imports.
+				op := model.DailyQuotaOperation{UserID: u.Id, ChannelID: first.Id, StartedAt: now, RequestID: "prior-local", Action: "settle", Amount: 10, Revision: 1}
+				require.NoError(t, model.ApplyDailyQuotaOperation(ctx, "primary", op))
+				op.RequestID, op.Amount = "prior-remote", 20
+				legacy := op
+				legacy.ChannelID = 0
+				require.NoError(t, model.ApplyDailyQuotaOperation(ctx, "peer", legacy, true))
+				require.NoError(t, model.ApplyDailyQuotaOperation(ctx, "peer", op, true))
+				require.NoError(t, model.ApplyDailyQuotaOperation(ctx, "peer", op, true))
+				configure(map[int]int64{first.Id: 50})
+				info := &relaycommon.RelayInfo{UserId: u.Id, TokenId: 10, RequestId: "swap", StartTime: time.Unix(now, 0), DailyChannelID: first.Id}
+				require.NoError(t, reserveDailyQuota(info, 20, true))
+				require.NoError(t, reserveDailyQuota(info, 20, true))
+				next := &relaycommon.RelayInfo{UserId: u.Id, TokenId: 11, RequestId: "second-key", StartTime: info.StartTime, DailyChannelID: first.Id}
+				require.ErrorIs(t, reserveDailyQuota(next, 1, true), model.ErrChannelDailyQuotaExceeded)
+				require.False(t, next.DailyQuotaTracked)
+				next.UserId, next.RequestId = other.Id, "other-user"
+				require.NoError(t, reserveDailyQuota(next, 75, true))
+				releaseDailyQuota(next)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				c.Set("channel_id", second.Id)
+				require.Nil(t, prepareDailyChannel(c, info))
+				require.Equal(t, second.Id, info.DailyChannelID)
+				next = &relaycommon.RelayInfo{UserId: u.Id, TokenId: 11, RequestId: "now-free", StartTime: info.StartTime, DailyChannelID: first.Id}
+				require.NoError(t, reserveDailyQuota(next, 20, true))
+				c.Set("channel_id", first.Id)
+				denied := prepareDailyChannel(c, info)
+				require.NotNil(t, denied)
+				assert.Equal(t, http.StatusForbidden, denied.StatusCode)
+				assert.Equal(t, "channel_daily_billing_limit", string(denied.GetErrorCode()))
+				assert.Equal(t, second.Id, info.DailyChannelID)
+				global, err := model.GetUserDailyQuotaUsage(ctx, u.Id, now)
+				require.NoError(t, err)
+				assert.EqualValues(t, 40, global.Reserved)
+				require.NoError(t, settleDailyQuota(c, info, 12))
+				require.NoError(t, settleDailyQuota(c, info, 12))
+				releaseDailyQuota(next)
+				quotas, err := model.GetUserChannelDailyQuotas(ctx, u.Id, now)
+				require.NoError(t, err)
+				require.Equal(t, []model.UserChannelDailyQuota{
+					{ChannelID: first.Id, Name: first.Name, Limit: 50, Used: 30},
+					{ChannelID: second.Id, Name: second.Name, Used: 12},
+				}, quotas)
+				var delivered model.DailyQuotaOutbox
+				require.NoError(t, db.Where("request_id = ?", info.RequestId).First(&delivered).Error)
+				assert.Equal(t, second.Id, delivered.ChannelID)
+				assert.EqualValues(t, 3, delivered.Revision)
+				late := op
+				late.RequestID, late.Revision, late.Action, late.Amount = info.RequestId, 1, "reserve", 20
+				require.NoError(t, model.ApplyDailyQuotaOperation(ctx, "primary", late, true))
+				late.Revision, late.Action, late.Amount = 3, "settle", 12
+				require.ErrorIs(t, model.ApplyDailyQuotaOperation(ctx, "primary", late, true), model.ErrDailyQuotaUnavailable)
+				// Administrative removal and re-enable cannot reset today's spend.
+				configure(map[int]int64{first.Id: 0})
+				assert.Zero(t, model.UserChannelDailyLimit(u.Id, first.Id))
+				configure(map[int]int64{first.Id: 30})
+				next = &relaycommon.RelayInfo{UserId: u.Id, TokenId: 11, RequestId: "after-reenable", StartTime: info.StartTime, DailyChannelID: first.Id}
+				assert.ErrorIs(t, reserveDailyQuota(next, 1, true), model.ErrChannelDailyQuotaExceeded)
+				adjust := op
+				adjust.RequestID, adjust.Action, adjust.Amount = "adjustment", "history", -5
+				require.NoError(t, model.ApplyDailyQuotaOperation(ctx, "primary", adjust))
+				require.NoError(t, model.ApplyDailyQuotaOperation(ctx, "primary", adjust))
+				require.NoError(t, reserveDailyQuota(next, 5, true))
+				releaseDailyQuota(next)
+				require.NoError(t, db.Model(&u).Update("daily_quota_limit", 38).Error)
+				next = &relaycommon.RelayInfo{UserId: u.Id, TokenId: 11, RequestId: "total-limit", StartTime: info.StartTime, DailyChannelID: second.Id}
+				assert.ErrorIs(t, reserveDailyQuota(next, 2, true), model.ErrDailyQuotaExceeded)
+				require.NoError(t, db.Model(&u).Update("daily_quota_limit", 0).Error)
+				// Only one user's anchors are needed in the isolated peer.
+				receiverOnly := common.SatelliteReceiverOnly
+				t.Cleanup(func() { common.SatelliteReceiverOnly = receiverOnly })
+				common.SatelliteReceiverOnly = true
+				snap, err := model.ExportDailyQuotaSnapshot(ctx, "peer")
+				common.SatelliteReceiverOnly = receiverOnly
+				require.NoError(t, err)
+				require.True(t, snap.Ready)
+				var anchor model.DailyQuotaAnchor
+				for _, a := range snap.Users {
+					if a.UserID == u.Id {
+						anchor = a
+					}
+				}
+				require.Equal(t, []model.DailyChannelAnchor{{ChannelID: first.Id, Used: 25, OwnUsed: 20}}, anchor.Channels)
+				snap.Users = []model.DailyQuotaAnchor{anchor}
+				for _, table := range []any{&model.UserDailyQuota{}, &model.DailyQuotaNodeUsage{}, &model.DailyQuotaChannelUsage{}} {
+					require.NoError(t, db.Where("user_id = ?", u.Id).Delete(table).Error)
+				}
+				t.Setenv("SATELLITE_ROLE", "satellite")
+				t.Setenv("SATELLITE_NODE_ID", "peer")
+				require.NoError(t, model.MarkDailyQuotaProjectionReady(ctx))
+				op.RequestID = "own-on-peer"
+				require.NoError(t, model.ApplyDailyQuotaOperation(ctx, "peer", op, true))
+				require.NoError(t, model.ApplyDailyQuotaSnapshot(ctx, snap))
+				require.NoError(t, model.ApplyDailyQuotaSnapshot(ctx, snap))
+				snap.Users[0].Channels[0].Reserved++
+				require.ErrorIs(t, model.ValidateDailyQuotaSnapshot(snap), model.ErrDailyQuotaUnavailable)
+				snap.Users[0].Channels[0].Reserved--
+				next = &relaycommon.RelayInfo{UserId: u.Id, TokenId: 11, RequestId: "peer-denied", StartTime: info.StartTime, DailyChannelID: first.Id}
+				require.ErrorIs(t, reserveDailyQuota(next, 6, true), model.ErrChannelDailyQuotaExceeded)
+				require.NoError(t, reserveDailyQuota(next, 5, true))
+				snap.Users[0].Channels[0].Used--
+				require.ErrorIs(t, model.ApplyDailyQuotaSnapshot(ctx, snap), model.ErrDailyQuotaUnavailable)
+				snap.Users[0].Revision--
+				require.NoError(t, model.ApplyDailyQuotaSnapshot(ctx, snap))
+				releaseDailyQuota(next)
+				require.ErrorIs(t, reserveDailyQuota(&relaycommon.RelayInfo{UserId: u.Id, RequestId: "stale", StartTime: info.StartTime, DailyChannelID: first.Id}, 6, true), model.ErrChannelDailyQuotaExceeded)
+				old := model.DailyQuotaOperation{RequestID: "yesterday", UserID: u.Id, ChannelID: first.Id, StartedAt: day - 1, Revision: 1, Action: "reserve", Amount: 30}
+				require.NoError(t, model.AdmitDailyQuota(ctx, old, true, 0))
+				old.Action, old.Amount = "settle", 35
+				_, err = model.StageDailyQuota(ctx, old)
+				require.NoError(t, err)
+				quotas, err = model.GetUserChannelDailyQuotas(ctx, u.Id, now)
+				require.NoError(t, err)
+				require.EqualValues(t, 25, quotas[0].Used)
+				require.Zero(t, quotas[0].Reserved)
 			})
 			require.NoError(t, db.Migrator().DropTable(tables...))
 		})

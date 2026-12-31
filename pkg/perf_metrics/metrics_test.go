@@ -2435,7 +2435,10 @@ func TestPrometheusExportUsesLiveEventsAndIsolatedCredentials(t *testing.T) {
 	}
 	operation_setting.USDExchangeRate = oldExchangeRate
 	RecordAdmissionRejection("user_concurrency_limit_exceeded")
-	RecordAdmissionRejection("user_billing_queue_busy")
+	RecordBillingQueueFailure("", "default", time.Now())
+	RecordRelayResult(t.Context(), &relaycommon.RelayInfo{OriginModelName: "queued", StartTime: time.Now()}, types.NewErrorWithStatusCode(errors.New("busy"), "user_billing_queue_busy", http.StatusTooManyRequests))
+	assert.Equal(t, 1.0, metricValue(p.requests.WithLabelValues("", "0", "failure")))
+	assert.Equal(t, 1.0, metricValue(p.requests.WithLabelValues("queued", "0", "failure")))
 	RecordAdmissionRejection("user_minute_billing_limit_exceeded")
 	RecordAdmissionRejection("system_cpu_overloaded")
 	RecordAdmissionRejection("untrusted-label")
@@ -2519,7 +2522,7 @@ func TestPrometheusExportUsesLiveEventsAndIsolatedCredentials(t *testing.T) {
 	response := httptest.NewRecorder()
 	p.handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/internal/metrics", nil))
 	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="user_concurrency_limit_exceeded"} 1`)
-	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="user_billing_queue_busy"} 1`)
+	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="user_billing_queue_busy"} 2`)
 	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="user_minute_billing_limit_exceeded"} 1`)
 	assert.Contains(t, response.Body.String(), `new_api_admission_rejections_total{reason="system_cpu_overloaded"} 1`)
 	assert.NotContains(t, response.Body.String(), "untrusted-label")
@@ -2858,7 +2861,8 @@ func TestClassifyRelayOutcome(t *testing.T) {
 		{"upstream context limit returned as 500", context.Background(), types.InitOpenAIError("context_length_exceeded", 500), OutcomeIgnored},
 		{"local rate limit", context.Background(), types.NewErrorWithStatusCode(errors.New("limited"), types.ErrorCodeInvalidRequest, 429), OutcomeLimited},
 		{"local spend pacing", context.Background(), types.NewErrorWithStatusCode(errors.New("limited"), "user_minute_billing_limit_exceeded", 429), OutcomeLimited},
-		{"account-specific admission queue", context.Background(), types.NewErrorWithStatusCode(errors.New("busy"), "user_billing_queue_busy", 429), OutcomeLimited},
+		{"account-specific admission queue", context.Background(), types.NewErrorWithStatusCode(errors.New("busy"), "user_billing_queue_busy", 429), OutcomeFailure},
+		{"local user-channel limit", context.Background(), types.NewErrorWithStatusCode(errors.New("limited"), "channel_daily_billing_limit", 403), OutcomeLimited},
 		{"provider queue rejection", context.Background(), types.InitOpenAIError("user_billing_queue_busy", 429), OutcomeFailure},
 		{"local daily limit", context.Background(), types.NewErrorWithStatusCode(errors.New("limited"), "daily_billing_limit", 403), OutcomeLimited},
 		{"daily service unavailable", context.Background(), types.NewErrorWithStatusCode(errors.New("unavailable"), "daily_billing_limit", 503), OutcomeFailure},

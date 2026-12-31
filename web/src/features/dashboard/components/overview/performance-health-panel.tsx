@@ -173,6 +173,7 @@ function GatewayMonitorPanel(
   const counts = requestHealthCounts(totals)
   const showFetch404 = counts.fetch404 != null && counts.fetch404 > 0
   const showLimited = counts.limited != null && counts.limited > 0
+  const billingBusy = totals?.billing_queue_failure_count ?? 0
   const successRate =
     totals?.request_count != null &&
     totals.request_count > 0 &&
@@ -236,6 +237,17 @@ function GatewayMonitorPanel(
               : unavailable,
           dot: config.failed.color,
         },
+        ...(billingBusy > 0
+          ? [
+              {
+                label: t('Billing queue busy'),
+                value: formatNumber(billingBusy, locale),
+                hint: t(
+                  'Included in failures. The gateway could not start billing in time and returned 429.'
+                ),
+              },
+            ]
+          : []),
         ...(showLimited
           ? [
               {

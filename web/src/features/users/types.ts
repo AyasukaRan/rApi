@@ -78,6 +78,17 @@ export const userSchema = z.object({
   quota: z.number(),
   used_quota: z.number(),
   daily_quota_limit: z.number().optional(),
+  channel_daily_quotas: z
+    .array(
+      z.object({
+        channel_id: z.number().int().positive(),
+        name: z.string(),
+        limit: z.number().int().nonnegative(),
+        used: z.number().int(),
+        reserved: z.number().int().nonnegative(),
+      })
+    )
+    .optional(),
   minute_billing_limit: z.number().int().nonnegative().optional(),
   minute_billing_dynamic: z.boolean().optional(),
   request_trace_errors_only: z.boolean().optional(),
@@ -170,6 +181,7 @@ export interface UserFormData {
   role?: number // Only used when creating user
   quota?: number // Only used when updating user
   daily_quota_limit?: number // Admin-only update; 0 disables the daily limit
+  channel_daily_limits?: Record<string, number>
   minute_billing_limit?: number // Root only, quota units across all nodes
   minute_billing_dynamic?: boolean
   request_trace_errors_only?: boolean

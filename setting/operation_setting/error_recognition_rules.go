@@ -344,6 +344,9 @@ func ClassifyRequestError(content, otherJSON string) ErrorSummary {
 		snapshot = defaultErrorRules()
 	}
 	text, status := RequestErrorText(content, otherJSON)
+	if status == http.StatusTooManyRequests && gjson.Get(otherJSON, "error_type").String() == string(types.ErrorTypeNewAPIError) && gjson.Get(otherJSON, "error_code").String() == "user_billing_queue_busy" {
+		return ErrorSummary{Label: "Gateway billing queue busy", Category: ErrorCategoryService, Matched: true, StatusCode: status}
+	}
 	result := snapshot.classify(text, status, "stream_end_reason="+gjson.Get(otherJSON, "stream_status.end_reason").String(), requestErrorCodeHint(otherJSON), "stream_response_status="+gjson.Get(otherJSON, "stream_status.response_status").String())
 	if result.Label == "Upstream timed out" && status == http.StatusInternalServerError &&
 		gjson.Get(otherJSON, "error_type").String() == string(types.ErrorTypeNewAPIError) &&

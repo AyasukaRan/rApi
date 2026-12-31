@@ -47,6 +47,17 @@ function billingLimit(message: string) {
 }
 
 export const userFormSchema = z.object({
+  channelLimits: z
+    .array(
+      z.object({
+        channelId: z.number().int().positive(),
+        name: z.string(),
+        amount: billingLimit(
+          'Enter a valid amount or 0 for unlimited.'
+        ).unwrap(),
+      })
+    )
+    .optional(),
   nodeLimits: z
     .array(
       z.object({
@@ -155,6 +166,11 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
     role: user.role,
     quota_dollars: quotaUnitsToDollars(user.quota),
     daily_quota_dollars: quotaUnitsToDollars(user.daily_quota_limit ?? 0),
+    channelLimits: user.channel_daily_quotas?.map((entry) => ({
+      channelId: entry.channel_id,
+      name: entry.name,
+      amount: quotaUnitsToDollars(entry.limit),
+    })),
     minute_billing_dynamic: user.minute_billing_dynamic,
     request_trace_errors_only: user.request_trace_errors_only,
     minute_billing_dollars:

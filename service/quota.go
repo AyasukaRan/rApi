@@ -258,7 +258,7 @@ func preWssConsumeQuotaLegacy(ctx *gin.Context, relayInfo *relaycommon.RelayInfo
 			return quota, model.ErrDailyQuotaUnavailable
 		}
 		relayInfo.DailyRealtimeQuota += int64(quota)
-		if err := recordDailyQuota(relayInfo.RequestId, relayInfo.UserId, relayInfo.StartTime.Unix(), "settle", relayInfo.DailyRealtimeQuota); err != nil {
+		if err := recordDailyQuota(model.DailyQuotaOperation{RequestID: relayInfo.RequestId, UserID: relayInfo.UserId, ChannelID: relayInfo.GetChannelID(), StartedAt: relayInfo.StartTime.Unix(), Action: "settle", Amount: relayInfo.DailyRealtimeQuota}); err != nil {
 			return quota, err
 		}
 	}

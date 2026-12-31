@@ -388,6 +388,7 @@ describe('server performance summaries', () => {
             success_count: 100,
             fetch_404_count: 12,
             limited_count: 21,
+            billing_queue_failure_count: 1,
             avg_ttft_ms: 120,
             avg_latency_ms: 1009,
             avg_tps: 5,
@@ -430,6 +431,9 @@ describe('server performance summaries', () => {
     expect(health.getByText('134')).toBeVisible()
     expect(health.getByText('21')).toBeVisible()
     expect(health.getByRole('button', { name: 'Rate Limited' })).toBeVisible()
+    expect(
+      health.getByRole('button', { name: 'Billing queue busy' })
+    ).toBeVisible()
     expect(health.getByText('12')).toBeVisible()
     await userEvent.hover(health.getByRole('button', { name: 'Fetch 404' }))
     expect(
@@ -437,7 +441,7 @@ describe('server performance summaries', () => {
         'DeepSeek could not fetch the target URL. These requests are excluded from failures and the success rate.'
       )
     ).toBeVisible()
-    expect(health.getByText('1')).toBeVisible()
+    expect(health.getAllByText('1')).toHaveLength(2)
     expect(health.getByText('99.01%')).toBeVisible()
     expect(
       health.getByRole('figure', { name: 'Hourly request outcomes' })

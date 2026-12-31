@@ -208,10 +208,10 @@ func SatelliteSync(c *gin.Context) {
 	if request.Mode == "daily_quota" {
 		response.DailyQuota = make([]model.DailyQuotaResult, 0, len(request.DailyQuota))
 		for _, operation := range request.DailyQuota {
-			result := model.DailyQuotaResult{RequestID: operation.RequestID, Revision: operation.Revision}
+			result := model.DailyQuotaResult{RequestID: operation.RequestID, Revision: operation.Revision, ChannelID: operation.ChannelID}
 			if err := model.ApplyDailyQuotaOperation(c.Request.Context(), nodeID, operation, request.DailyQuotaLocalAdmission); err != nil {
 				switch {
-				case errors.Is(err, model.ErrDailyQuotaExceeded):
+				case errors.Is(err, model.ErrDailyQuotaExceeded), errors.Is(err, model.ErrChannelDailyQuotaExceeded):
 					result.Code = "limit_exceeded"
 				case errors.Is(err, model.ErrDailyQuotaInitializing):
 					result.Code = "initializing"
